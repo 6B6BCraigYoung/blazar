@@ -65,7 +65,7 @@ fn status(a: &Account) -> impl IntoView + use<> {
 }
 
 pub(crate) fn quota(a: &Account) -> AnyView {
-    if a.kind == "endpoint" {
+    if a.kind == "endpoint" && !a.mirrors_quota() {
         return match &a.balance {
             Some(b) if b.short() => view! {
                 <span
@@ -100,9 +100,12 @@ pub(crate) fn quota(a: &Account) -> AnyView {
             .into_any(),
         };
     }
-    let from_sessions = a.provider == "claude" && a.kind == "token";
+    let mirrored = a.mirrors_quota();
+    let from_sessions = a.provider == "claude" && (a.kind == "token" || mirrored);
     if a.windows.is_empty() {
-        let hint = if super::CLI_QUOTA.contains(&a.provider.as_str()) {
+        let hint = if mirrored {
+            "对端 hub 还没有这个订阅的额度记录 —— 「⋯」里点「刷新额度」"
+        } else if super::CLI_QUOTA.contains(&a.provider.as_str()) {
             "还没查到 —— 点右边的「刷新额度」"
         } else if from_sessions {
             "Claude 会话上报额度后会在这里显示。"
@@ -113,7 +116,7 @@ pub(crate) fn quota(a: &Account) -> AnyView {
         };
         return view! {
             <span class="muted small" title=hint>
-                {if from_sessions { "待会话上报" } else { "暂无数据" }}
+                {if from_sessions && !mirrored { "待会话上报" } else { "暂无数据" }}
             </span>
         }
         .into_any();
@@ -562,7 +565,7 @@ pub(super) fn AccountRow(
                                     false,
                                     "login",
                                 ))}
-                            {(a.provider == "codex")
+                            {(a.provider == "codex" || a.mirrors_quota())
                                 .then(|| item("刷新额度", false, "quota"))}
                             {tok.then(|| item("订阅类型", false, "plan"))}
                             {item("重命名", false, "rename")}

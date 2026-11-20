@@ -58,6 +58,8 @@ fn an_api_account_offers_its_models_and_marks_the_small_one_cheap() {
         small_model: Some("small-flash".into()),
         preset: None,
         images: false,
+        direct: false,
+        quota: None,
     };
     let got = shapes(Some(&e), &channel("acc:x", "claude", "Example", Some("x")));
     assert_eq!(got[0].0, "Example · big-pro");

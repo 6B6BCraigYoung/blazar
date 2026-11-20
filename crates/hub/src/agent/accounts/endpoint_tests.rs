@@ -10,6 +10,7 @@ fn deepseek() -> Endpoint {
         models: vec!["deepseek-v4-pro".into(), "deepseek-flash".into()],
         default_model: None,
         preset: Some("deepseek".into()),
+        direct: None,
     })
     .unwrap()
 }
@@ -97,6 +98,7 @@ fn a_preset_only_sticks_to_its_own_address() {
         models: vec![" glm-5 ".into(), "glm-5".into(), String::new()],
         default_model: Some("glm-5".into()),
         preset: Some("deepseek".into()),
+        direct: None,
     })
     .unwrap();
     assert_eq!(e.models, vec!["glm-5".to_owned()], "去空格、去重");
@@ -112,6 +114,7 @@ fn endpoint_input_is_checked() {
         models: vec!["m1".into()],
         default_model: None,
         preset: None,
+        direct: None,
     };
     assert_eq!(valid_endpoint(&base()).unwrap().default_model, "m1");
     let mut none = base();

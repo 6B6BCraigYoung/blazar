@@ -149,7 +149,7 @@ mod denials;
 mod hooks;
 mod lifecycle;
 pub(crate) mod model_choice;
-mod node_hubs;
+pub(crate) mod node_hubs;
 mod nodes;
 mod profiles;
 mod raw;

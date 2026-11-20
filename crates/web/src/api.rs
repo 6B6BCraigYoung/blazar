@@ -321,6 +321,24 @@ pub struct AccountEndpoint {
     pub images: bool,
     #[serde(default)]
     pub direct: bool,
+    /// Another hub's subscription account whose recorded windows this
+    /// endpoint mirrors. Present only for endpoints set up that way.
+    #[serde(default)]
+    pub quota: Option<EndpointQuota>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub struct EndpointQuota {
+    pub node: String,
+    pub account: String,
+}
+
+impl Account {
+    /// Endpoint accounts that mirror another hub's quota show windows and a
+    /// refresh action instead of a balance.
+    pub fn mirrors_quota(&self) -> bool {
+        self.endpoint.as_ref().is_some_and(|e| e.quota.is_some())
+    }
 }
 
 const fn sees_images() -> bool {

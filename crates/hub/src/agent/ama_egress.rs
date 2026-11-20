@@ -338,6 +338,16 @@ pub async fn forward(st: &Shared, key: &[u8], req: Request) -> Response {
     };
     match read_head(&mut stdout).await {
         Ok((head, rest)) => {
+            let raw: String = head_headers(&head)
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}\n"))
+                .collect();
+            if raw.contains("anthropic-ratelimit-unified-") {
+                let (st, id) = (st.clone(), bound.id.clone());
+                tokio::spawn(async move {
+                    crate::accounts::note_quota_headers(&st, &id, &raw).await;
+                });
+            }
             // Hand the stdout back for streaming after parsing the head.
             child.stdout = Some(stdout);
             respond(child, &head, rest)

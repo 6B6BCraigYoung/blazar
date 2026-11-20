@@ -2029,6 +2029,8 @@ fn remote_hands_show_pictures_only_to_models_that_take_them() {
         small_model: None,
         preset: None,
         images: false,
+        direct: false,
+        quota: None,
     };
     let sighted = crate::accounts::Endpoint {
         images: true,

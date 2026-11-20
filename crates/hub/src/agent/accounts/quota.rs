@@ -136,15 +136,98 @@ pub fn parse_quota_headers(raw: &str) -> Quota {
 }
 
 pub(super) fn can_query_quota(a: &Account) -> bool {
-    a.provider == "codex" || QUOTA_ONLY.contains(&a.provider.as_str())
+    a.provider == "codex" || QUOTA_ONLY.contains(&a.provider.as_str()) || peer_source(a).is_some()
 }
 
 pub(super) async fn refresh_quota(st: &Shared, a: &Account) -> Result<(), String> {
+    if let Some(src) = peer_source(a) {
+        return refresh_from_peer(st, a, src).await;
+    }
     match a.provider.as_str() {
         "codex" => refresh_codex_quota(st, a).await,
         "devin" => refresh_devin(st, a).await,
         "droid" => refresh_droid(st, a).await,
         _ => Err("此账号不支持主动查询额度".into()),
+    }
+}
+
+fn peer_source(a: &Account) -> Option<&super::endpoint::QuotaSource> {
+    (a.provider == "claude" && a.kind == "endpoint")
+        .then(|| a.endpoint.as_ref()?.quota.as_ref())
+        .flatten()
+}
+
+/// Copy the windows another Blazar hub has recorded for the subscription
+/// behind this endpoint. Only that hub's account listing is read over SSH;
+/// no credential is involved on either side.
+async fn refresh_from_peer(
+    st: &Shared,
+    a: &Account,
+    src: &super::endpoint::QuotaSource,
+) -> Result<(), String> {
+    let hubs = crate::api::node_hubs::discover(st, &src.node)
+        .await
+        .map_err(|e| format!("读不到 {} 上的 hub：{}", src.node, e.message()))?;
+    let remote = hubs
+        .iter()
+        .filter_map(|h| h.accounts.as_array())
+        .flatten()
+        .find(|v| v["id"].as_str() == Some(src.account.as_str()))
+        .ok_or_else(|| format!("{} 上的 hub 里没有账号 {}", src.node, src.account))?;
+    let windows = peer_windows(remote);
+    let mut tx = st.db.pool().begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM rate_limit_snapshots WHERE account_id = ?1")
+        .bind(&a.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    for w in &windows {
+        sqlx::query(
+            "INSERT INTO rate_limit_snapshots (account_id, window_name, utilization, resets_at, observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(&a.id)
+        .bind(&w.0)
+        .bind(w.1.clamp(0.0, 1.0))
+        .bind(&w.2)
+        .bind(&w.3)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    st.emit(ServerEvent::AccountsChanged);
+    Ok(())
+}
+
+/// `(name, utilization, resets_at, observed_at)` from a peer's account JSON.
+fn peer_windows(account: &Value) -> Vec<(String, f64, Option<String>, String)> {
+    account["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            Some((
+                w["name"].as_str().filter(|n| !n.is_empty())?.to_owned(),
+                w["utilization"].as_f64()?,
+                w["resets_at"].as_str().map(str::to_owned),
+                w["observed_at"]
+                    .as_str()
+                    .map_or_else(|| Utc::now().to_rfc3339(), str::to_owned),
+            ))
+        })
+        .collect()
+}
+
+/// Record the subscription windows Anthropic reports on a response this hub
+/// relayed for `account`. Headers only; the body and credentials are untouched.
+pub async fn note_quota_headers(st: &Shared, account: &str, raw: &str) {
+    let q = parse_quota_headers(raw);
+    if q.windows.is_empty() {
+        return;
+    }
+    if let Some(a) = get(st, account).await {
+        store_quota(st, &a, &q).await;
     }
 }
 
@@ -312,6 +395,26 @@ pub fn parse_oauth_usage(v: &Value) -> Quota {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_windows_keep_the_peer_observation_time() {
+        let account = json!({"id": "b", "windows": [
+            {"name": "seven_day", "utilization": 0.99, "resets_at": "2026-11-20T21:00:00+00:00",
+             "observed_at": "2026-11-19T04:34:36+00:00"},
+            {"name": "", "utilization": 0.5},
+            {"name": "five_hour"},
+        ]});
+        assert_eq!(
+            peer_windows(&account),
+            vec![(
+                "seven_day".to_owned(),
+                0.99,
+                Some("2026-11-20T21:00:00+00:00".to_owned()),
+                "2026-11-19T04:34:36+00:00".to_owned(),
+            )]
+        );
+        assert!(peer_windows(&json!({"id": "b"})).is_empty());
+    }
 
     #[test]
     fn codex_rate_limits_come_from_app_server() {

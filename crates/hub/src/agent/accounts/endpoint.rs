@@ -44,6 +44,18 @@ pub struct Endpoint {
     /// 工作区 env（base_url 通常是节点回环上的常驻隧道入口）。
     #[serde(default)]
     pub direct: bool,
+    /// 额度来源：上游另一台机器上的 Blazar hub 里对应的订阅账号。笔记本只经
+    /// SSH 读那边 hub 已记录的额度，不接触任何凭据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<QuotaSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaSource {
+    /// 对端 hub 所在的节点名（如 `ali`）。
+    pub node: String,
+    /// 对端 hub 里的账号 ID。
+    pub account: String,
 }
 
 const fn sees_images() -> bool {
@@ -235,6 +247,7 @@ pub fn valid_endpoint(input: &EndpointInput) -> Result<Endpoint, String> {
         models,
         default_model,
         direct: input.direct.unwrap_or(false),
+        quota: None,
     })
 }
 

@@ -97,7 +97,7 @@ pub fn parse_hubs(out: &str) -> Vec<PeerHub> {
     hubs
 }
 
-async fn discover(st: &Shared, node: &str) -> ApiResult<Vec<PeerHub>> {
+pub(crate) async fn discover(st: &Shared, node: &str) -> ApiResult<Vec<PeerHub>> {
     let out = st
         .transport(node)
         .exec(ExecSpec::new("bash").arg("-lc").arg(list_script()))
