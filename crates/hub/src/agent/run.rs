@@ -534,6 +534,14 @@ pub(crate) async fn session_target_matches_on(
         return Ok(false);
     }
     if runtime == "claude" {
+        // An endpoint account carries no subscription binding: its sessions are
+        // this hub's own processes, started with the account's key. Requiring a
+        // credential tag here made every such session look foreign after a hub
+        // restart, so it was rejoined read-only: no input, and no EOF when its
+        // turn ended, which left the CLI waiting on stdin forever.
+        if account.kind == "endpoint" {
+            return Ok(credential_tag.is_none() && execution_node.is_none());
+        }
         let Some(saved_tag) = credential_tag else {
             return Ok(false);
         };

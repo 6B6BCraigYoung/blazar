@@ -1718,6 +1718,96 @@ async fn historical_local_claude_is_rejoined_read_only_and_can_cancel_a_pending_
     }
 }
 
+async fn endpoint_session(ctx: &Ctx) {
+    sqlx::query(
+        "INSERT INTO accounts (id, provider, display_name, auth_mode, status, created_at, endpoint)
+         VALUES ('ep-fixture', 'claude', 'EP', 'endpoint', 'ok', '0', ?1)",
+    )
+    .bind(r#"{"base_url":"http://127.0.0.1:7890","models":["claude-opus-5-5"],"default_model":"claude-opus-5-5","direct":true}"#)
+    .execute(ctx.st.db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sessions SET account_id='ep-fixture', node='local', claude_credential_tag=NULL, claude_execution_node=NULL WHERE id=?")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn endpoint_sessions_are_this_hubs_own_and_accept_input() {
+    let (_dir, ctx, _fake) = fixture(String::new()).await;
+    endpoint_session(&ctx).await;
+    assert!(session_target_matches(&ctx.st, ctx.sid, Some("claude"), None).await);
+    assert!(session_target_matches(&ctx.st, ctx.sid, None, Some("ep-fixture")).await);
+    // A subscription binding on an endpoint session is not something this hub wrote.
+    sqlx::query("UPDATE sessions SET claude_credential_tag='tag' WHERE id=?")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert!(!session_target_matches(&ctx.st, ctx.sid, Some("claude"), None).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_restarted_hub_rejoins_an_endpoint_session_writable_and_closes_its_finished_turn() {
+    let (dir, ctx, fake) = fixture(String::new()).await;
+    endpoint_session(&ctx).await;
+    sqlx::query(
+        "INSERT INTO events (session_id, seq, ts, payload) VALUES (?1, 1, '1', ?2), (?1, 2, '2', ?3)",
+    )
+    .bind(ctx.sid.to_string())
+    .bind(r#"{"type":"user_message","text":"go"}"#)
+    .bind(r#"{"type":"finished","status":"success","text":"done"}"#)
+    .execute(ctx.st.db.pool())
+    .await
+    .unwrap();
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir(&run_dir).unwrap();
+    for name in ["out.jsonl", "err.txt", "in.jsonl"] {
+        std::fs::write(run_dir.join(name), b"").unwrap();
+    }
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = std::fs::metadata(run_dir.join("in.jsonl")).unwrap().ino();
+        std::fs::write(run_dir.join("in.inode"), format!("{inode}\n")).unwrap();
+    }
+    let info = Rejoin {
+        sid: ctx.sid,
+        ws: ctx.ws,
+        node: "local".into(),
+        dir: run_dir.to_str().unwrap().into(),
+        offset: 0,
+        agent: "claude".into(),
+        native: false,
+    };
+    assert!(rejoin(&ctx.st, info, false).await);
+    let recovered = ctx
+        .st
+        .running
+        .read()
+        .await
+        .get(&ctx.sid)
+        .unwrap()
+        .live
+        .clone()
+        .unwrap();
+    assert!(recovered.interactive, "an endpoint session must not be adopted read-only");
+    assert!(recovered.run.accepts_input());
+    {
+        let s = recovered.state.lock().await;
+        assert!(s.eof_sent, "a finished turn with nothing in the background is closed");
+        assert!(s.finished_at.is_some());
+    }
+    let _ = fake;
+    let input = std::fs::read_to_string(run_dir.join("in.jsonl")).unwrap();
+    assert!(input.starts_with("EOF\t"), "the CLI's input was closed: {input:?}");
+    if let Some(run) = ctx.st.running.write().await.remove(&ctx.sid) {
+        run.task.abort();
+    }
+}
+
 #[test]
 fn chain_uuid_skips_messages_the_cli_never_persists() {
     let said = r#"{"type":"assistant","message":{"id":"msg_1","model":"claude-opus-5-5","content":[{"type":"text","text":"好"}]},"parent_tool_use_id":null,"uuid":"0b9d2c5e-1a2b-4c3d-9e8f-001122334455","session_id":"s"}"#;
