@@ -242,3 +242,28 @@ fn deepseek_balances_are_read_from_their_api() {
     assert_eq!(owed.total, "-0.15");
     assert!(parse_balance(&json!({ "error": "x" }), "t").is_none());
 }
+
+#[test]
+fn family_aliases_pick_the_matching_listed_model() {
+    let e = Endpoint {
+        base_url: "http://127.0.0.1:7890".into(),
+        models: vec![
+            "claude-sonnet-5-5".into(),
+            "claude-haiku-5-5".into(),
+            "claude-opus-5-5".into(),
+            "claude-fable-5-2".into(),
+        ],
+        default_model: "claude-sonnet-5-5".into(),
+        small_model: Some("claude-haiku-5-5".into()),
+        preset: None,
+        images: true,
+        direct: true,
+        quota: None,
+    };
+    assert_eq!(model_for(&e, Some("opus")), "claude-opus-5-5");
+    assert_eq!(model_for(&e, Some("opus[1m]")), "claude-opus-5-5");
+    assert_eq!(model_for(&e, Some("Fable")), "claude-fable-5-2");
+    assert_eq!(model_for(&e, Some("claude-haiku-5-5")), "claude-haiku-5-5");
+    assert_eq!(model_for(&e, Some("gpt-5")), "claude-sonnet-5-5");
+    assert_eq!(model_for(&e, None), "claude-sonnet-5-5");
+}

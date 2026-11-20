@@ -252,11 +252,33 @@ pub fn valid_endpoint(input: &EndpointInput) -> Result<Endpoint, String> {
 }
 
 #[must_use]
+/// The model a session on this endpoint runs with. An exact name from the
+/// endpoint's list wins; a family alias such as `opus` (what the global default
+/// usually holds) picks the first listed model of that family. Anything else
+/// falls back to the endpoint's own default model.
 pub fn model_for(e: &Endpoint, requested: Option<&str>) -> String {
-    requested
-        .map(str::trim)
-        .filter(|m| e.models.iter().any(|x| x == m))
-        .map_or_else(|| e.default_model.clone(), str::to_owned)
+    let Some(asked) = requested.map(str::trim).filter(|m| !m.is_empty()) else {
+        return e.default_model.clone();
+    };
+    if let Some(m) = e.models.iter().find(|x| *x == asked) {
+        return m.clone();
+    }
+    let family = asked
+        .split('[')
+        .next()
+        .unwrap_or(asked)
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(family.as_str(), "opus" | "sonnet" | "haiku" | "fable" | "mythos")
+        && let Some(m) = e.models.iter().find(|x| {
+            x.to_ascii_lowercase()
+                .split(['-', '.', '_'])
+                .any(|part| part == family)
+        })
+    {
+        return m.clone();
+    }
+    e.default_model.clone()
 }
 
 pub async fn unpriced(st: &crate::api::Shared, sid: blazar_core_types::SessionId) -> bool {

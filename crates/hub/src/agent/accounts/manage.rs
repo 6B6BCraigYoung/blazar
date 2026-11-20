@@ -29,6 +29,7 @@ use super::{
 };
 
 const QUOTA_FRESH_MINUTES: i64 = 5;
+const LAST_OK_LOOKBACK_HOURS: i64 = 2;
 
 pub async fn list(State(st): State<Shared>) -> Response {
     let now = Utc::now();
@@ -38,6 +39,23 @@ pub async fn list(State(st): State<Shared>) -> Response {
     let last: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
         "SELECT account_id, MAX(created_at) FROM sessions WHERE account_id IS NOT NULL GROUP BY account_id",
     )
+    .fetch_all(st.db.pool())
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    // Model output (text, thinking, tool calls) in a session is proof that a
+    // request on that account went through. Only recent sessions matter here.
+    let last_ok: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT s.account_id, MAX(e.ts) FROM sessions s JOIN events e ON e.session_id = s.id
+         WHERE s.created_at > ?1 AND s.account_id IS NOT NULL
+           AND (e.payload LIKE '{\"type\":\"progress\"%'
+             OR e.payload LIKE '{\"type\":\"assistant_message\"%'
+             OR e.payload LIKE '{\"type\":\"tool_use\"%'
+             OR e.payload LIKE '{\"type\":\"thinking\"%')
+         GROUP BY s.account_id",
+    )
+    .bind((now - Duration::hours(LAST_OK_LOOKBACK_HOURS)).to_rfc3339())
     .fetch_all(st.db.pool())
     .await
     .unwrap_or_default()
@@ -61,8 +79,10 @@ pub async fn list(State(st): State<Shared>) -> Response {
         v["windows"] = json!(w.iter().filter(|x| x.live(now)).collect::<Vec<_>>());
         v["running"] = json!(running.get(&a.id).copied().unwrap_or(0));
         v["last_used_at"] = json!(last.get(&a.id));
+        v["last_ok_at"] = json!(last_ok.get(&a.id));
         if a.kind == "endpoint" {
             v["balance"] = json!(super::endpoint::balance_of(&st, &a.id).await);
+            v["route"] = json!(super::quota::route_of(&st, &a).await);
         }
         v["model_blocks"] = json!(
             blocks

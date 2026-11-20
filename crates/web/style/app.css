@@ -59,6 +59,9 @@ button { font: inherit; color: inherit; }
 
 .acc-row { display: grid; grid-template-columns: 1.25rem 220px 130px minmax(0, 1fr) 110px 150px; align-items: center; padding: var(--space-lg) var(--space-section); border-bottom: 1px solid var(--line); }
 .acc-row:last-child { border-bottom: 0; }
+.acc-row.off .name, .acc-row.off .acc-state { opacity: .55; }
+.qbar[data-lvl="stale"] { opacity: .5; }
+.qbar[data-lvl="stale"] .t i { background: var(--fg-4); }
 .acc-row.head { padding: var(--space-md) var(--space-section); font-size: var(--font-size-caption); color: var(--fg-4); letter-spacing: var(--tracking-caption); }
 .acc-check { color: var(--accent); font-weight: var(--font-weight-semibold); }
 .acc-row .name b { font-weight: var(--font-weight-medium); }

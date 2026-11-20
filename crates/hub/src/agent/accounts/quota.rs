@@ -175,6 +175,8 @@ async fn refresh_from_peer(
         .find(|v| v["id"].as_str() == Some(src.account.as_str()))
         .ok_or_else(|| format!("{} 上的 hub 里没有账号 {}", src.node, src.account))?;
     let windows = peer_windows(remote);
+    let route = peer_route(&src.node, remote);
+    let _ = crate::office::kv_put(st, &route_key(&a.id), &json!(route)).await;
     let mut tx = st.db.pool().begin().await.map_err(|e| e.to_string())?;
     sqlx::query("DELETE FROM rate_limit_snapshots WHERE account_id = ?1")
         .bind(&a.id)
@@ -198,6 +200,39 @@ async fn refresh_from_peer(
     tx.commit().await.map_err(|e| e.to_string())?;
     st.emit(ServerEvent::AccountsChanged);
     Ok(())
+}
+
+fn route_key(account: &str) -> String {
+    format!("accounts.route.{account}")
+}
+
+/// "经 ali → ama-1": the hop to the peer hub, then the AMA its account egresses from.
+fn peer_route(node: &str, peer_account: &Value) -> String {
+    match peer_account["egress_node"].as_str().filter(|n| !n.is_empty()) {
+        Some(ama) => format!("经 {node} → {ama}"),
+        None => format!("经 {node}"),
+    }
+}
+
+/// A human-readable path for an endpoint account; loopback addresses are an
+/// implementation detail of a tunnel and are not shown.
+pub(super) async fn route_of(st: &Shared, a: &Account) -> Option<String> {
+    let e = a.endpoint.as_ref()?;
+    if let Some(src) = &e.quota {
+        let saved = crate::office::kv_get(st, &route_key(&a.id)).await;
+        return Some(
+            saved
+                .as_str()
+                .filter(|r| !r.is_empty())
+                .map_or_else(|| format!("经 {}", src.node), str::to_owned),
+        );
+    }
+    let host = e.host();
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+        Some("经本机隧道".into())
+    } else {
+        Some(host)
+    }
 }
 
 /// `(name, utilization, resets_at, observed_at)` from a peer's account JSON.
@@ -395,6 +430,12 @@ pub fn parse_oauth_usage(v: &Value) -> Quota {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_routes_name_the_hop_and_the_ama() {
+        assert_eq!(peer_route("ali", &json!({"egress_node": "ama-1"})), "经 ali → ama-1");
+        assert_eq!(peer_route("ali", &json!({"egress_node": null})), "经 ali");
+    }
 
     #[test]
     fn peer_windows_keep_the_peer_observation_time() {

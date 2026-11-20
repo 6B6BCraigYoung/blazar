@@ -121,23 +121,39 @@ pub(crate) fn quota(a: &Account) -> AnyView {
         }
         .into_any();
     }
+    let now = super::freshness::now_from_ms(js_sys::Date::now());
+    let expired = |w: &api::QuotaWindow| {
+        from_sessions
+            && super::freshness::window_expired(
+                &w.name,
+                w.observed_at.as_deref(),
+                w.resets_at.as_deref(),
+                now,
+            )
+    };
+    let all_expired = a.windows.iter().all(expired);
     let bars = a
         .windows
         .iter()
         .map(|w| {
+            let old = expired(w);
             let pct = (w.utilization * 100.0).round().clamp(0.0, 100.0);
-            let lvl = if pct >= 100.0 {
+            let lvl = if old {
+                "stale"
+            } else if pct >= 100.0 {
                 "bad"
             } else if pct >= 90.0 {
                 "warn"
             } else {
                 "ok"
             };
-            let recorded = w
-                .observed_at
-                .as_deref()
-                .filter(|_| from_sessions)
-                .map(|at| format!("{}记录（{at}）", fmt::ago(at)));
+            let recorded = w.observed_at.as_deref().filter(|_| from_sessions).map(|at| {
+                if old {
+                    format!("{}记录（{at}），已超过这个窗口的时长，现在的用量未知", fmt::ago(at))
+                } else {
+                    format!("{}记录（{at}）", fmt::ago(at))
+                }
+            });
             view! {
                 <div class="qbar" data-lvl=lvl title=recorded>
                     <span class="l">{fmt::window_label(&w.name)}</span>
@@ -145,14 +161,38 @@ pub(crate) fn quota(a: &Account) -> AnyView {
                         <i style=format!("width:{pct}%")></i>
                     </span>
                     <span class="v">{format!("{pct}%")}</span>
-                    <span class="r">{fmt::resets(w.resets_at.as_deref())}</span>
+                    <span class="r">
+                        {if old { "已过期".to_owned() } else { fmt::resets(w.resets_at.as_deref()) }}
+                    </span>
                 </div>
             }
         })
         .collect_view();
+    // Newest record across windows, so the caption tells how fresh the bars are.
+    let newest = a
+        .windows
+        .iter()
+        .filter_map(|w| w.observed_at.as_deref())
+        .max()
+        .map(str::to_owned);
+    let caption = newest.filter(|_| from_sessions).map(|at| {
+        let when = fmt::ago(&at);
+        let text = if all_expired {
+            format!("记录已过期 · {when}")
+        } else if when == "刚刚" {
+            "刚刚更新".to_owned()
+        } else {
+            format!("{when}更新")
+        };
+        view! {
+            <span class="muted small" style="grid-column: 1 / -1" title=format!("最近一次额度记录：{at}")>
+                {text}
+            </span>
+        }
+    });
     view! {
         <div class="runtime-quota-bars">
-            {from_sessions.then(|| view! { <span class="muted small" style="grid-column: 1 / -1">"上次记录 · 随会话更新"</span> })}
+            {caption}
             {bars}
         </div>
     }.into_any()
@@ -368,11 +408,23 @@ pub(super) fn AccountRow(
     };
     let blocks = a.model_blocks.clone();
     let aid = a.id.clone();
-    let email = a
-        .endpoint
-        .as_ref()
-        .map(|e| format!("{} · {}", e.host(), e.default_model))
-        .or_else(|| a.email.clone().filter(|e| !e.is_empty()));
+    // Endpoint accounts show the path a request takes and the model a session
+    // gets when nothing more specific was chosen. The raw base URL (often a
+    // loopback tunnel) only goes in the hover text.
+    let (email, email_title) = match a.endpoint.as_ref() {
+        Some(e) => {
+            let route = a.route.clone().unwrap_or_else(|| e.host());
+            (
+                Some(format!("{route} · 账号默认模型 {}", model_label(&e.default_model))),
+                Some(format!(
+                    "接口地址 {}\n没有指定模型的会话用 {}（会话、工作区或全局里选了模型时以那里为准）",
+                    e.base_url, e.default_model
+                )),
+            )
+        }
+        None => (a.email.clone().filter(|e| !e.is_empty()), None),
+    };
+    let off = a.disabled;
     let signed_out = !a.disabled && pending.is_none() && a.status == "logged_out";
     let expired = signed_out && a.checked_at.is_some();
     let enroll_account = a.clone();
@@ -416,7 +468,7 @@ pub(super) fn AccountRow(
         }
     };
     view! {
-        <div class="acc-row" class:on=active>
+        <div class="acc-row" class:on=active class:off=off>
             <span class="acc-check">
                 {active
                     .then(|| {
@@ -429,7 +481,7 @@ pub(super) fn AccountRow(
             </span>
             <span class="name">
                 <b title=title>{a.label.clone()}</b>
-                {email.map(|e| view! { <div class="acc-sub">{e}</div> })}
+                {email.map(|e| view! { <div class="acc-sub" title=email_title>{e}</div> })}
                 {a.native_config_dir.clone().map(|path| {
                     let label = format!("CLI 配置目录 · {path}");
                     view! { <div class="acc-sub" title=label.clone()>{label.clone()}</div> }
@@ -518,9 +570,9 @@ pub(super) fn AccountRow(
                         }
                     })}
             </span>
-            <div class="quota">{quota(&a)}</div>
+            <div class="quota">{(!off).then(|| quota(&a))}</div>
             <span class="last">
-                {a.last_used_at.as_deref().map_or_else(|| "—".to_owned(), fmt::ago)}
+                {(!off).then(|| a.last_used_at.as_deref().map_or_else(|| "—".to_owned(), fmt::ago))}
             </span>
             <span class="act">
                 {(!active)

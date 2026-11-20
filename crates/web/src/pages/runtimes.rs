@@ -14,6 +14,7 @@ use super::agents;
 
 mod account_form;
 pub(crate) mod accounts;
+pub(crate) mod freshness;
 mod detail;
 mod global_sync;
 mod overview;
@@ -46,6 +47,8 @@ pub fn account_status(a: &Account) -> (&'static str, Tone) {
         ("已停用", Tone::Other)
     } else if a.registration_needed().is_some() {
         ("已导入 · 待登记", Tone::Attention)
+    } else if a.status != "logged_out" && recent_ok_secs(a).is_some() {
+        ("正常", Tone::Other)
     } else if a.native_claude() && a.status == "unknown" {
         ("已登记", Tone::Other)
     } else if a.kind == "token" && a.status == "unknown" {
@@ -65,9 +68,28 @@ pub fn account_status(a: &Account) -> (&'static str, Tone) {
     }
 }
 
+/// Seconds since a request on this account last succeeded, if recent.
+pub fn recent_ok_secs(a: &Account) -> Option<i64> {
+    if a.disabled {
+        return None;
+    }
+    freshness::recent_ok(
+        a.last_ok_at.as_deref(),
+        freshness::now_from_ms(js_sys::Date::now()),
+    )
+}
+
 pub fn account_status_hint(a: &Account) -> String {
     if let Some(hint) = a.registration_needed() {
         return hint.to_owned();
+    }
+    if a.status != "logged_out"
+        && let Some(secs) = recent_ok_secs(a)
+    {
+        return format!(
+            "{}有成功的请求（依据：会话收到了模型输出）。超过 10 分钟没有请求时，改按登录检查结果显示",
+            freshness::short_ago(secs)
+        );
     }
     if a.native_claude() {
         return "已登记原 AMA 上的 CLI 配置目录和邮箱。每次启动会话时核对登录身份。".into();
@@ -304,6 +326,9 @@ pub fn AccountsSection(
                 }
                     .into_any();
             }
+            // Disabled accounts sink to the bottom; they render dimmed.
+            let mut list = list;
+            list.sort_by_key(|x| x.disabled);
             list.into_iter()
                 .map(|x| {
                     let active = on.as_deref() == Some(x.id.as_str());

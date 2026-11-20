@@ -274,6 +274,12 @@ pub struct Account {
     #[serde(default)]
     pub windows: Vec<QuotaWindow>,
     pub last_used_at: Option<String>,
+    /// Newest model output seen on this account in the last couple of hours.
+    #[serde(default)]
+    pub last_ok_at: Option<String>,
+    /// Endpoint accounts: the path requests take, e.g. "经 ali → ama-1".
+    #[serde(default)]
+    pub route: Option<String>,
     #[serde(default)]
     pub config_dir: Option<String>,
     #[serde(default)]
