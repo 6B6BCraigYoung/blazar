@@ -31,6 +31,9 @@ pub struct Thread {
     pub handled: bool,
     #[serde(default)]
     pub auto: bool,
+    /// Background tasks still running after the turn is over.
+    #[serde(default)]
+    pub background: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

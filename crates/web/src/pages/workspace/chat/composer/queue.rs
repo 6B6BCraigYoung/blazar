@@ -9,6 +9,32 @@ use crate::queue_note::others_note;
 use super::super::state::{Chat, Queued, edit_request};
 
 #[component]
+pub(super) fn BackgroundBand(chat: Chat) -> impl IntoView {
+    move || {
+        if chat.running.get() {
+            return None;
+        }
+        let view_id = chat.view.get()?;
+        let n = chat.threads.with(|t| {
+            t.iter()
+                .find(|x| x.id == view_id)
+                .map_or(0, |x| x.background)
+        });
+        super::super::queue_notes::background_note(n).map(|text| {
+            view! {
+                <div class="cb-band queue">
+                    <div class="cq-h">
+                        <span class="cq-dot"></span>
+                        <b>"Background"</b>
+                        <span class="muted">{text}</span>
+                    </div>
+                </div>
+            }
+        })
+    }
+}
+
+#[component]
 pub(super) fn QueueBand(chat: Chat) -> impl IntoView {
     move || {
         let view_id = chat.view.get();

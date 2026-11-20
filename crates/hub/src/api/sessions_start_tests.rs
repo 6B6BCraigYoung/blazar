@@ -2440,3 +2440,90 @@ async fn an_implicit_busy_followup_only_enters_the_latest_turn_in_the_workspace(
         }
     }
 }
+
+
+/// The fake transport's follower ends at once and would retire the session
+/// while the test is still arranging it; pin the session as running.
+async fn pin_running(st: &Shared, sid: SessionId) {
+    let mut running = st.running.write().await;
+    let entry = running.get_mut(&sid).expect("session is running");
+    entry.task.abort();
+    entry.task = tokio::spawn(std::future::pending());
+}
+
+fn long_ago() -> Option<std::time::Instant> {
+    std::time::Instant::now().checked_sub(crate::run::SETTLE_AFTER + std::time::Duration::from_secs(1))
+}
+
+#[tokio::test]
+async fn a_message_reaches_a_session_whose_turn_is_over_and_only_has_background_tasks() {
+    let (_dir, st, ws, fake) = fixture().await;
+    let Json(first) = prompt_fake(st.clone(), ws, fake.clone(), "claude")
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    let sid = SessionId(first["session_id"].as_str().unwrap().parse().unwrap());
+    pin_running(&st, sid).await;
+    let live = st.running.read().await[&sid].live.clone().unwrap();
+    {
+        // `idle` stayed false (stale bookkeeping) but the turn finished long ago
+        // and a background task keeps the process, with stdin still open, alive.
+        let mut s = live.state.lock().await;
+        s.pending_user = 0;
+        s.idle = false;
+        s.bg.insert("until-loop".into());
+        s.finished_at = long_ago();
+    }
+    let req = serde_json::from_value(
+        serde_json::json!({"text":"are you there?","agent":"claude","resume":true}),
+    )
+    .unwrap();
+    let t = fake.clone();
+    let Json(r) = prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_eq!(r["interjected"], true, "{r}");
+    assert_eq!(r["session_id"], sid.to_string());
+    let inputs = fake.inputs.lock().unwrap();
+    let (script, payload) = inputs.last().expect("message not written");
+    assert!(script.contains(&sid.to_string()) && payload.contains("are you there?"));
+    drop(inputs);
+    assert!(live.state.lock().await.finished_at.is_none());
+}
+
+#[tokio::test]
+async fn a_session_kept_alive_only_by_background_tasks_does_not_block_a_new_turn() {
+    let (_dir, st, ws, fake) = fixture().await;
+    let Json(first) = prompt_fake(st.clone(), ws, fake.clone(), "claude")
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    let sid = SessionId(first["session_id"].as_str().unwrap().parse().unwrap());
+    pin_running(&st, sid).await;
+    let live = st.running.read().await[&sid].live.clone().unwrap();
+    {
+        // stdin is already closed: no message can be written to this process.
+        let mut s = live.state.lock().await;
+        s.pending_user = 0;
+        s.idle = false;
+        s.eof_sent = true;
+        s.finished_at = long_ago();
+    }
+    // Still inside the grace period, the turn counts as in progress.
+    live.state.lock().await.finished_at = Some(std::time::Instant::now());
+    let req = serde_json::from_value(serde_json::json!({"text":"hello","agent":"claude"})).unwrap();
+    let t = fake.clone();
+    let Json(r) = prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_eq!(r["admitted"], false, "{r}");
+
+    live.state.lock().await.finished_at = long_ago();
+    let req = serde_json::from_value(serde_json::json!({"text":"hello","agent":"claude"})).unwrap();
+    let t = fake.clone();
+    let Json(r) = prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_ne!(r["admitted"], false, "{r}");
+    let new_sid = r["session_id"].as_str().unwrap();
+    assert_ne!(new_sid, sid.to_string(), "must be a fresh process");
+    assert!(!fake.killed.load(Ordering::SeqCst), "the old process must not be killed");
+}

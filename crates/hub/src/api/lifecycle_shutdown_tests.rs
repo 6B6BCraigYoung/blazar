@@ -127,6 +127,7 @@ impl Fixture {
                 bg: Default::default(),
                 idle: false,
                 test_review_until: None,
+                finished_at: None,
                 app: Default::default(),
             }),
         });

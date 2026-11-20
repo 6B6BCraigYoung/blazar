@@ -199,6 +199,7 @@ pub async fn workspace_sessions(
             .unwrap_or_default()
     };
     let mut idle = std::collections::HashSet::new();
+    let mut background = std::collections::HashMap::new();
     for r in &rows {
         if let Ok(Some(sid)) = r.try_get::<Option<String>, _>("latest")
             && r.try_get::<Option<String>, _>("status")
@@ -208,6 +209,10 @@ pub async fn workspace_sessions(
                 == Some("running")
             && crate::run::between_turns(&st, &sid).await
         {
+            let n = crate::run::background_tasks(&st, &sid).await;
+            if n > 0 {
+                background.insert(sid.clone(), n);
+            }
             idle.insert(sid);
         }
     }
@@ -237,6 +242,8 @@ pub async fn workspace_sessions(
                     "account": r.try_get::<Option<String>, _>("account").unwrap_or(None),
                     "runtime": r.try_get::<String, _>("runtime_kind").unwrap_or_default(),
                     "status": status,
+                    // Background tasks still running after the turn is over.
+                    "background": latest.as_ref().and_then(|l| background.get(l)).copied().unwrap_or(0),
                     "cause": r.try_get::<Option<String>, _>("cause").unwrap_or(None),
                     "handled": r.try_get::<Option<bool>, _>("handled").unwrap_or(None) == Some(true),
                     "auto": r.try_get::<Option<bool>, _>("routed").unwrap_or(None) == Some(true),

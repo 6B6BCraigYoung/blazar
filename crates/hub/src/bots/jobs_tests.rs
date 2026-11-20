@@ -519,6 +519,7 @@ async fn session_jobs_resume_an_idle_thread_and_interject_into_a_running_one() {
                 bg: Default::default(),
                 idle: false,
                 test_review_until: None,
+                finished_at: None,
                 app: Default::default(),
             }),
         })

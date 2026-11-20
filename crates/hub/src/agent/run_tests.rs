@@ -151,6 +151,7 @@ fn fixture_live(run: DetachedRun) -> Arc<Live> {
             bg: Default::default(),
             idle: false,
             test_review_until: None,
+            finished_at: None,
             app: Default::default(),
         }),
     })
@@ -1986,6 +1987,7 @@ async fn devin_ctx(dir: &tempfile::TempDir, ctx: &Ctx, fake: &Arc<FakeTransport>
             bg: Default::default(),
             idle: false,
             test_review_until: None,
+            finished_at: None,
             app: AppTurn {
                 acp: true,
                 first: Some(("fix calc.py".into(), Vec::new())),

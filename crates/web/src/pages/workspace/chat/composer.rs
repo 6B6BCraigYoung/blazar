@@ -27,7 +27,7 @@ mod usage;
 
 use pickers::{FilesPop, agent_pop, mcp_pop, mode_pop, model_pop, plus_pop, slash_pop, style_pop};
 use presentation::{eff_label, icon, model_name, svg};
-use queue::{FailedEditor, QueueBand, QueueEditor};
+use queue::{BackgroundBand, FailedEditor, QueueBand, QueueEditor};
 use status::{NoAgent, RateBanner, Tray};
 use usage::{context_usage, usage_pop};
 
@@ -1000,6 +1000,7 @@ pub fn Composer(
                         }
                     })
             }}
+            <BackgroundBand chat />
             <QueueBand chat />
             {move || {
                 let thread = chat.view.get();

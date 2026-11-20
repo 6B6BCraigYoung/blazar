@@ -313,7 +313,7 @@ pub async fn send_now(
     if busy(&st, ws).await {
         return fail(
             StatusCode::CONFLICT,
-            "Agent is still running: wait for this turn to finish, or send the message mid-turn",
+            "A turn is still in progress in this workspace; the message will go out when it finishes (or add it to the running turn instead)",
         );
     }
     match dispatch_one(&st, ws, &qid).await {
@@ -322,12 +322,18 @@ pub async fn send_now(
     }
 }
 
+/// Whether a turn is really in progress in the workspace. A session whose turn
+/// is over and which only lives on for background tasks is not: a message can
+/// go to it (or start a fresh turn) right away.
 async fn busy(st: &Shared, ws: WorkspaceId) -> bool {
-    st.running
-        .read()
-        .await
-        .values()
-        .any(|r| r.workspace_id == ws)
+    for (_, live) in crate::run::sessions_in(st, ws).await {
+        let Some(live) = live else { return true };
+        let s = live.state.lock().await;
+        if !(live.interactive && (s.takes_input() || s.lingering())) {
+            return true;
+        }
+    }
+    false
 }
 
 fn dispatch_one<'a>(
@@ -457,7 +463,7 @@ async fn hold(st: &Shared, ws: WorkspaceId, qid: &str, raw: &str, why: &str) {
     changed(st, ws);
 }
 
-async fn dispatch(st: Shared, ws: WorkspaceId, thread: Option<String>) {
+pub(crate) async fn dispatch(st: Shared, ws: WorkspaceId, thread: Option<String>) {
     let qid: Option<String> = sqlx::query_scalar(
         "SELECT id FROM queued_messages WHERE workspace_id = ?1 AND held IS NULL
          ORDER BY (COALESCE(thread_id, '') = ?2) DESC, created_at LIMIT 1",
@@ -1263,6 +1269,82 @@ mod queue_tests {
         assert!(parts.contains(&"first addition"));
         assert!(parts.contains(&"second addition"));
         assert_eq!(request["images"].as_array().unwrap().len(), 2);
+    }
+
+    fn live_with(f: impl FnOnce(&mut crate::run::LiveState)) -> std::sync::Arc<crate::run::Live> {
+        let mut state = crate::run::LiveState {
+            next_seq: 1,
+            pending_user: 0,
+            unreplayed: Vec::new(),
+            user_no: 0,
+            eof_sent: false,
+            interrupt_requested: false,
+            interrupted_at: None,
+            bg: Default::default(),
+            idle: false,
+            test_review_until: None,
+            finished_at: None,
+            app: Default::default(),
+        };
+        f(&mut state);
+        std::sync::Arc::new(crate::run::Live {
+            run: blazar_transport::detached::DetachedRun::attach(
+                std::sync::Arc::new(blazar_transport::LocalTransport),
+                "/nonexistent".into(),
+                "s".into(),
+            ),
+            interactive: true,
+            state: tokio::sync::Mutex::new(state),
+        })
+    }
+
+    async fn busy_with(live: std::sync::Arc<crate::run::Live>) -> bool {
+        let (st, ws) = queued().await;
+        let sid = SessionId::new();
+        st.running.write().await.insert(
+            sid,
+            crate::state::RunningSession {
+                workspace_id: ws,
+                task: tokio::spawn(std::future::pending()),
+                killer: None,
+                live: Some(live),
+            },
+        );
+        let busy = busy(&st, ws).await;
+        st.running.write().await.remove(&sid).unwrap().task.abort();
+        busy
+    }
+
+    #[tokio::test]
+    async fn only_background_tasks_left_does_not_count_as_a_turn_in_progress() {
+        let long_ago = std::time::Instant::now()
+            .checked_sub(crate::run::SETTLE_AFTER + std::time::Duration::from_secs(1));
+        // Mid-turn.
+        assert!(busy_with(live_with(|_| {})).await);
+        // Turn just finished: still in its grace period.
+        assert!(
+            busy_with(live_with(|s| s.finished_at = Some(std::time::Instant::now()))).await
+        );
+        // Finished a while ago; stdin open, bookkeeping stale.
+        assert!(!busy_with(live_with(|s| s.finished_at = long_ago)).await);
+        // Idle between turns with a background task.
+        assert!(
+            !busy_with(live_with(|s| {
+                s.idle = true;
+                s.bg.insert("b1".into());
+            }))
+            .await
+        );
+        // Stdin closed, process kept alive by background tasks.
+        assert!(
+            !busy_with(live_with(|s| {
+                s.eof_sent = true;
+                s.finished_at = long_ago;
+            }))
+            .await
+        );
+        // A new activity resets the clock: busy again.
+        assert!(busy_with(live_with(|s| s.eof_sent = true)).await);
     }
 
     #[tokio::test]

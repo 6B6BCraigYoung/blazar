@@ -274,7 +274,14 @@ impl Chat {
             }
             .await;
             if let Err(e) = r {
-                toast_error_en("Couldn't send", &e);
+                match act {
+                    // The reason is the whole point of this toast: say it.
+                    "send" => toast(crate::pages::workspace::chat::queue_notes::send_failure_text(
+                        &e.message,
+                        e.detail.as_deref(),
+                    )),
+                    _ => toast_error_en("Couldn't send", &e),
+                }
             }
             self.load_queue();
         });

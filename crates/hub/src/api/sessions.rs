@@ -284,6 +284,25 @@ async fn beside(
     Some(admission)
 }
 
+/// Admission beside sessions that are alive only for their background tasks:
+/// their stdin is closed and their turn is long over, so a message cannot reach
+/// them and must not wait for them. They keep running; the message starts a new
+/// turn in a fresh process.
+async fn beside_lingering(st: &Shared, ws: WorkspaceId) -> Option<crate::state::AdmitGuard> {
+    let admission = st.quiesce(ws).ok()?;
+    let running = crate::run::sessions_in(st, ws).await;
+    if running.is_empty() {
+        return None;
+    }
+    for (_, live) in &running {
+        let live = live.as_ref()?;
+        if !live.interactive || !live.state.lock().await.lingering() {
+            return None;
+        }
+    }
+    Some(admission)
+}
+
 async fn prompt_inner(
     st: Shared,
     id: String,
@@ -503,6 +522,12 @@ async fn prompt_inner(
                 beside(&st, workspace_id, true, None).await
             } else {
                 None
+            };
+            let beside = match beside {
+                None if !req.interject && req.retry_thread.is_none() => {
+                    beside_lingering(&st, workspace_id).await
+                }
+                other => other,
             };
             match beside {
                 Some(guard) => guard,
@@ -1402,6 +1427,7 @@ async fn prompt_inner(
                 bg: std::collections::HashSet::new(),
                 idle: false,
                 test_review_until: None,
+                finished_at: None,
                 app: crate::run::AppTurn {
                     enabled: app_server,
                     acp,

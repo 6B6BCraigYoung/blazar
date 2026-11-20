@@ -62,7 +62,38 @@ pub struct LiveState {
     pub idle: bool,
     pub test_review_until: Option<tokio::time::Instant>,
 
+    /// When the last turn reported `finished`; cleared by any new activity or
+    /// input. A session whose turn has been over for [`SETTLE_AFTER`] is only
+    /// alive for its background tasks (or because a bookkeeping flag stayed
+    /// stuck), so it must never keep a user's message waiting.
+    pub finished_at: Option<std::time::Instant>,
+
     pub app: AppTurn,
+}
+
+/// How long after `finished` a session counts as settled.
+pub const SETTLE_AFTER: Duration = Duration::from_secs(15);
+
+impl LiveState {
+    /// The turn has been over for a while and nothing new has started.
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        self.finished_at.is_some_and(|t| t.elapsed() >= SETTLE_AFTER)
+    }
+
+    /// A message written to this session's stdin would start a new turn
+    /// (claude's stream-json input accepts messages while background tasks run).
+    #[must_use]
+    pub fn takes_input(&self) -> bool {
+        !self.eof_sent && !self.interrupt_requested && (self.idle || self.settled())
+    }
+
+    /// Input is closed and the process is still alive: only its background
+    /// tasks keep it going. A message needs a new process (resume).
+    #[must_use]
+    pub fn lingering(&self) -> bool {
+        self.eof_sent && !self.interrupt_requested && self.settled()
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -306,6 +337,40 @@ fn wait_for_test_review(ctx: &Ctx, state: &mut LiveState, until: tokio::time::In
     });
 }
 
+/// A finished turn normally ends its process, and that is when queued messages
+/// go out. A process kept alive by background tasks never ends, so after the
+/// settle period the queue is flushed into it (or into a fresh turn) instead of
+/// waiting for the tasks forever.
+fn flush_queue_when_settled(ctx: &Ctx) {
+    let (st, sid, ws, live) = (ctx.st.clone(), ctx.sid, ctx.ws, ctx.live.clone());
+    ctx.st.services.spawn(async move {
+        let (finished, delay) = {
+            let s = live.state.lock().await;
+            // Idle with known background tasks takes input right away; only
+            // guard against the CLI starting a follow-up turn on its own.
+            let quick = s.idle && !s.bg.is_empty();
+            (
+                s.finished_at,
+                if quick {
+                    Duration::from_secs(1)
+                } else {
+                    SETTLE_AFTER + Duration::from_millis(500)
+                },
+            )
+        };
+        tokio::time::sleep(delay).await;
+        let still_over = {
+            let s = live.state.lock().await;
+            s.finished_at == finished && (s.settled() || s.takes_input() || s.lingering())
+        };
+        if !still_over || !st.running.read().await.contains_key(&sid) {
+            return;
+        }
+        let thread = thread_of(&st, sid).await.map(|(t, _)| t);
+        crate::chat::dispatch(st, ws, thread).await;
+    });
+}
+
 fn settle_later(live: Arc<Live>) {
     tokio::spawn(async move {
         let seq = live.state.lock().await.next_seq;
@@ -338,7 +403,22 @@ pub async fn between_turns(st: &Shared, sid: &str) -> bool {
         return false;
     };
     let s = live.state.lock().await;
-    live.interactive && s.idle && !s.eof_sent
+    live.interactive && (s.takes_input() || s.lingering())
+}
+
+/// How many background tasks the session still has running, once its turn is over.
+pub async fn background_tasks(st: &Shared, sid: &str) -> usize {
+    let Ok(sid) = sid.parse().map(SessionId) else {
+        return 0;
+    };
+    let live = {
+        let r = st.running.read().await;
+        r.get(&sid).and_then(|x| x.live.clone())
+    };
+    match live {
+        Some(l) => l.state.lock().await.bg.len(),
+        None => 0,
+    }
 }
 
 pub async fn release_idle(st: &Shared, sid: SessionId) -> bool {
@@ -514,7 +594,7 @@ pub(crate) async fn send_to_idle_target(
         };
         {
             let s = live.state.lock().await;
-            if !live.interactive || !s.idle || s.eof_sent || s.interrupt_requested {
+            if !live.interactive || !s.takes_input() {
                 continue;
             }
         }
@@ -792,7 +872,10 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
                 let n = take_replayed(&mut state.unreplayed, text);
                 state.pending_user = state.pending_user.saturating_sub(n);
             }
-            EntryKind::Finished(_) => p.saw_finished = true,
+            EntryKind::Finished(_) => {
+                p.saw_finished = true;
+                state.finished_at = Some(std::time::Instant::now());
+            }
             EntryKind::BackgroundTask {
                 task_id, status, ..
             } => {
@@ -804,7 +887,10 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
             }
             EntryKind::AssistantMessage { .. }
             | EntryKind::ToolUse { .. }
-            | EntryKind::Thinking { .. } => state.idle = false,
+            | EntryKind::Thinking { .. } => {
+                state.idle = false;
+                state.finished_at = None;
+            }
             _ => {}
         }
     }
@@ -900,6 +986,7 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
                 }
             }
         }
+        flush_queue_when_settled(ctx);
         let node = ctx.node.clone();
         ctx.spawn_host_automation(|st, hook| async move {
             let t = st.transport(&node);
@@ -1523,6 +1610,7 @@ pub(crate) async fn interject_guarded(
                 .map_err(|e| format!("Write failed: {e}"))?;
         }
         s.idle = false;
+        s.finished_at = None;
         if !crate::api::is_slash_command(text) {
             s.pending_user += 1;
             s.unreplayed.push(sent.trim().to_owned());
@@ -2177,6 +2265,7 @@ pub(crate) async fn rejoin(st: &Shared, r: Rejoin, adopted: bool) -> bool {
             bg,
             idle: false,
             test_review_until: None,
+            finished_at: None,
             app: recovered,
         }),
     });
@@ -2210,6 +2299,7 @@ pub(crate) async fn rejoin(st: &Shared, r: Rejoin, adopted: bool) -> bool {
     if last_finished && live.interactive {
         let mut s = live.state.lock().await;
         s.pending_user = 0;
+        s.finished_at = Some(std::time::Instant::now());
         if !s.eof_sent {
             if !s.bg.is_empty() {
                 s.idle = true;

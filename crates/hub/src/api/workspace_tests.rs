@@ -1212,6 +1212,7 @@ pub(crate) async fn verify_shell_via_router(
                 bg: Default::default(),
                 idle: true,
                 test_review_until: None,
+                finished_at: None,
                 app: Default::default(),
             }),
         });
