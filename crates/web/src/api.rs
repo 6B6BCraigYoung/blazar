@@ -319,6 +319,8 @@ pub struct AccountEndpoint {
     pub preset: Option<String>,
     #[serde(default = "sees_images")]
     pub images: bool,
+    #[serde(default)]
+    pub direct: bool,
 }
 
 const fn sees_images() -> bool {
@@ -396,7 +398,9 @@ impl Account {
     pub fn usable(&self) -> bool {
         !self.disabled
             && self.status != "logged_out"
-            && (self.provider != "claude" || self.native_claude())
+            && (self.provider != "claude"
+                || self.native_claude()
+                || self.endpoint.as_ref().is_some_and(|e| e.direct))
     }
 }
 
