@@ -11,10 +11,10 @@ const PROBE: &str = r#"PX="${https_proxy:-${HTTPS_PROXY:-${ALL_PROXY:-${all_prox
 echo "proxy=$PX"
 if ! command -v curl >/dev/null 2>&1; then echo nocurl; exit 0; fi
 if [ -n "$PX" ]; then
-  if curl -s -o /dev/null --max-time 5 "$PX" 2>/dev/null; then echo proxyok=1; else echo proxyok=0; fi
+  if curl -q -s -o /dev/null --max-time 5 "$PX" 2>/dev/null; then echo proxyok=1; else echo proxyok=0; fi
 fi
 for i in 1 2 3 4 5; do
-  echo "s=$(curl -s -o /dev/null -w '%{http_code}:%{time_total}' --max-time 10 https://api.anthropic.com/v1/models 2>/dev/null || echo 000:0)"
+  echo "s=$(curl -q -s -o /dev/null -w '%{http_code}:%{time_total}' --max-time 10 https://api.anthropic.com/v1/models 2>/dev/null || echo 000:0)"
 done
 "#;
 
@@ -148,21 +148,29 @@ fn parse(raw: &str, ssh_ok: bool) -> ClaudeLink {
 }
 
 async fn run(st: &Shared, node: &str) -> ClaudeLink {
-    let env = if node == "local" {
-        Vec::new()
+    if !matches!(node, "ama-0" | "ama-1") {
+        return ClaudeLink {
+            state: ClaudeLinkState::Unknown,
+            route: "使用账号绑定的 AMA 出口".into(),
+            detail: Some("工作区机器不直接探测 Claude".into()),
+            latency_ms: None,
+            loss: 0.0,
+            checked_at: None,
+        };
+    }
+    let spec = if crate::accounts::has_ama_accounts(st).await {
+        ExecSpec::new("/usr/bin/env").args(["-i", "PATH=/usr/bin:/bin", "/bin/sh", "-c", PROBE])
     } else {
-        crate::proxy::node_net_env(st, node).await
+        let exports: String = crate::proxy::node_net_env(st, node)
+            .await
+            .iter()
+            .map(|(k, v)| format!("export {k}={}\n", quote(v)))
+            .collect();
+        ExecSpec::new("bash")
+            .arg("-lc")
+            .arg(format!("{exports}{PROBE}"))
     };
-    let exports: String = env
-        .iter()
-        .map(|(k, v)| format!("export {k}={}\n", quote(v)))
-        .collect();
-    let script = format!("{exports}{PROBE}");
-    match st
-        .transport(node)
-        .exec(ExecSpec::new("bash").arg("-lc").arg(script))
-        .await
-    {
+    match st.transport(node).exec(spec).await {
         Ok(out) => parse(&out.stdout, true),
         Err(_) => parse("", false),
     }

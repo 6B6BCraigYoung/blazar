@@ -63,6 +63,10 @@ jobs:
       - name: Mesh engine
         shell: bash
         run: scripts/fetch-easytier.sh ${{ matrix.engine }}
+      - name: Build offline test VM helpers
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: sh scripts/build-test-vm.sh
       - name: Updater bundle config
         if: vars.BLAZAR_UPDATER_PUBKEY != ''
         shell: bash

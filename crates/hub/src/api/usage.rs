@@ -137,9 +137,15 @@ pub async fn workspace_detail(
     })))
 }
 
+#[derive(Default, Deserialize)]
+pub struct WorkspaceThreadQuery {
+    thread: Option<String>,
+}
+
 pub async fn workspace_sessions(
     State(st): State<Shared>,
     Path(id): Path<String>,
+    Query(q): Query<WorkspaceThreadQuery>,
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
     let rows = sqlx::query(
         "SELECT t.thread, r.title, r.created_at,
@@ -172,11 +178,13 @@ pub async fn workspace_sessions(
                 (SELECT MAX(e.ts) FROM events e JOIN sessions x ON x.id = e.session_id
                    WHERE COALESCE(x.thread_id, x.id) = t.thread) AS last_at,
                 (SELECT MAX(x.created_at) FROM sessions x WHERE COALESCE(x.thread_id, x.id) = t.thread) AS touched
-         FROM (SELECT DISTINCT COALESCE(thread_id, id) AS thread FROM sessions WHERE workspace_id = ?1) t
-         JOIN sessions r ON r.id = t.thread
+         FROM (SELECT DISTINCT COALESCE(thread_id, id) AS thread FROM sessions WHERE workspace_id = ?1
+               AND (?2 IS NULL OR COALESCE(thread_id, id) = ?2)) t
+         JOIN sessions r ON r.id = t.thread AND r.workspace_id = ?1
          ORDER BY touched DESC LIMIT 50",
     )
     .bind(&id)
+    .bind(q.thread.as_deref())
     .fetch_all(st.db.pool())
     .await?;
     let first_line = |payload: Option<String>| -> String {

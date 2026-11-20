@@ -1,6 +1,6 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos_router::hooks::use_params_map;
+use leptos_router::hooks::{use_params_map, use_query_map};
 use serde_json::{Value, json};
 
 use crate::api::{self, Account, Accounts, Runtime, Runtimes};
@@ -44,6 +44,12 @@ pub fn account_status(a: &Account) -> (&'static str, Tone) {
     let endpoint = a.kind == "endpoint";
     if a.disabled {
         ("已停用", Tone::Other)
+    } else if a.registration_needed().is_some() {
+        ("已导入 · 待登记", Tone::Attention)
+    } else if a.native_claude() && a.status == "unknown" {
+        ("已登记", Tone::Other)
+    } else if a.kind == "token" && a.status == "unknown" {
+        ("已导入", Tone::Other)
     } else if endpoint && a.status == "logged_out" {
         ("密钥无效", Tone::Attention)
     } else if endpoint && a.status == "ok" && !check_is_stale(a) {
@@ -60,6 +66,12 @@ pub fn account_status(a: &Account) -> (&'static str, Tone) {
 }
 
 pub fn account_status_hint(a: &Account) -> String {
+    if let Some(hint) = a.registration_needed() {
+        return hint.to_owned();
+    }
+    if a.native_claude() {
+        return "已登记原 AMA 上的 CLI 配置目录和邮箱。每次启动会话时核对登录身份。".into();
+    }
     let checked = a
         .checked_at
         .as_deref()
@@ -80,8 +92,13 @@ pub fn account_status_hint(a: &Account) -> String {
 }
 
 pub fn runtime_status(rt: &Runtime, active: Option<&Account>) -> (&'static str, Tone) {
-    if !rt.installed {
-        return ("未安装", Tone::Attention);
+    if rt.id == "claude"
+        && let Some(a) = active.filter(|a| a.registration_needed().is_some())
+    {
+        return account_status(a);
+    }
+    if !rt.installed && !(rt.id == "claude" && active.is_some_and(Account::native_claude)) {
+        return ("本机未安装", Tone::Attention);
     }
     if WITH_ACCOUNTS.iter().any(|x| x.0 == rt.id) {
         return match active {
@@ -105,6 +122,7 @@ pub fn active_account(a: &Accounts, provider: &str) -> Option<Account> {
 pub fn RuntimesPage() -> impl IntoView {
     let bus = use_bus();
     let rescan = RwSignal::new(0u32);
+    crate::refocus::on_refocus(move || rescan.update(|n| *n += 1));
     let runtimes = LocalResource::new(move || {
         rescan.track();
         api::get::<Runtimes>("/api/runtimes")
@@ -139,23 +157,27 @@ pub fn RuntimesPage() -> impl IntoView {
                         .into_any()
                 }
                 Some(Ok(r)) => {
-                    let (inst, missing): (Vec<Runtime>, Vec<Runtime>) = r
+                    // The notebook hosts the import form even before the first AMA is enrolled.
+                    let (available, missing): (Vec<Runtime>, Vec<Runtime>) = r
                         .runtimes
                         .into_iter()
-                        .partition(|x| x.installed);
-                    let brains = inst.iter().any(|x| x.remote_hands && x.authed != Some(false));
-                    let empty = inst.is_empty();
+                        .partition(|x| x.installed || x.id == "claude");
+                    let brains = available.iter().any(|x| x.installed && x.remote_hands && x.authed != Some(false))
+                        || accounts.get().and_then(Result::ok).is_some_and(|list| {
+                            list.accounts.iter().any(|a| a.native_claude() && a.usable())
+                        });
+                    let empty = available.is_empty();
                     view! {
                         {empty
                             .then(|| {
                                 view! {
                                     <EmptyState
                                         title="还没装 Claude Code 或 Codex"
-                                        detail="安装 Claude Code 或 Codex 后，重新扫描即可添加账号。"
+                                        detail="请重新扫描软件清单。"
                                     />
                                 }
                             })}
-                        {inst
+                        {available
                             .into_iter()
                             .map(|rt| view! { <RuntimeCard rt accounts /> })
                             .collect_view()}
@@ -164,7 +186,7 @@ pub fn RuntimesPage() -> impl IntoView {
                             .then(|| {
                                 view! {
                                     <div class="card notice">
-                                        "添加或登录一个 Claude Code / Codex 账号，即可开始对话。"
+                                        "在 Claude Code 的账号页添加账号，登记原 AMA、远端配置目录和登录邮箱。"
                                     </div>
                                 }
                             })}
@@ -210,6 +232,7 @@ pub fn RuntimesPage() -> impl IntoView {
 #[derive(Clone, PartialEq)]
 pub enum Form {
     Add,
+    NativeEnrollment(Account),
     Token(Account),
     Plan(Account),
 }
@@ -223,6 +246,8 @@ pub fn AccountsSection(
 ) -> impl IntoView {
     let form = form.unwrap_or_else(|| RwSignal::new(None));
     let menu = RwSignal::new(None::<String>);
+    let params = use_params_map();
+    let query = use_query_map();
     let p2 = provider.clone();
     view! {
         {head
@@ -254,7 +279,22 @@ pub fn AccountsSection(
                 Some(Ok(a)) => a,
             };
             let on = a.active(&p2);
-            let list = a.accounts.into_iter().filter(|x| x.provider == p2).collect::<Vec<_>>();
+            let original = if p2 == "claude" && params.with(|p| p.get("id")).as_deref() == Some("claude") {
+                query.with(|q| q.get("account")).filter(|id| !id.is_empty())
+            } else {
+                None
+            };
+            let list = a.accounts.into_iter()
+                .filter(|x| x.provider == p2 && original.as_ref().is_none_or(|id| x.id == *id))
+                .collect::<Vec<_>>();
+            if list.is_empty() && original.is_some() {
+                return view! {
+                    <EmptyState
+                        title="找不到这次对话的原账号"
+                        detail="请在笔记本的账号记录中核对此对话使用的 Claude 账号。"
+                    />
+                }.into_any();
+            }
             if list.is_empty() {
                 return view! {
                     <EmptyState
@@ -302,6 +342,7 @@ pub fn AccountsSection(
                                 .map(|a| a.endpoint_presets)
                                 .unwrap_or_default()
                             on_close=move || form.set(None)
+                            on_saved=Callback::new(move |_| accounts.refetch())
                         />
                     }
                 })
@@ -325,11 +366,10 @@ pub async fn install_here(id: &str) -> Result<Value, api::ApiError> {
 
 pub fn login(a: &Account) {
     let id = a.id.clone();
-    let cmd = if a.provider == "claude" {
-        "claude auth login"
-    } else {
-        "codex login"
-    };
+    if a.provider != "codex" {
+        return;
+    }
+    let cmd = "codex login";
     let product = crate::vocab::term(&a.provider);
     term_dialog::open(TermLogin {
         title: match &a.config_dir {
@@ -343,7 +383,7 @@ pub fn login(a: &Account) {
         )),
         path: format!("/api/accounts/{}/login/ws", api::enc(&a.id)),
         verify_node: None,
-        after: Callback::new(move |_| {
+        after: std::rc::Rc::new(move |_| {
             let id = id.clone();
             spawn_local(async move {
                 match api::send::<Value>(
@@ -374,7 +414,7 @@ pub fn login(a: &Account) {
     });
 }
 
-pub fn node_login(node: String, after: Callback<bool>) {
+pub fn node_login(node: String, after: impl Fn(bool) + 'static) {
     let shown = crate::fmt::machine(&node);
     term_dialog::open(TermLogin {
         title: format!("在 {shown} 上登录 Codex"),
@@ -384,7 +424,7 @@ pub fn node_login(node: String, after: Callback<bool>) {
         detail: None,
         path: format!("/api/nodes/{}/login/codex/ws", api::enc(&node)),
         verify_node: Some(node.clone()),
-        after,
+        after: std::rc::Rc::new(after),
     });
 }
 

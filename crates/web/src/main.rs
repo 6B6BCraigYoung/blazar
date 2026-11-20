@@ -1,4 +1,7 @@
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod account_input;
+#[cfg(any(target_arch = "wasm32", test))]
 mod action_gate;
 #[cfg(target_arch = "wasm32")]
 mod alerts;

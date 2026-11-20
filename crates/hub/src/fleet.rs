@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -82,11 +82,51 @@ pub struct Grant {
 
 struct Tunnel {
     port: u16,
-    child: tokio::process::Child,
+    child: Option<tokio::process::Child>,
+}
+
+impl Tunnel {
+    fn alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+}
+
+struct Relay {
+    port: u16,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn relay_router(st: &Shared) -> axum::Router {
+    axum::Router::new()
+        .route(PATH, axum::routing::post(remote_mcp))
+        .with_state(Arc::downgrade(st))
+}
+
+async fn remote_mcp(
+    State(st): State<Weak<crate::state::AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(st) = st.upgrade() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(grant) = grant_of(&st, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    mcp_reply(&st, Some(&grant), &body).await
 }
 
 #[derive(Default)]
 pub struct FleetState {
+    relay: tokio::sync::OnceCell<Relay>,
     grants: Mutex<HashMap<String, Grant>>,
     tunnels: tokio::sync::Mutex<HashMap<String, Tunnel>>,
 }
@@ -171,60 +211,63 @@ impl FleetState {
         }
     }
 
-    pub async fn tunnel_port(&self, st: &Shared, node: &str, hub_port: u16) -> anyhow::Result<u16> {
+    async fn relay_port(&self, st: &Shared) -> anyhow::Result<u16> {
+        let relay = self
+            .relay
+            .get_or_try_init(|| async {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+                let port = listener.local_addr()?.port();
+                let app = relay_router(st);
+                let server = tokio::spawn(async move {
+                    if let Err(error) = axum::serve(listener, app).await {
+                        tracing::warn!(target: "blazar::fleet", "工作区调度监听结束：{error}");
+                    }
+                });
+                std::io::Result::Ok(Relay { port, server })
+            })
+            .await?;
+        Ok(relay.port)
+    }
+
+    async fn tunnel_port(&self, st: &Shared, node: &str) -> anyhow::Result<u16> {
+        let relay_port = self.relay_port(st).await?;
         let mut tunnels = self.tunnels.lock().await;
-        let mut wanted = None;
-        if let Some(tunnel) = tunnels.get_mut(node) {
-            if matches!(tunnel.child.try_wait(), Ok(None)) {
+        let wanted = if let Some(tunnel) = tunnels.get_mut(node) {
+            if tunnel.alive() {
                 return Ok(tunnel.port);
             }
-            wanted = Some(tunnel.port);
-            tunnels.remove(node);
-        }
-        let tunnel = match wanted {
-            Some(port) => open_reusing(st, node, hub_port, port).await?,
-            None => open_tunnel(node, hub_port, None).await?,
+            Some(tunnel.port)
+        } else {
+            None
         };
+        let tunnel = open_tunnel(node, relay_port, wanted).await?;
         let port = tunnel.port;
         tunnels.insert(node.to_owned(), tunnel);
         Ok(port)
     }
 
-    async fn reopen(
-        &self,
-        st: &Shared,
-        node: &str,
-        hub_port: u16,
-        port: u16,
-    ) -> anyhow::Result<()> {
+    async fn reopen(&self, node: &str, relay_port: u16, port: u16) -> anyhow::Result<()> {
         let mut tunnels = self.tunnels.lock().await;
-        if tunnels
-            .get_mut(node)
-            .is_some_and(|t| matches!(t.child.try_wait(), Ok(None)))
-        {
-            return Ok(());
+        let tunnel = tunnels
+            .entry(node.to_owned())
+            .or_insert(Tunnel { port, child: None });
+        if !tunnel.alive() {
+            *tunnel = open_tunnel(node, relay_port, Some(tunnel.port)).await?;
         }
-        let tunnel = open_reusing(st, node, hub_port, port).await?;
-        tunnels.insert(node.to_owned(), tunnel);
         Ok(())
     }
 
-    pub async fn repair_tunnels(
-        &self,
-        st: &Shared,
-        hub_port: u16,
-    ) -> Vec<(String, Result<u16, String>)> {
+    async fn repair_tunnels(&self, relay_port: u16) -> Vec<(String, Result<u16, String>)> {
         let mut tunnels = self.tunnels.lock().await;
         let mut dead: Vec<(String, u16)> = Vec::new();
         for (n, t) in tunnels.iter_mut() {
-            if !matches!(t.child.try_wait(), Ok(None)) {
+            if !t.alive() {
                 dead.push((n.clone(), t.port));
             }
         }
         let mut out = Vec::new();
         for (node, port) in dead {
-            tunnels.remove(&node);
-            match open_reusing(st, &node, hub_port, port).await {
+            match open_tunnel(&node, relay_port, Some(port)).await {
                 Ok(t) => {
                     let got = t.port;
                     tunnels.insert(node.clone(), t);
@@ -251,29 +294,15 @@ fn allocated_port(line: &str) -> Option<u16> {
         .ok()
 }
 
-/// Reopen a reverse tunnel on the same port, reclaiming it first if a stale `sshd` from a
-/// past run still holds it (otherwise `ExitOnForwardFailure` makes ssh bail and the port
-/// would drift, cutting whatever remote agent was still reaching the hub on it).
-async fn open_reusing(st: &Shared, node: &str, hub_port: u16, port: u16) -> anyhow::Result<Tunnel> {
-    match open_tunnel(node, hub_port, Some(port)).await {
-        Ok(t) => Ok(t),
-        Err(e) => {
-            if crate::proxy::kill_remote_listener(st, node, port).await {
-                open_tunnel(node, hub_port, Some(port)).await
-            } else {
-                Err(e)
-            }
-        }
-    }
-}
-
-async fn open_tunnel(node: &str, hub_port: u16, wanted: Option<u16>) -> anyhow::Result<Tunnel> {
+async fn open_tunnel(node: &str, relay_port: u16, wanted: Option<u16>) -> anyhow::Result<Tunnel> {
     blazar_transport::validate_ssh_target(node).map_err(|error| anyhow::anyhow!("{error}"))?;
     let remote_port = wanted.unwrap_or(0);
     let mut child = tokio::process::Command::new("ssh")
         .args([
             "-o",
             "ConnectTimeout=10",
+            "-o",
+            "ControlPath=none",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -289,7 +318,7 @@ async fn open_tunnel(node: &str, hub_port: u16, wanted: Option<u16>) -> anyhow::
             "-N",
             "-R",
         ])
-        .arg(format!("127.0.0.1:{remote_port}:127.0.0.1:{hub_port}"))
+        .arg(format!("127.0.0.1:{remote_port}:127.0.0.1:{relay_port}"))
         .arg("--")
         .arg(node)
         .stdin(Stdio::null())
@@ -316,7 +345,10 @@ async fn open_tunnel(node: &str, hub_port: u16, wanted: Option<u16>) -> anyhow::
         return match (settled, child.try_wait()) {
             (Err(_), Ok(None)) | (Ok(_), Ok(None)) => {
                 tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-                Ok(Tunnel { port, child })
+                Ok(Tunnel {
+                    port,
+                    child: Some(child),
+                })
             }
             (Ok(last), _) => anyhow::bail!("ssh 没能按原端口 {port} 重建反向转发：{last}"),
             (Err(_), Ok(Some(status))) => {
@@ -340,15 +372,10 @@ async fn open_tunnel(node: &str, hub_port: u16, wanted: Option<u16>) -> anyhow::
     .await
     .map_err(|_| anyhow::anyhow!("等 {node} 分配回程端口超时"))??;
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    Ok(Tunnel { port, child })
-}
-
-fn hub_port() -> Option<u16> {
-    crate::office::HUB_URL
-        .get()?
-        .rsplit(':')
-        .next()
-        .and_then(|p| p.parse().ok())
+    Ok(Tunnel {
+        port,
+        child: Some(child),
+    })
 }
 
 pub async fn watchdog(st: Shared) {
@@ -357,10 +384,10 @@ pub async fn watchdog(st: Shared) {
         if st.fleet.tunnel_count() == 0 {
             continue;
         }
-        let Some(port) = hub_port() else {
+        let Some(relay) = st.fleet.relay.get() else {
             continue;
         };
-        for (node, result) in st.fleet.repair_tunnels(&st, port).await {
+        for (node, result) in st.fleet.repair_tunnels(relay.port).await {
             match result {
                 Ok(p) => {
                     tracing::info!(target: "blazar::fleet", "{node} 的调度回程断了，已按端口 {p} 重建")
@@ -461,16 +488,11 @@ pub async fn mcp_spec(
     if !force && !enabled(st).await {
         return Ok(None);
     }
-    let base = crate::office::HUB_URL.get().context("hub 地址还没就绪")?;
     let url = if node == "local" {
+        let base = crate::office::HUB_URL.get().context("hub 地址还没就绪")?;
         format!("{base}{PATH}")
     } else {
-        let hub_port: u16 = base
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse().ok())
-            .context("hub 地址里没有端口")?;
-        let port = st.fleet.tunnel_port(st, node, hub_port).await?;
+        let port = st.fleet.tunnel_port(st, node).await?;
         let _ = crate::office::kv_put(st, &tunnel_key(node), &json!(port)).await;
         format!("http://127.0.0.1:{port}{PATH}")
     };
@@ -541,7 +563,8 @@ pub async fn restore(st: &Shared) {
         tracing::warn!(target: "blazar::fleet", "清理过期的调度令牌失败: {error}");
     }
     let rows: Vec<(String, String, String, Option<String>)> =
-        sqlx::query_as("SELECT token_sha256, session_id, node, caller FROM fleet_grants")
+        sqlx::query_as("SELECT g.token_sha256, g.session_id, g.node, g.caller FROM fleet_grants g
+            JOIN sessions s ON s.id = g.session_id WHERE s.status = 'running' AND s.run_dir IS NOT NULL")
             .fetch_all(pool)
             .await
             .unwrap_or_default();
@@ -549,12 +572,16 @@ pub async fn restore(st: &Shared) {
         let Ok(id) = session.parse() else {
             continue;
         };
+        let Ok(caller) = caller.as_deref().map(serde_json::from_str).transpose() else {
+            tracing::warn!(target: "blazar::fleet", "会话 {id} 的调度权限记录损坏，跳过恢复");
+            continue;
+        };
         st.fleet.keep(
             digest,
             Grant {
                 session: SessionId(id),
                 node,
-                caller: caller.and_then(|c| serde_json::from_str(&c).ok()),
+                caller,
             },
         );
     }
@@ -565,16 +592,12 @@ pub async fn reopen_tunnels(st: Shared) {
     if nodes.is_empty() {
         return;
     }
-    let mut hub = hub_port();
-    for _ in 0..300 {
-        if hub.is_some() {
-            break;
+    let relay_port = match st.fleet.relay_port(&st).await {
+        Ok(port) => port,
+        Err(error) => {
+            tracing::warn!(target: "blazar::fleet", "无法恢复调度监听：{error}");
+            return;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        hub = hub_port();
-    }
-    let Some(hub) = hub else {
-        return;
     };
     for node in nodes {
         let Some(port) = crate::office::kv_get(&st, &tunnel_key(&node))
@@ -585,7 +608,7 @@ pub async fn reopen_tunnels(st: Shared) {
             tracing::warn!(target: "blazar::fleet", "没记下 {node} 的调度回程端口，重启前在那台机器上跑的会话用不了调度工具");
             continue;
         };
-        match st.fleet.reopen(&st, &node, hub, port).await {
+        match st.fleet.reopen(&node, relay_port, port).await {
             Ok(()) => {
                 tracing::info!(target: "blazar::fleet", "{node} 的调度回程已按端口 {port} 恢复")
             }
@@ -605,25 +628,40 @@ fn grant_of(st: &Shared, headers: &HeaderMap) -> Option<Grant> {
 }
 
 pub async fn mcp_http(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
-    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+    let grant = grant_of(&st, &headers);
+    if grant.is_none()
+        && !st
+            .auth
+            .get()
+            .is_some_and(|session| session.authorized_headers(&headers))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "调度令牌无效或已过期"})),
+        )
+            .into_response();
+    }
+    mcp_reply(&st, grant.as_ref(), &body).await
+}
+
+async fn mcp_reply(st: &Shared, grant: Option<&Grant>, body: &[u8]) -> Response {
+    let Ok(request) = serde_json::from_slice::<Value>(body) else {
         return (StatusCode::BAD_REQUEST, "Invalid JSON-RPC").into_response();
     };
-    let grant = grant_of(&st, &headers);
     let messages = match request {
         Value::Array(list) => list,
         single => vec![single],
     };
     let mut replies = Vec::new();
     for message in &messages {
-        if let Some(reply) = handle(&st, grant.as_ref(), message).await {
+        if let Some(reply) = handle(st, grant, message).await {
             replies.push(reply);
         }
     }
     if replies.is_empty() {
         return StatusCode::ACCEPTED.into_response();
     }
-    if replies.len() == 1 && !matches!(serde_json::from_slice::<Value>(&body), Ok(Value::Array(_)))
-    {
+    if replies.len() == 1 && !matches!(serde_json::from_slice::<Value>(body), Ok(Value::Array(_))) {
         return Json(replies.remove(0)).into_response();
     }
     Json(Value::Array(replies)).into_response()
@@ -843,7 +881,11 @@ async fn internal_request(
     let method: reqwest::Method = method
         .parse()
         .map_err(|_| format!("Unsupported method {method}"))?;
-    let mut request = reqwest::Client::new()
+    let mut request = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?
         .request(method, format!("{base}{path}"))
         .bearer_auth(token);
     for (k, v) in extra_headers {
@@ -889,6 +931,19 @@ mod tests {
         assert!(text.contains("parent-1") && text.contains("child-1"));
         assert!(text.contains("gpu-1") && text.contains("/data/orbit"));
         assert!(text.contains("send_prompt") && text.contains("copy_files"));
+    }
+
+    #[tokio::test]
+    async fn failed_reopen_preserves_the_port_for_the_next_retry() {
+        let fleet = FleetState::default();
+        // The invalid alias fails validation before an ssh process can start.
+        assert!(fleet.reopen("-invalid", 4242, 30000).await.is_err());
+        for _ in 0..2 {
+            let attempts = fleet.repair_tunnels(4242).await;
+            assert_eq!(attempts.len(), 1);
+            assert!(attempts[0].1.is_err());
+            assert_eq!(fleet.tunnels.lock().await["-invalid"].port, 30000);
+        }
     }
 
     #[test]
@@ -1114,6 +1169,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_relay_exposes_only_authorized_session_tools() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let root = tempfile::tempdir().unwrap();
+        let st = crate::state::AppState::with_services(
+            blazar_db::Db::open_in_memory().await.unwrap(),
+            "local".into(),
+            None,
+            crate::mesh::MeshCtx::new(None, root.path().to_owned()),
+            crate::services::Services::Isolated,
+        );
+        let relay = relay_router(&st);
+        let sid = SessionId::new();
+        let token = st.fleet.issue(sid, "fixture", None).unwrap();
+        let post = |path: &str, auth: Option<&str>| {
+            let mut request = Request::post(path);
+            if let Some(token) = auth {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            relay.clone().oneshot(
+                request
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            post(PATH, None).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(PATH, Some(&token)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        for path in ["/api/accounts", "/api/auth/session", "/"] {
+            assert_eq!(
+                post(path, Some(&token)).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        st.fleet.revoke(sid).await;
+        assert_eq!(
+            post(PATH, Some(&token)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
     async fn http_endpoint_speaks_json_rpc() {
         let db = blazar_db::Db::open_in_memory().await.unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -1124,11 +1227,17 @@ mod tests {
             crate::mesh::MeshCtx::new(None, root.path().to_path_buf()),
             crate::services::Services::Isolated,
         );
+        let token = st.fleet.issue(SessionId::new(), "fixture", None).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
         let post = |body: Value| {
+            let headers = headers.clone();
             let st = st.clone();
             async move {
-                let response =
-                    mcp_http(State(st), HeaderMap::new(), Bytes::from(body.to_string())).await;
+                let response = mcp_http(State(st), headers, Bytes::from(body.to_string())).await;
                 let status = response.status();
                 let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
                     .await

@@ -46,7 +46,6 @@ pub struct Turn {
     pub reply: String,
     pub failure: String,
     pub cause: Option<FailureCause>,
-    pub account: Option<String>,
 }
 
 fn head(text: &str, max: usize) -> String {
@@ -395,14 +394,6 @@ fn wants_model(status: &str, turn: &Turn) -> bool {
 
 async fn turn_of(st: &Shared, sid: SessionId) -> Turn {
     let id = sid.to_string();
-    let account: Option<String> =
-        sqlx::query_scalar::<_, Option<String>>("SELECT account_id FROM sessions WHERE id = ?1")
-            .bind(&id)
-            .fetch_optional(st.db.pool())
-            .await
-            .ok()
-            .flatten()
-            .flatten();
     let payloads: Vec<String> = sqlx::query_scalar(
         "SELECT payload FROM events WHERE session_id = ?1
            AND (payload LIKE '{\"type\":\"user_message\"%'
@@ -414,10 +405,7 @@ async fn turn_of(st: &Shared, sid: SessionId) -> Turn {
     .fetch_all(st.db.pool())
     .await
     .unwrap_or_default();
-    let mut turn = Turn {
-        account,
-        ..Turn::default()
-    };
+    let mut turn = Turn::default();
     for p in payloads {
         let Ok(v) = serde_json::from_str::<Value>(&p) else {
             continue;
@@ -472,8 +460,10 @@ pub async fn store(st: &Shared, sid: SessionId, ws: WorkspaceId, brief: &Brief) 
 pub async fn on_run_finished(st: Shared, sid: SessionId, ws: WorkspaceId, status: &'static str) {
     let turn = turn_of(&st, sid).await;
     let model = if wants_model(status, &turn) {
-        let brain = brain(&st, turn.account.as_deref()).await;
-        ask_model(&brain, status, &turn).await
+        match brain(&st, Some(sid)).await {
+            Some(brain) => ask_model(&brain, status, &turn).await,
+            None => None,
+        }
     } else {
         None
     };

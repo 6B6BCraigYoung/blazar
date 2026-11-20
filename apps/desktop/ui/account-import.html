@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>在本机导入 Claude 账号</title>
+  <link rel="stylesheet" href="account-import.css">
+  <script src="account-import.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1 id="title">在本机导入 Claude 账号</h1>
+    <p id="note">正在读取笔记本的账号信息…</p>
+    <section id="entry" hidden>
+      <fieldset id="fields" disabled>
+        <div id="create" hidden>
+          <label for="label">账号名称</label>
+          <input id="label" type="text" maxlength="40" autocomplete="off" spellcheck="false">
+          <label for="source">签发此 token 的原 AMA</label>
+          <select id="source">
+            <option value="">请选择原 AMA</option>
+            <option value="ama-0">ama-0</option>
+            <option value="ama-1">ama-1</option>
+          </select>
+        </div>
+        <dl id="replace" hidden>
+          <dt>账号</dt><dd id="account-label"></dd>
+          <dt>原 AMA</dt><dd id="account-source"></dd>
+          <dt>登记的登录邮箱</dt><dd id="account-email"></dd>
+        </dl>
+        <label for="secret">setup-token</label>
+        <input id="secret" type="password" autocomplete="off" autocapitalize="none" spellcheck="false">
+      </fieldset>
+      <div class="actions"><button type="button" id="save" disabled>导入到笔记本</button></div>
+    </section>
+    <p role="status" aria-live="polite" id="status"></p>
+  </main>
+</body>
+</html>

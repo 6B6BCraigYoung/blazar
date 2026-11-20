@@ -5,9 +5,16 @@ use crate::api::{self, Account, Accounts};
 use crate::storage;
 
 use super::{
-    ACC_RUNTIMES, AUTO_AGENT, AgentInfo, Catalog, Chat, Mode, ModelInfo, ModelList, ModelSel,
-    Prefs, Profile, Snippet, default_mode, modes_for,
+    AUTO_AGENT, AgentInfo, Catalog, Chat, Mode, ModelInfo, ModelList, ModelSel, Prefs, Profile,
+    Snippet, default_mode, modes_for,
 };
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AccountPick {
+    id: String,
+    agent: String,
+    provider: String,
+}
 
 impl Chat {
     pub fn profile(self) -> Option<Profile> {
@@ -30,6 +37,13 @@ impl Chat {
         self.threads
             .with(|t| t.iter().find(|x| x.id == id).map(|x| x.runtime.clone()))
             .filter(|r| !r.is_empty())
+            .map(|r| {
+                if r == "claude_cli" {
+                    "claude".to_owned()
+                } else {
+                    r
+                }
+            })
     }
 
     pub fn runtime_of(self, a: &str) -> String {
@@ -51,7 +65,14 @@ impl Chat {
     pub fn agent_label(self) -> String {
         let a = self.agent.get();
         if let Some(p) = self.profile() {
-            return format!("{} · {}", p.name, p.runtime_label);
+            return if let Some(label) = self
+                .selected_claude_account()
+                .filter(|_| !self.acc_sel().is_empty())
+            {
+                format!("{} · {}", p.name, label.label)
+            } else {
+                format!("{} · {}", p.name, p.runtime_label)
+            };
         }
         if a == AUTO_AGENT {
             return match self.auto_runtime() {
@@ -60,13 +81,86 @@ impl Chat {
             };
         }
         let rt = a.strip_prefix("r:").unwrap_or("");
+        if rt == "claude"
+            && let Some(account) = self.selected_claude_account()
+        {
+            return format!("Claude · {}", account.label);
+        }
         self.agents
             .with(|l| l.iter().find(|x| x.id == rt).map(|x| x.label.clone()))
             .unwrap_or_else(|| "Choose agent".into())
     }
 
-    pub fn modes(self) -> &'static [Mode] {
+    pub fn git_draft_source(self) -> (Option<String>, Option<String>) {
+        let thread = self.view.get().filter(|id| {
+            self.threads.with(|threads| {
+                threads
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .is_none_or(|t| matches!(t.runtime.as_str(), "claude" | "claude_cli"))
+            })
+        });
+        let account = (self.runtime() == "claude")
+            .then(|| {
+                self.model_account("claude")
+                    .or_else(|| self.profile().and_then(|p| p.account))
+            })
+            .flatten();
+        (thread, account)
+    }
+
+    fn native_claude_available(self) -> bool {
+        self.accounts.with(|list| {
+            list.as_ref().is_some_and(|list| {
+                list.accounts
+                    .iter()
+                    .any(|a| a.native_claude() && a.usable())
+            })
+        })
+    }
+
+    pub fn no_agent(self) -> bool {
+        self.no_local_agent.get()
+            && !self.native_claude_available()
+            && (self.acc_sel().is_empty() || self.account_block_reason().is_none())
+    }
+
+    pub fn selected_claude_account(self) -> Option<Account> {
+        if self.runtime() != "claude" {
+            return None;
+        }
+        let requested = self
+            .model_account("claude")
+            .or_else(|| self.profile().and_then(|p| p.account));
+        let prior = self.view.get().and_then(|id| {
+            self.threads.with(|ts| {
+                ts.iter()
+                    .find(|t| t.id == id && matches!(t.runtime.as_str(), "claude" | "claude_cli"))
+                    .and_then(|t| t.account.clone())
+            })
+        });
+        self.accounts.with(|list| {
+            list.as_ref()?
+                .selected_claude(requested.as_deref(), prior.as_deref())
+                .cloned()
+        })
+    }
+
+    fn selected_native_claude(self) -> bool {
+        self.selected_claude_account()
+            .is_some_and(|a| a.native_claude())
+    }
+    pub fn mode_allowed(self, mode: &str) -> bool {
+        crate::chat_model::claude_mode_allowed(mode, self.selected_native_claude())
+    }
+
+    pub fn modes(self) -> Vec<Mode> {
+        let native = self.selected_native_claude();
         modes_for(&self.runtime())
+            .iter()
+            .copied()
+            .filter(|m| crate::chat_model::claude_mode_allowed(m.0, native))
+            .collect()
     }
 
     pub fn effective_mode(self) -> Option<Mode> {
@@ -270,17 +364,145 @@ impl Chat {
     pub fn acc_sel(self) -> String {
         self.acc_rev.track();
         let v = self.view.get();
-        storage::load_raw(&self.acc_key(v.as_deref())).unwrap_or_default()
+        self.account_pick(v.as_deref())
+            .map(|p| p.id)
+            .unwrap_or_default()
+    }
+
+    fn account_pick(self, thread: Option<&str>) -> Option<AccountPick> {
+        let value = self.raw_account_pick(thread)?;
+        if let Ok(pick) = serde_json::from_str(&value) {
+            return Some(pick);
+        }
+        // Older installations persisted just the account ID. Keep that ID even
+        // if the account disappeared while this workspace was closed.
+        let historical = thread.and_then(|id| self.thread_agent(id));
+        let agent = historical.unwrap_or_else(|| self.agent.get_untracked());
+        let historical_runtime = thread.and_then(|id| {
+            self.threads
+                .with(|ts| ts.iter().find(|t| t.id == id).map(|t| t.runtime.clone()))
+        });
+        let provider = historical_runtime
+            .map(|rt| {
+                if rt == "claude_cli" {
+                    "claude".into()
+                } else {
+                    rt
+                }
+            })
+            .filter(|rt| !rt.is_empty())
+            .or_else(|| (!agent.is_empty() && agent != AUTO_AGENT).then(|| self.runtime_of(&agent)))
+            .or_else(|| self.account(&value).map(|a| a.provider))
+            .unwrap_or_default();
+        let agent =
+            if !agent.is_empty() && self.runtime_of(&agent) == provider && agent != AUTO_AGENT {
+                agent
+            } else {
+                format!("r:{provider}")
+            };
+        Some(AccountPick {
+            id: value,
+            agent,
+            provider,
+        })
+    }
+
+    pub(super) fn pinned_agent(self, thread: Option<&str>) -> Option<String> {
+        self.account_pick(thread).map(|p| p.agent)
+    }
+
+    pub fn account_block_reason(self) -> Option<String> {
+        match self.view_confirmed.get() {
+            None => return Some("正在读取会话，请稍后发送。".into()),
+            Some(false) => {
+                return Some("找不到指定的历史会话。请选择已有会话或打开新对话后发送。".into());
+            }
+            Some(true) => {}
+        }
+        self.acc_rev.track();
+        let pin = self.account_pick(self.view.get().as_deref());
+        if let Some(p) = pin {
+            if !super::ACC_RUNTIMES.contains(&p.provider.as_str())
+                || p.agent != self.agent.get()
+                || self.runtime() != p.provider
+                || (p.agent.starts_with("p:") && self.profile().is_none())
+            {
+                return Some("所选账号与当前助手不匹配，请重新选择账号或助手。".into());
+            }
+            if p.id == "auto" {
+                return None;
+            }
+            if self.accounts.with(Option::is_none) {
+                return Some("正在核对所选账号；读取账号列表后即可发送。".into());
+            }
+            match self.account(&p.id) {
+                None => return Some(format!("所选账号「{}」已移除，请选择其他账号。", p.id)),
+                Some(a) if a.provider != p.provider => {
+                    return Some(format!(
+                        "所选账号「{}」的提供方已变化，请重新选择账号。",
+                        a.label
+                    ));
+                }
+                Some(a) => return Self::account_unavailable(&a),
+            }
+        }
+        self.selected_claude_account()
+            .as_ref()
+            .and_then(Self::account_unavailable)
+    }
+
+    fn account_unavailable(a: &Account) -> Option<String> {
+        if let Some(hint) = a.registration_needed() {
+            Some(format!("「{}」已导入，待登记。{hint}", a.label))
+        } else if a.disabled {
+            Some(format!("「{}」已停用，请选择其他账号。", a.label))
+        } else if !a.usable() {
+            Some(format!(
+                "「{}」当前不可用，请检查此账号或选择其他账号。",
+                a.label
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn raw_account_pick(self, thread: Option<&str>) -> Option<String> {
+        let key = self.acc_key(thread);
+        self.account_picks
+            .with_value(|picks| picks.get(&key).cloned())
+            .or_else(|| storage::load_raw(&key))
+            .filter(|value| !value.is_empty())
+    }
+
+    pub(super) fn save_account_pick(self, thread: Option<&str>, value: String) {
+        let key = self.acc_key(thread);
+        if value.is_empty() {
+            storage::remove(&key);
+        } else {
+            storage::save_raw(&key, &value);
+        }
+        // A restrictive browser may deny storage. The selection still applies
+        // for this visit and must reach the Hub when the user presses Send.
+        self.account_picks.update_value(|picks| {
+            picks.insert(key, value);
+        });
+        self.acc_rev.update(|n| *n += 1);
     }
 
     pub fn set_acc_sel(self, id: &str, thread: Option<&str>) {
-        let key = self.acc_key(thread);
-        if id.is_empty() {
-            storage::remove(&key);
+        let value = if id.is_empty() {
+            String::new()
         } else {
-            storage::save_raw(&key, id);
-        }
-        self.acc_rev.update(|n| *n += 1);
+            let agent = self.agent.get_untracked();
+            let provider = untrack(|| self.runtime_of(&agent));
+            serde_json::to_string(&AccountPick {
+                id: id.into(),
+                agent,
+                provider,
+            })
+            .expect("string-only account pick")
+        };
+        self.save_account_pick(thread, value);
     }
 
     pub fn current_account(self, rt: &str) -> Option<String> {
@@ -336,16 +558,34 @@ impl Chat {
     }
 
     fn model_account(self, rt: &str) -> Option<String> {
-        let agent = self.agent.get();
-        (agent.starts_with("r:") && ACC_RUNTIMES.contains(&rt))
-            .then(|| self.acc_sel())
-            .filter(|a| !a.is_empty())
-            .filter(|a| a == "auto" || self.account(a).is_none_or(|x| x.provider == rt))
+        self.acc_rev.track();
+        self.account_pick(self.view.get().as_deref())
+            .filter(|p| p.provider == rt)
+            .map(|p| p.id)
+    }
+
+    fn claude_catalog_revision(self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        self.accounts.with(|list| {
+            if let Some(list) = list {
+                list.modes.get("claude").hash(&mut hash);
+                for a in list.accounts.iter().filter(|a| a.provider == "claude") {
+                    (&a.id, a.workspace_grant_revision, a.usable()).hash(&mut hash);
+                }
+            }
+        });
+        hash.finish()
     }
 
     fn model_key(self, rt: &str) -> String {
+        let revision = if rt == "claude" {
+            self.claude_catalog_revision()
+        } else {
+            0
+        };
         format!(
-            "{rt}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            "{rt}\u{1f}{revision}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
             self.view.get().unwrap_or_default(),
             self.agent.get(),
             self.model_account(rt).unwrap_or_default(),
@@ -442,6 +682,7 @@ impl Chat {
                 let _ = self.routing.try_set(Some(on));
                 if on
                     && self.view.get_untracked().is_none()
+                    && untrack(|| self.pinned_agent(None)).is_none()
                     && self.agent.get_untracked() != AUTO_AGENT
                 {
                     let _ = self.agent.try_set(AUTO_AGENT.to_owned());
@@ -456,7 +697,7 @@ impl Chat {
                     .collect();
                 let _ = self.installed.try_set(Some(ok));
                 let none = !self.remote() && !r.runtimes.iter().any(|x| x.installed);
-                let _ = self.no_agent.try_set(none);
+                let _ = self.no_local_agent.try_set(none);
             }
             self.fix_agent();
         });
@@ -467,17 +708,42 @@ impl Chat {
         self.spawn(async move {
             if let Ok(a) = api::get::<Accounts>("/api/accounts").await {
                 let _ = self.accounts.try_set(Some(a));
+                if self.installed.get_untracked().is_some() {
+                    self.fix_agent();
+                }
             }
         });
     }
 
     pub fn load_catalog(self) {
-        if self.catalog.with_untracked(Option::is_some) {
+        let mut url = format!(
+            "/api/runtimes/claude/catalog?workspace={}",
+            api::enc(&self.ws_id())
+        );
+        if let Some(thread) = self.view.get() {
+            url.push_str(&format!("&thread={}", api::enc(&thread)));
+        }
+        if let Some(account) = self.model_account("claude") {
+            url.push_str(&format!("&account={}", api::enc(&account)));
+        } else if let Some(profile) = self.agent.get().strip_prefix("p:") {
+            url.push_str(&format!("&profile={}", api::enc(profile)));
+        }
+        let scope = format!("{} {url}", self.claude_catalog_revision());
+        if self
+            .catalog_query
+            .with_untracked(|old| old.as_ref() == Some(&scope))
+        {
             return;
         }
+        self.catalog_query.set(Some(scope.clone()));
         self.catalog.set(Some(Catalog::default()));
         self.spawn(async move {
-            if let Ok(c) = api::get::<Catalog>("/api/runtimes/claude/catalog").await {
+            if let Ok(c) = api::get::<Catalog>(&url).await
+                && self
+                    .catalog_query
+                    .try_with_untracked(|key| key.as_ref() == Some(&scope))
+                    == Some(true)
+            {
                 let _ = self.catalog.try_set(Some(c));
             }
         });
@@ -493,21 +759,37 @@ impl Chat {
 
     pub fn runtimes(self) -> Vec<AgentInfo> {
         let installed = self.installed.get();
+        let has_native = self.native_claude_available();
+        let pending = self.accounts.with(|list| {
+            list.as_ref().is_some_and(|list| {
+                list.accounts
+                    .iter()
+                    .any(|a| a.registration_needed().is_some())
+            })
+        });
         let remote = self.remote();
         self.agents
             .get()
             .into_iter()
             .filter(|a| {
-                installed.as_ref().is_none_or(|i| i.contains(&a.id)) && (!remote || a.remote_hands)
+                (installed.as_ref().is_none_or(|i| i.contains(&a.id))
+                    || a.id == "claude" && (has_native || pending))
+                    && (!remote || a.remote_hands)
             })
             .collect()
     }
 
     fn fix_agent(self) {
-        if !self.alive() {
+        if !self.alive()
+            || self.view.get_untracked().is_some()
+            || untrack(|| self.pinned_agent(None)).is_some()
+        {
             return;
         }
         let cur = self.agent.get_untracked();
+        if cur == "r:claude" && self.accounts.with_untracked(Option::is_none) {
+            return;
+        }
         let ok = if cur == AUTO_AGENT {
             self.routing.get_untracked() != Some(false)
         } else if let Some(id) = cur.strip_prefix("p:") {
@@ -538,6 +820,9 @@ impl Chat {
     }
 
     pub fn set_agent(self, v: String) {
+        if self.agent.get_untracked() != v {
+            self.set_acc_sel("", self.view.get_untracked().as_deref());
+        }
         storage::save_raw(&format!("blazar.agent.{}", self.ws_id()), &v);
         self.agent.set(v);
         self.perm.set(String::new());

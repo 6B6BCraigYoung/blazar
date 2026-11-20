@@ -90,7 +90,7 @@ impl std::fmt::Display for ApiError {
     }
 }
 
-async fn read<T: DeserializeOwned>(
+pub(crate) async fn read<T: DeserializeOwned>(
     method: &str,
     path: &str,
     resp: Result<Response, gloo_net::Error>,
@@ -177,6 +177,9 @@ pub async fn send<T: DeserializeOwned>(
     path: &str,
     body: &serde_json::Value,
 ) -> Result<T, ApiError> {
+    if crate::account_input::blocked_account_request(path, body) {
+        return Err(ApiError::new(crate::account_input::IMPORT_HELP));
+    }
     session().await?;
     let b = match method {
         "PUT" => Request::put(path),
@@ -238,10 +241,19 @@ pub struct QuotaWindow {
     pub name: String,
     pub utilization: f64,
     pub resets_at: Option<String>,
+    #[serde(default)]
+    pub observed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Account {
+    #[serde(default)]
+    pub native_config_dir: Option<String>,
+    #[serde(default)]
+    pub native_login_email: Option<String>,
+    #[serde(default)]
+    pub workspace_grant_revision: i64,
+    pub egress_node: Option<String>,
     pub id: String,
     pub provider: String,
     pub label: String,
@@ -345,8 +357,46 @@ pub struct ModelBlock {
 }
 
 impl Account {
+    pub fn claude_ama(&self) -> Option<&str> {
+        if self.provider != "claude" || self.kind != "token" || self.linked.is_some() {
+            return None;
+        }
+        self.egress_node
+            .as_deref()
+            .filter(|node| matches!(*node, "ama-0" | "ama-1"))
+    }
+
+    pub fn native_claude(&self) -> bool {
+        self.claude_ama().is_some()
+            && self.native_config_dir.is_some()
+
+    }
+
+    pub fn registration_needed(&self) -> Option<&'static str> {
+        if self.provider != "claude"
+            || self.kind != "token"
+            || self.linked.is_some()
+            || self.native_claude()
+        {
+            return None;
+        }
+        Some(if self.claude_ama().is_none() {
+            "请选择签发此账号 token 的原 AMA，并登记该账号的 CLI 配置目录和登录邮箱。"
+        } else if self.native_config_dir.is_none() {
+            "请登记原 AMA 上此账号已有的 CLI 配置目录和登录邮箱。"
+        } else {
+            "请补登记该 CLI 配置目录中已登录的邮箱。"
+        })
+    }
+
+    pub fn registration_url(&self) -> String {
+        format!("/runtimes/claude?account={}", enc(&self.id))
+    }
+
     pub fn usable(&self) -> bool {
-        !self.disabled && self.status != "logged_out"
+        !self.disabled
+            && self.status != "logged_out"
+            && (self.provider != "claude" || self.native_claude())
     }
 }
 
@@ -364,6 +414,26 @@ pub struct Accounts {
 }
 
 impl Accounts {
+    pub fn selected_claude(
+        &self,
+        requested: Option<&str>,
+        prior: Option<&str>,
+    ) -> Option<&Account> {
+        let account = |id: &str| {
+            self.accounts
+                .iter()
+                .find(|a| a.id == id && a.provider == "claude")
+        };
+        if requested.is_none() && prior.is_some_and(|id| account(id).is_none()) {
+            // History without a surviving account row cannot identify which
+            // subscription is usable. The Hub resolves the stored session.
+            return None;
+        }
+        let prior = prior.filter(|id| account(id).is_some_and(|a| a.kind == "token"));
+        let configured = self.modes.get("claude").map(String::as_str);
+        crate::chat_model::claude_picker_account(requested, prior, configured).and_then(account)
+    }
+
     pub fn active(&self, provider: &str) -> Option<String> {
         match self.modes.get(provider).map(String::as_str).unwrap_or("") {
             "" => Some(format!("{provider}-default")),

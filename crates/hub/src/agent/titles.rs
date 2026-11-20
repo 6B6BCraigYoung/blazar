@@ -194,40 +194,56 @@ pub struct Brain {
     pub env: Vec<(String, String)>,
 }
 
-pub(crate) async fn brain(st: &Shared, account: Option<&str>) -> Brain {
-    let program = crate::api::local_program(st, "claude").await;
-    let mut chosen = None;
-    for requested in [account, None] {
-        if chosen.is_none() {
-            chosen = crate::accounts::resolve(st, "claude", "local", requested, None, None, &[])
-                .await
-                .ok()
-                .flatten();
-        }
+pub(crate) async fn brain(st: &Shared, session: Option<SessionId>) -> Option<Brain> {
+    if st.services == crate::services::Services::Isolated {
+        return None;
     }
-    let mut env = Vec::new();
-    if let Some(c) = chosen {
-        if let Some((k, v)) = c.env {
-            env.push((k, v));
-        }
-        if let Some((k, p)) = c.token_file
-            && let Ok(token) = tokio::fs::read_to_string(&p).await
-            && !token.trim().is_empty()
-        {
-            env.push((k, token.trim().to_owned()));
-        }
-    }
-    Brain { program, env }
+    let (secret, endpoint) = summary_grant(st, session).await?;
+    endpoint_brain(st, secret, &endpoint).await
 }
 
-async fn account_of(st: &Shared, sid: SessionId) -> Option<String> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT account_id FROM sessions WHERE id = ?1")
+pub(crate) async fn endpoint_brain(
+    st: &Shared,
+    secret: String,
+    endpoint: &crate::accounts::Endpoint,
+) -> Option<Brain> {
+    let _ = (st, secret, endpoint);
+    None
+}
+
+async fn summary_grant(
+    st: &Shared,
+    session: Option<SessionId>,
+) -> Option<(String, crate::accounts::Endpoint)> {
+    // Only third-party endpoints can be used for auxiliary calls on this machine.
+    // Claude source sessions stay pinned to their own endpoint.
+    let origin = if let Some(sid) = session {
+        let (runtime, id, tag): (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT runtime_kind, account_id, claude_credential_tag FROM sessions_at_current_location WHERE id = ?",
+        )
         .bind(sid.to_string())
         .fetch_optional(st.db.pool())
         .await
-        .ok()
-        .flatten()
-        .flatten()
+        .ok()??;
+        if matches!(runtime.as_str(), "claude" | "claude_cli") {
+            Some((id?, tag))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let requested = origin.as_ref().map(|(id, _)| id.as_str());
+    let c = crate::accounts::resolve(st, "claude", "local", requested, None, None, &[])
+        .await
+        .ok()??;
+    let endpoint = c.endpoint?;
+    if let Some((id, saved)) = origin
+        && (id != c.id || saved.is_some())
+    {
+        return None;
+    }
+    Some((crate::proxy::secret(st, &c.id).await.ok()?, endpoint))
 }
 
 async fn opening(st: &Shared, sid: SessionId) -> Option<(String, String)> {
@@ -286,6 +302,12 @@ pub(crate) async fn ask_haiku(brain: &Brain, prompt: &str, secs: u64) -> Option<
             "",
             "--no-session-persistence",
         ])
+        .env_remove("CLAUDE_CODE_USE_VERTEX")
+        .env_remove("CLAUDE_CODE_USE_BEDROCK")
+        .env_remove("CLAUDE_CODE_USE_FOUNDRY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .envs(brain.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -365,28 +387,51 @@ pub async fn maybe_title(st: Shared, sid: SessionId, ws: WorkspaceId) {
     let Some((user, assistant)) = opening(&st, sid).await else {
         return;
     };
-    let brain = brain(&st, account_of(&st, sid).await.as_deref()).await;
-    let Some(title) = summarize(&brain, &user, &assistant).await else {
-        tracing::warn!(target: "blazar::titles", "会话 {sid} 没总结出标题（{} 不可用或没有输出）", brain.program);
-        return;
+    let title = match brain(&st, Some(sid)).await {
+        Some(brain) => summarize(&brain, &user, &assistant).await,
+        None => {
+            let origin: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT account_id, claude_credential_tag, claude_execution_node
+                 FROM sessions_at_current_location WHERE id=?
+                 AND runtime_kind IN ('claude','claude_cli') AND account_id IS NOT NULL",
+            )
+            .bind(sid.to_string())
+            .fetch_optional(st.db.pool())
+            .await
+            .ok()
+            .flatten();
+            let Some((id, tag, node)) = origin else {
+                return;
+            };
+            let Some(account) = crate::accounts::get(&st, &id).await else {
+                return;
+            };
+            if account.provider != "claude" || account.kind != "token" {
+                return;
+            }
+            if account.native_config_dir.is_some() || node.is_some() {
+                let Some(current) = account.native_binding_tag() else {
+                    return;
+                };
+                if tag.as_deref() != Some(&current) || node != account.egress_node {
+                    return;
+                }
+            }
+            clean(&user)
+        }
     };
-    set_title(&st, sid, ws, &title).await;
-}
-
-pub async fn repair(st: Shared) {
-    for (sid, ws) in salvage(&st).await {
-        maybe_title(st.clone(), sid, ws).await;
+    if let Some(title) = title {
+        set_title(&st, sid, ws, &title).await;
     }
 }
 
-async fn salvage(st: &Shared) -> Vec<(SessionId, WorkspaceId)> {
+pub async fn repair(st: Shared) {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, workspace_id, title FROM sessions WHERE title IS NOT NULL AND title <> ''",
     )
     .fetch_all(st.db.pool())
     .await
     .unwrap_or_default();
-    let mut redo = Vec::new();
     for (id, ws, title) in rows.into_iter().filter(|(_, _, t)| leaked(t)) {
         let (Some(sid), Some(ws)) = (
             id.parse().ok().map(SessionId),
@@ -394,18 +439,23 @@ async fn salvage(st: &Shared) -> Vec<(SessionId, WorkspaceId)> {
         ) else {
             continue;
         };
-        match clean(&title) {
-            Some(fixed) if !leaked(&fixed) => set_title(st, sid, ws, &fixed).await,
-            _ => {
-                let _ = sqlx::query("UPDATE sessions SET title = NULL WHERE id = ?1")
-                    .bind(&id)
-                    .execute(st.db.pool())
-                    .await;
-                redo.push((sid, ws));
-            }
+        // Startup repairs only the stored label. A damaged label never causes a
+        // historical conversation to be sent to a model just for opening Blazar.
+        let fixed = clean(&title).filter(|text| !leaked(text));
+        let changed = sqlx::query("UPDATE sessions SET title = ? WHERE id = ? AND title = ?")
+            .bind(&fixed)
+            .bind(&id)
+            .bind(&title)
+            .execute(st.db.pool())
+            .await;
+        if changed.is_ok_and(|r| r.rows_affected() > 0) {
+            st.emit(ServerEvent::SessionTitled {
+                workspace_id: ws,
+                session_id: sid,
+                title: fixed.unwrap_or_default(),
+            });
         }
     }
-    redo
 }
 
 async fn set_title(st: &Shared, sid: SessionId, ws: WorkspaceId, title: &str) {
@@ -489,6 +539,67 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn imported_only_sessions_get_local_titles_and_briefs_without_a_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::AppState::with_services(
+            blazar_db::Db::open_in_memory().await.unwrap(),
+            "local".into(),
+            None,
+            crate::mesh::MeshCtx::new(None, tmp.path().join("mesh")),
+            crate::services::Services::Interactive,
+        );
+        let pool = st.db.pool();
+        std::fs::write(
+            tmp.path().join(crate::accounts::TOKEN_FILE),
+            "sk-ant-oat01-old-fixture",
+        )
+        .unwrap();
+        sqlx::query("UPDATE accounts SET auth_mode='token', egress_node='ama-0', status='unknown', config_dir=? WHERE id='claude-default'")
+            .bind(tmp.path().to_str().unwrap()).execute(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO nodes (id,name,transport,created_at) VALUES ('n','local','local','0')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let ws = WorkspaceId::new();
+        sqlx::query("INSERT INTO workspaces (id,node_id,name,path,created_at) VALUES (?,'n','work','.','0')")
+            .bind(ws.to_string()).execute(pool).await.unwrap();
+        for tag in [None, Some("legacy-grant-tag")] {
+            let sid = SessionId::new();
+            sqlx::query("INSERT INTO sessions (id,workspace_id,runtime_kind,status,created_at,account_id,claude_credential_tag) VALUES (?,?,'claude','done','0','claude-default',?)")
+                .bind(sid.to_string()).bind(ws.to_string()).bind(tag).execute(pool).await.unwrap();
+            for (seq, kind, text) in [
+                (1, "user_message", "整理编译结果"),
+                (2, "assistant_message", "编译通过。"),
+            ] {
+                let payload = serde_json::json!({"type":kind,"text":text});
+                sqlx::query("INSERT INTO events (session_id,seq,ts,payload) VALUES (?,?,'0',?)")
+                    .bind(sid.to_string())
+                    .bind(seq)
+                    .bind(payload.to_string())
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            assert!(summary_grant(&st, Some(sid)).await.is_none());
+            maybe_title(st.clone(), sid, ws).await;
+            crate::brief::on_run_finished(st.clone(), sid, ws, "done").await;
+            let (title, summary): (String, String) =
+                sqlx::query_as("SELECT title,summary FROM sessions WHERE id=?")
+                    .bind(sid.to_string())
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(title, "整理编译结果");
+            assert!(!summary.is_empty());
+        }
+        assert!(summary_grant(&st, None).await.is_none());
+        assert!(summary_grant(&st, Some(SessionId::new())).await.is_none());
+        assert!(!tmp.path().join("proxy.key").exists());
+    }
+
     #[test]
     fn clean_strips_noise_and_limits_length() {
         assert_eq!(
@@ -565,13 +676,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leaked_titles_are_fixed_or_cleared_for_another_try() {
+    async fn startup_repairs_or_clears_historical_titles_without_an_account_request() {
+        let tmp = tempfile::tempdir().unwrap();
         let st = crate::AppState::with_services(
             blazar_db::Db::open_in_memory().await.unwrap(),
             "local".into(),
             None,
-            crate::mesh::MeshCtx::new(None, std::env::temp_dir().join("blazar-title-tests")),
-            crate::services::Services::Isolated,
+            crate::mesh::MeshCtx::new(None, tmp.path().join("mesh")),
+            crate::services::Services::Interactive,
         );
         let pool = st.db.pool();
         sqlx::query("INSERT INTO nodes (id, name, transport, status, created_at) VALUES ('n0', 'local', 'local', 'online', '0')")
@@ -602,9 +714,18 @@ mod tests {
                 .unwrap();
             ids.push(sid);
         }
-        let redo = salvage(&st).await;
-        assert_eq!(redo.len(), 1);
-        assert_eq!(redo[0].0, ids[1]);
+        sqlx::query("UPDATE accounts SET auth_mode='token',egress_node='ama-0',status='unknown',config_dir=? WHERE id='claude-default'")
+            .bind(tmp.path().join("missing-fixture-token").to_str().unwrap()).execute(pool).await.unwrap();
+        sqlx::query("UPDATE sessions SET account_id='claude-default',claude_credential_tag='fixture' WHERE id=?")
+            .bind(ids[1].to_string()).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO events(session_id,seq,ts,payload) VALUES(?,1,'0',?)")
+            .bind(ids[1].to_string())
+            .bind(r#"{"type":"user_message","text":"fixture private history"}"#)
+            .execute(pool)
+            .await
+            .unwrap();
+        repair(st.clone()).await;
+        assert!(!tmp.path().join("proxy.key").exists());
         let mut now = Vec::new();
         for sid in &ids {
             let t: Option<String> = sqlx::query_scalar("SELECT title FROM sessions WHERE id = ?1")

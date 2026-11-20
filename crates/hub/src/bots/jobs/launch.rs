@@ -143,17 +143,18 @@ struct NewJob {
 }
 
 async fn insert(st: &Shared, j: NewJob) -> Result<(), String> {
-    let (bot, thread) = match &j.owner {
-        Owner::Bot { bot, thread } => (Some(bot.clone()), thread.clone()),
-        Owner::Session { thread, .. } => (None, Some(thread.clone())),
-        Owner::User => (None, None),
+    let (bot, thread, source) = match &j.owner {
+        Owner::Bot { bot, thread } => (Some(bot.clone()), thread.clone(), None),
+        Owner::Session { thread, source, .. } => (None, Some(thread.clone()), source.as_deref()),
+        Owner::User => (None, None, None),
     };
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO jobs (id, owner_kind, bot_id, session_id, workspace_id, node_id, kind, label,
                            command, cwd, run_dir, pid, log_path, deadline_at, notify,
-                           waits_for, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)",
+                           waits_for, created_at, updated_at, source_session_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17,
+                 (SELECT id FROM sessions WHERE id=?18 AND COALESCE(thread_id,id)=?4))",
     )
     .bind(&j.id)
     .bind(j.owner.kind())
@@ -172,6 +173,7 @@ async fn insert(st: &Shared, j: NewJob) -> Result<(), String> {
     .bind(&j.notify)
     .bind(&j.waits_for)
     .bind(now)
+    .bind(source)
     .execute(st.db.pool())
     .await
     .map(drop)

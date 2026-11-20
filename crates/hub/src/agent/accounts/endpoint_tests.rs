@@ -51,6 +51,21 @@ fn keys_are_trimmed_and_subscription_tokens_are_refused() {
     assert!(valid_key("sk-ant-oat01-xyz-long-enough").is_err());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn stored_endpoint_keys_reject_symlinks_and_imported_subscriptions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = tmp.path().join("external-key");
+    std::fs::write(&key, "fixture-api-key").unwrap();
+    let path = tmp.path().join(KEY_FILE);
+    std::os::unix::fs::symlink(&key, &path).unwrap();
+    assert!(read_key(&path).await.is_err());
+    std::fs::write(&key, "Bearer sk-ant-oat01-fixture").unwrap();
+    assert!(read_key(&key).await.is_err());
+    std::fs::write(&key, "a".repeat(2048)).unwrap();
+    assert!(read_key(&key).await.is_err());
+}
+
 #[test]
 fn the_deepseek_preset_brings_its_small_model() {
     let e = deepseek();

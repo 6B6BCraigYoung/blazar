@@ -171,7 +171,7 @@ pub(super) fn QueueEditor(chat: Chat, queued: Queued) -> impl IntoView {
         chat.spawn(async move {
             let result = api::send::<Vec<Queued>>(
                 "PUT",
-                &format!("/api/workspaces/{ws}/queue"),
+                &format!("/api/workspaces/{ws}/queue?bound=1"),
                 &json!({ "thread_id": queued.thread_id, "request": request, "expected": original }),
             )
             .await;

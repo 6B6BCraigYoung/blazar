@@ -1,4 +1,4 @@
-use blazar_core_types::WorkspaceId;
+use blazar_core_types::{SessionId, WorkspaceId};
 use chrono::{DateTime, Utc};
 
 use crate::api::Shared;
@@ -129,47 +129,124 @@ pub async fn route(st: &Shared, ws: WorkspaceId, thread: &str) -> Wake {
     }
 }
 
-async fn wake_session(st: &Shared, thread: &str, text: &str) -> Result<(), String> {
-    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT workspace_id, runtime_kind, agent_profile, node FROM sessions
-         WHERE COALESCE(thread_id, id) = ?1 ORDER BY created_at DESC LIMIT 1",
+#[derive(sqlx::FromRow)]
+pub(super) struct Recipient {
+    id: String,
+    workspace_id: String,
+    runtime: String,
+    agent_profile: Option<String>,
+    node: Option<String>,
+    account_id: Option<String>,
+    location: String,
+}
+
+pub(super) async fn recipient(
+    st: &Shared,
+    thread: &str,
+    source: Option<&str>,
+) -> Result<Recipient, String> {
+    let recipient: Recipient = sqlx::query_as(
+        "SELECT s.id,s.workspace_id,
+                CASE s.runtime_kind WHEN 'claude_cli' THEN 'claude' ELSE s.runtime_kind END AS runtime,
+                s.agent_profile,s.node,s.account_id,w.claude_location_grant AS location
+         FROM sessions_at_current_location origin
+         JOIN workspaces w ON w.id=origin.workspace_id AND w.archived_at IS NULL
+         JOIN sessions_at_current_location s ON s.id=(
+             SELECT id FROM sessions WHERE workspace_id=w.id AND COALESCE(thread_id,id)=?1
+             ORDER BY created_at DESC,rowid DESC LIMIT 1)
+         WHERE origin.id=?2 AND COALESCE(origin.thread_id,origin.id)=?1
+           AND origin.rewound_at IS NULL AND s.rewound_at IS NULL
+           AND (s.runtime_kind=origin.runtime_kind OR
+                (s.runtime_kind IN ('claude','claude_cli') AND origin.runtime_kind IN ('claude','claude_cli')))
+           AND s.account_id IS origin.account_id AND s.claude_credential_tag IS origin.claude_credential_tag
+           AND s.claude_execution_node IS origin.claude_execution_node
+           AND s.claude_location_grant IS origin.claude_location_grant
+           AND (origin.claude_location_grant IS NULL OR origin.claude_location_grant=w.claude_location_grant)",
     )
     .bind(thread)
+    .bind(source)
     .fetch_optional(st.db.pool())
     .await
-    .map_err(|e| e.to_string())?;
-    let (ws, runtime, profile, node) =
-        row.ok_or("Couldn't find the session that started the job")?;
-    let wsid = WorkspaceId(ws.parse().map_err(|_| "Invalid workspace id")?);
-    let how = route(st, wsid, thread).await;
-    if how == Wake::Busy {
-        return Err("The workspace is running another conversation".into());
+    .map_err(|e| e.to_string())?
+    .ok_or("The originating job session or its account or workspace has changed")?;
+    if !crate::run::session_target_matches(
+        st,
+        recipient.session_id()?,
+        Some(&recipient.runtime),
+        recipient.account_id.as_deref(),
+    )
+    .await
+    {
+        return Err("The originating job session no longer has a usable account".into());
     }
-    let agent = if runtime == "claude_cli" {
-        "claude".to_owned()
-    } else {
-        runtime
-    };
-    let req = crate::api::PromptRequest {
-        text: format!("(Hub notice) A background job you started has ended.\n\n{text}"),
+    Ok(recipient)
+}
+
+impl Recipient {
+    pub(super) fn session_id(&self) -> Result<SessionId, String> {
+        self.id
+            .parse()
+            .map(SessionId)
+            .map_err(|_| "Invalid job session id".to_owned())
+    }
+}
+
+async fn wake_session(
+    st: &Shared,
+    thread: &str,
+    source: Option<&str>,
+    text: &str,
+) -> Result<(), String> {
+    let target = recipient(st, thread, source).await?;
+    let sid = target.session_id()?;
+    let wsid = WorkspaceId(
+        target
+            .workspace_id
+            .parse()
+            .map_err(|_| "Invalid workspace id")?,
+    );
+    let text = format!("(Hub notice) A background job you started has ended.\n\n{text}");
+    match route(st, wsid, thread).await {
+        Wake::Busy => return Err("The workspace is running another conversation".into()),
+        Wake::Interject => {
+            // A foreground account switch can start after the initial lookup.
+            // Hold workspace admission from the final check through the append.
+            let _admission = st.quiesce(wsid)?;
+            if recipient(st, thread, source).await?.id != target.id {
+                return Err("The originating job session changed before delivery".into());
+            }
+            return crate::run::interject(st, sid, &text, &text, &[])
+                .await
+                .map(|_| ());
+        }
+        Wake::Resume => {}
+    }
+    let mut req = crate::api::PromptRequest {
+        text,
         resume: true,
         resume_session: Some(thread.to_owned()),
-        interject: how == Wake::Interject,
-        agent: Some(agent),
-        profile,
-        brain: Some(if node.as_deref().is_none_or(|n| n == "local") {
+        job_target_session: Some(sid),
+        required_location_grant: Some(target.location),
+        agent: Some(target.runtime),
+        account: target.account_id,
+        profile: target.agent_profile,
+        brain: Some(if target.node.as_deref().is_none_or(|n| n == "local") {
             "local".into()
         } else {
             "node".into()
         }),
         ..crate::api::PromptRequest::default()
     };
-    let out = crate::api::prompt_for_bot(st.clone(), ws, req).await?;
+    crate::auto_resume::bind_replay(st, sid, &mut req).await?;
+    let out = crate::api::prompt_for_bot(st.clone(), target.workspace_id, req).await?;
     if out["admitted"] == false {
         return Err(out["reason"]
             .as_str()
             .unwrap_or("The workspace is busy")
             .to_owned());
+    }
+    if let Some(reason) = out["blocked_by_hook"].as_str() {
+        return Err(reason.to_owned());
     }
     Ok(())
 }
@@ -261,12 +338,14 @@ pub async fn announce(st: &Shared, job: &Job, tail: &str) {
                     }
                 }
             }
-            Owner::Session { thread, .. } => match wake_session(st, &thread, &en).await {
-                Ok(()) => return,
-                Err(e) => {
-                    tracing::info!(target: "blazar::jobs", "没能唤醒发起任务的会话，改进收件箱: {e}");
+            Owner::Session { thread, source, .. } => {
+                match wake_session(st, &thread, source.as_deref(), &en).await {
+                    Ok(()) => return,
+                    Err(e) => {
+                        tracing::info!(target: "blazar::jobs", "没能唤醒发起任务的会话，改进收件箱: {e}");
+                    }
                 }
-            },
+            }
             Owner::User => {}
         }
     }

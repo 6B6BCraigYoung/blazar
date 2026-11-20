@@ -310,6 +310,16 @@ pub fn save_key(st: &Shared, key: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         blazar_db::ensure_private_dir(dir)?;
     }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(super::dir(st))?;
+        file.write_all(key.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(&path)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
     blazar_core_types::private_storage::write(&path, key.as_bytes())
 }
 

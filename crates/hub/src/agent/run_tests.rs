@@ -12,6 +12,12 @@ struct FakeTransport {
     drain_failed: AtomicBool,
     drain_nonzero: AtomicBool,
     append_failed: AtomicBool,
+    approval_read: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     inputs: std::sync::Mutex<Vec<(String, String)>>,
     probes: std::sync::Mutex<std::collections::VecDeque<&'static str>>,
     group_cleared: AtomicBool,
@@ -52,6 +58,13 @@ impl NodeTransport for FakeTransport {
             } else if script.contains("137 > exit.code.tmp") {
                 String::new()
             } else if script.contains("tail -c +") {
+                if script.contains("head -n 1") {
+                    let gate = self.approval_read.lock().unwrap().take();
+                    if let Some((entered, proceed)) = gate {
+                        entered.send(()).unwrap();
+                        proceed.await.unwrap();
+                    }
+                }
                 if self.drain_failed.load(Ordering::SeqCst) {
                     return Err(TransportError::Command {
                         code: 1,
@@ -123,6 +136,26 @@ impl NodeTransport for FakeTransport {
     }
 }
 
+fn fixture_live(run: DetachedRun) -> Arc<Live> {
+    Arc::new(Live {
+        run,
+        interactive: false,
+        state: Mutex::new(LiveState {
+            next_seq: 1,
+            pending_user: 1,
+            unreplayed: Vec::new(),
+            user_no: 1,
+            eof_sent: false,
+            interrupt_requested: false,
+            interrupted_at: None,
+            bg: Default::default(),
+            idle: false,
+            test_review_until: None,
+            app: Default::default(),
+        }),
+    })
+}
+
 async fn fixture(log: String) -> (tempfile::TempDir, Ctx, Arc<FakeTransport>) {
     let dir = tempfile::tempdir().unwrap();
     let db = blazar_db::Db::open(dir.path().join("hub.db"))
@@ -150,30 +183,16 @@ async fn fixture(log: String) -> (tempfile::TempDir, Ctx, Arc<FakeTransport>) {
         drain_failed: AtomicBool::new(false),
         drain_nonzero: AtomicBool::new(false),
         append_failed: AtomicBool::new(false),
+        approval_read: Default::default(),
         inputs: std::sync::Mutex::new(Vec::new()),
         probes: std::sync::Mutex::new(std::collections::VecDeque::new()),
         group_cleared: AtomicBool::new(false),
     });
-    let live = Arc::new(Live {
-        run: DetachedRun::attach(
-            transport.clone(),
-            dir.path().join("run").display().to_string(),
-            sid.to_string(),
-        ),
-        interactive: false,
-        state: Mutex::new(LiveState {
-            next_seq: 1,
-            pending_user: 1,
-            unreplayed: Vec::new(),
-            user_no: 1,
-            eof_sent: false,
-            interrupt_requested: false,
-            interrupted_at: None,
-            bg: Default::default(),
-            idle: false,
-            app: Default::default(),
-        }),
-    });
+    let live = fixture_live(DetachedRun::attach(
+        transport.clone(),
+        dir.path().join("run").display().to_string(),
+        sid.to_string(),
+    ));
     let ctx = Ctx {
         st,
         sid,
@@ -181,14 +200,14 @@ async fn fixture(log: String) -> (tempfile::TempDir, Ctx, Arc<FakeTransport>) {
         node: "local".into(),
         live,
         runtime: Arc::new(CliRuntime::by_id(transport.clone(), "claude").unwrap()),
-        hook: blazar_hooks::HookContext {
+        host_automation: Some(blazar_hooks::HookContext {
             workspace: ws.to_string(),
             node: "local".into(),
             cwd: "/home/me/repo".into(),
             session_id: sid.to_string(),
             tool_name: None,
             extra: Default::default(),
-        },
+        }),
     };
     (dir, ctx, transport)
 }
@@ -199,6 +218,53 @@ fn progress() -> Progress {
         saw_finished: false,
         partial_at: None,
     }
+}
+
+#[tokio::test]
+async fn recovered_native_failure_keeps_its_cause_and_queue_for_manual_delivery() {
+    let (_dir, mut ctx, transport) = fixture(String::new()).await;
+    let live = Arc::get_mut(&mut ctx.live).unwrap();
+    live.run = live.run.clone().observe_only();
+    sqlx::query(
+        "UPDATE sessions SET claude_execution_node='ama-0', thread_id='native-thread' WHERE id=?",
+    )
+    .bind(ctx.sid.to_string())
+    .execute(ctx.st.db.pool())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO queued_messages (id,workspace_id,thread_id,request,created_at) VALUES
+        ('thread',?1,'native-thread','{}','0'), ('untargeted',?1,NULL,'{}','0'), ('other',?1,'other-thread','{}','0')")
+        .bind(ctx.ws.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+    finalize(&ctx, None, &mut progress()).await.unwrap();
+    let (status, cause, handled): (String, String, bool) = sqlx::query_as(
+        "SELECT status, failure_cause, handled_at IS NOT NULL FROM sessions WHERE id=?",
+    )
+    .bind(ctx.sid.to_string())
+    .fetch_one(ctx.st.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        (status.as_str(), cause.as_str(), handled),
+        ("failed", "node", true)
+    );
+    let held: Vec<(String, bool)> =
+        sqlx::query_as("SELECT id, held IS NOT NULL FROM queued_messages ORDER BY id")
+            .fetch_all(ctx.st.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        held,
+        [
+            ("other".to_owned(), false),
+            ("thread".to_owned(), true),
+            ("untargeted".to_owned(), true)
+        ]
+    );
+    assert!(transport.inputs.lock().unwrap().is_empty());
+    assert!(
+        ctx.st.admit(ctx.ws).await.is_ok(),
+        "a fresh, explicit turn can be admitted"
+    );
 }
 
 async fn reject_events(ctx: &Ctx) {
@@ -397,6 +463,18 @@ fn only_a_leading_command_name_is_a_slash_command() {
         "/dev/mapper/ubuntu--vg-ubuntu--lv is full"
     ));
     assert!(!crate::api::is_slash_command("/"));
+    for command in ["/login", "  /logout", "/login\targument", "/logout\n"] {
+        assert!(crate::api::is_claude_auth_command(command), "{command}");
+    }
+    for text in [
+        "/login-help",
+        "/login/path",
+        "/compact",
+        "explain /logout",
+        "fix\n/login",
+    ] {
+        assert!(!crate::api::is_claude_auth_command(text), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -465,6 +543,15 @@ async fn approval_fixture() -> (tempfile::TempDir, Ctx, Arc<FakeTransport>, Appr
     let raw =
         serde_json::json!({"type":"control_request","request_id":"request","request":request});
     let (dir, ctx, fake) = fixture(format!("{raw}\n")).await;
+    sqlx::query("UPDATE accounts SET auth_mode = 'endpoint' WHERE id = 'claude-default'")
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET account_id = 'claude-default' WHERE id = ?1")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
     let id = ApprovalId::from_provider("request");
     ctx.st
         .db
@@ -698,39 +785,418 @@ async fn approval_retry_worker_delivers_saved_decision() {
     assert_eq!(fake.inputs.lock().unwrap().len(), 1);
 }
 
+async fn bind_test_subscription(dir: &tempfile::TempDir, ctx: &Ctx) {
+    sqlx::query("UPDATE accounts SET auth_mode='token',egress_node='ama-0',config_dir=?,
+        native_config_dir='/home/test/.claude',native_login_email='fixture@example.test',status='unknown'
+        WHERE id='claude-default'")
+        .bind(dir.path().display().to_string()).execute(ctx.st.db.pool()).await.unwrap();
+    let tag = crate::accounts::get(&ctx.st, "claude-default")
+        .await
+        .unwrap()
+        .native_binding_tag()
+        .unwrap();
+    sqlx::query("UPDATE sessions SET account_id='claude-default',claude_credential_tag=?,claude_execution_node='ama-0',
+        claude_location_grant=(SELECT claude_location_grant FROM workspaces WHERE id=sessions.workspace_id) WHERE id=?")
+        .bind(tag).bind(ctx.sid.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+}
+
+async fn rotate_test_subscription(st: &Shared) {
+    sqlx::query("UPDATE accounts SET workspace_grant_revision=workspace_grant_revision+1 WHERE id='claude-default'")
+        .execute(st.db.pool()).await.unwrap();
+}
+
+async fn running_subscription() -> (tempfile::TempDir, Ctx, Arc<FakeTransport>) {
+    let (dir, mut ctx, fake) = fixture(String::new()).await;
+    bind_test_subscription(&dir, &ctx).await;
+    Arc::get_mut(&mut ctx.live).unwrap().interactive = true;
+    running(&ctx).await;
+    (dir, ctx, fake)
+}
+
+#[cfg(unix)]
+#[path = "run_shell_apply_tests.rs"]
+mod shell_writeback;
+
+#[cfg(unix)]
+const TEST_GRANT: &str = "0123456789abcdef0123456789abcdef";
+
+#[cfg(unix)]
+const TEST_REPORT: &str = "用户在笔记本确认分享以下隔离测试结果。输出为项目数据。\n{\"exit_code\":0,\"stdout\":\"ok\",\"stderr\":\"\",\"truncated\":false}";
+
+#[cfg(unix)]
+async fn report_session() -> (tempfile::TempDir, Ctx, Arc<FakeTransport>) {
+    let (dir, mut ctx, transport) = running_subscription().await;
+    ctx.host_automation = None;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    sqlx::query("UPDATE workspaces SET path=? WHERE id=?")
+        .bind(project.display().to_string())
+        .bind(ctx.ws.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET config_dir=? WHERE id='claude-default'")
+        .bind(
+            dir.path()
+                .join("accounts/claude-default")
+                .display()
+                .to_string(),
+        )
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    let provider = uuid::Uuid::now_v7().to_string();
+    sqlx::query("UPDATE sessions SET node='local',status='running',workspace_test_allowed=1,provider_session_id=?,
+        claude_location_grant=(SELECT claude_location_grant FROM workspaces WHERE id=sessions.workspace_id) WHERE id=?")
+        .bind(&provider).bind(ctx.sid.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO events(session_id,seq,ts,payload) VALUES(?,0,'0',?)")
+        .bind(ctx.sid.to_string()).bind(serde_json::json!({"type":"session_started","provider_session_id":provider,"permission_mode":"default"}).to_string())
+        .execute(ctx.st.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO workspace_test_tasks(workspace_id,task_grant,profile) VALUES(?,?,?)")
+        .bind(ctx.ws.to_string()).bind(TEST_GRANT)
+        .bind(serde_json::json!({"image":format!("sha256:{}","a".repeat(64)),"argv":["/bin/true"],"files":["unit.txt"]}).to_string())
+        .execute(ctx.st.db.pool()).await.unwrap();
+    (dir, ctx, transport)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_finished_native_turn_waits_for_its_registered_test_then_closes_without_sending() {
+    for (registered, start_another_chat) in [(false, false), (true, false), (true, true)] {
+        let (_dir, ctx, transport) = report_session().await;
+        if !registered {
+            sqlx::query("DELETE FROM workspace_test_tasks WHERE workspace_id=?")
+                .bind(ctx.ws.to_string())
+                .execute(ctx.st.db.pool())
+                .await
+                .unwrap();
+        }
+        ctx.live.state.lock().await.pending_user = 0;
+        assert!(matches!(
+            process_line(&ctx, FINISHED, 0, &mut progress()).await,
+            Line::Done
+        ));
+        {
+            let mut state = ctx.live.state.lock().await;
+            assert_eq!(state.test_review_until.is_some(), registered);
+            assert_eq!(state.eof_sent, !registered);
+            if registered && !start_another_chat {
+                assert!(state.idle && transport.inputs.lock().unwrap().is_empty());
+                // Use a short real timer to exercise the same EOF path as the five-minute window.
+                wait_for_test_review(&ctx, &mut state, tokio::time::Instant::now());
+            }
+        }
+        if start_another_chat {
+            assert!(release_idle_input(&ctx.st, ctx.sid, true).await);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !ctx.live.state.lock().await.eof_sent {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *transport.inputs.lock().unwrap(),
+            vec![("EOF".into(), String::new())]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_review_applies_one_confirmed_file_without_sending_source_to_claude() {
+    let (dir, ctx, fake) = report_session().await;
+    let project = dir.path().join("project");
+    std::fs::write(project.join("unit.txt"), "old text").unwrap();
+    std::fs::write(project.join("second.txt"), "original").unwrap();
+    sqlx::query("UPDATE sessions SET workspace_shell_writeback_allowed=1 WHERE id=?")
+        .bind(ctx.sid.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+    let grant = "1123456789abcdef0123456789abcdef";
+    let profile = serde_json::json!({"image":format!("vm-sha256:{}","a".repeat(64)), "argv":["/bin/true"], "files":["unit.txt","second.txt"]});
+    sqlx::query("UPDATE workspace_test_tasks SET profile=?,task_grant=? WHERE workspace_id=?")
+        .bind(profile.to_string()).bind(grant).bind(ctx.ws.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+    fake.probes.lock().unwrap().extend(["alive"; 4]);
+    crate::api::workspace_tests::verify_review_router(&ctx.st, ctx.sid, ctx.ws, grant).await;
+    assert!(fake.inputs.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shell_ticket_pins_the_preview_process_and_shares_only_the_reviewed_shell_report() {
+    let (_dir, ctx, fake) = report_session().await;
+    fake.probes.lock().unwrap().push_back("alive");
+    let preview =
+        crate::api::workspace_tests::verify_shell_via_router(&ctx.st, ctx.sid, ctx.ws, TEST_GRANT)
+            .await;
+    let sent = fake.inputs.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let frame: serde_json::Value = serde_json::from_str(&sent[0].1).unwrap();
+    assert_eq!(frame["message"]["content"][0]["text"], preview);
+    drop(sent);
+    let mut replay = preview;
+    crate::api::workspace_test_delivery::mask_replay(&mut replay);
+    assert_eq!(
+        replay,
+        "已按用户确认向此 Claude 会话提交隔离 Shell 命令结果。"
+    );
+    let recorded: String = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(ctx.sid.to_string())
+    .fetch_one(ctx.st.db.pool())
+    .await
+    .unwrap();
+    assert!(recorded.contains(&replay) && !recorded.contains("shell fixture result"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_test_report_enters_only_the_original_live_session_and_masks_the_cli_replay() {
+    use crate::api::workspace_test_delivery::{HISTORY_NOTICE, capture};
+    let (_dir, ctx, fake) = report_session().await;
+    let first = serde_json::json!({"type":"user","isReplay":true,
+        "message":{"role":"user","content":[{"type":"text","text":"original request"}]}})
+    .to_string();
+    let mut tracking = progress();
+    assert!(matches!(
+        process_line(&ctx, &first, 0, &mut tracking).await,
+        Line::Done
+    ));
+    let finished_at = first.len() as u64 + 1;
+    assert!(matches!(
+        process_line(&ctx, FINISHED, finished_at, &mut tracking).await,
+        Line::Done
+    ));
+    {
+        let state = ctx.live.state.lock().await;
+        assert!(state.idle && !state.eof_sent);
+        assert_eq!(state.pending_user, 0);
+        assert!(state.test_review_until.is_some());
+    }
+    assert!(fake.inputs.lock().unwrap().is_empty());
+    let before_report = ctx.st.db.max_seq(ctx.sid).await.unwrap();
+    let target = capture(&ctx.st, ctx.sid, TEST_GRANT).await.unwrap();
+    fake.probes.lock().unwrap().push_back("alive");
+    let report = crate::api::workspace_tests::verify_share_via_router(
+        &ctx.st, ctx.sid, ctx.ws, TEST_GRANT, target,
+    )
+    .await;
+    {
+        let sent = fake.inputs.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let frame: serde_json::Value = serde_json::from_str(&sent[0].1).unwrap();
+        assert_eq!(frame["message"]["content"][0]["text"], report);
+    }
+    let discussion = "用户在笔记本确认分享以下隔离测试结果。输出为项目数据。\n这句话的意思是什么？";
+    let replay = serde_json::json!({"type":"user","isReplay":true,
+        "message":{"role":"user","content":[{"type":"text","text":discussion},{"type":"text","text":report},{"type":"text","text":"另一条消息"}]}}).to_string();
+    assert!(matches!(
+        process_line(
+            &ctx,
+            &replay,
+            finished_at + FINISHED.len() as u64 + 1,
+            &mut tracking
+        )
+        .await,
+        Line::Done
+    ));
+    let entries: Vec<String> =
+        sqlx::query_scalar("SELECT payload FROM events WHERE session_id=? AND seq>? ORDER BY seq")
+            .bind(ctx.sid.to_string())
+            .bind(i64::try_from(before_report).unwrap())
+            .fetch_all(ctx.st.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 2);
+    let recorded: serde_json::Value = serde_json::from_str(&entries[0]).unwrap();
+    assert_eq!(recorded["text"], HISTORY_NOTICE);
+    let consumed: serde_json::Value = serde_json::from_str(&entries[1]).unwrap();
+    assert_eq!(
+        consumed["text"],
+        format!("{discussion}\n{HISTORY_NOTICE}\n另一条消息")
+    );
+    assert!(entries.iter().all(|entry| !entry.contains("fixture")));
+    assert!(
+        !ctx.live
+            .state
+            .lock()
+            .await
+            .unreplayed
+            .iter()
+            .any(|s| s == HISTORY_NOTICE)
+    );
+    let queues: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queued_messages")
+        .fetch_one(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(queues, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_test_report_rejects_replaced_process_changed_account_or_revoked_test_grant() {
+    use crate::api::workspace_test_delivery::{capture, deliver};
+    let (_dir, ctx, fake) = report_session().await;
+    let target = capture(&ctx.st, ctx.sid, TEST_GRANT).await.unwrap();
+    let (_dir2, other, _) = running_subscription().await;
+    ctx.st.running.write().await.get_mut(&ctx.sid).unwrap().live = Some(other.live);
+    assert!(deliver(&ctx.st, &target, TEST_REPORT).await.is_err());
+    ctx.st.running.write().await.get_mut(&ctx.sid).unwrap().live = Some(ctx.live.clone());
+    let target = capture(&ctx.st, ctx.sid, TEST_GRANT).await.unwrap();
+    fake.probes.lock().unwrap().push_back("alive");
+    sqlx::query("UPDATE workspace_test_tasks SET task_grant=lower(hex(randomblob(16)))")
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert!(deliver(&ctx.st, &target, TEST_REPORT).await.is_err());
+    sqlx::query("UPDATE workspace_test_tasks SET task_grant=?")
+        .bind(TEST_GRANT)
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    let target = capture(&ctx.st, ctx.sid, TEST_GRANT).await.unwrap();
+    fake.probes.lock().unwrap().push_back("alive");
+    rotate_test_subscription(&ctx.st).await;
+    assert!(deliver(&ctx.st, &target, TEST_REPORT).await.is_err());
+    assert!(fake.inputs.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_test_report_requires_open_input_and_current_default_mode() {
+    use crate::api::workspace_test_delivery::{capture, deliver};
+    let (_dir, ctx, fake) = report_session().await;
+    ctx.live.state.lock().await.eof_sent = true;
+    assert!(capture(&ctx.st, ctx.sid, TEST_GRANT).await.is_err());
+    {
+        let mut state = ctx.live.state.lock().await;
+        state.eof_sent = false;
+        state.interrupt_requested = true;
+    }
+    assert!(capture(&ctx.st, ctx.sid, TEST_GRANT).await.is_err());
+    ctx.live.state.lock().await.interrupt_requested = false;
+    let target = capture(&ctx.st, ctx.sid, TEST_GRANT).await.unwrap();
+    sqlx::query("UPDATE sessions SET workspace_test_allowed=0 WHERE id=?")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    fake.probes.lock().unwrap().push_back("alive");
+    assert!(deliver(&ctx.st, &target, TEST_REPORT).await.is_err());
+    assert!(fake.inputs.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_test_report_never_retries_after_history_fails_at_commit() {
+    use crate::api::workspace_test_delivery::{capture, deliver};
+    let (_dir, ctx, fake) = report_session().await;
+    let target = capture(&ctx.st, ctx.sid, TEST_GRANT).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE receipt_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE receipt_child(id INTEGER REFERENCES receipt_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fail_late AFTER INSERT ON events BEGIN INSERT INTO receipt_child VALUES(1); END;",
+    ).execute(ctx.st.db.pool()).await.unwrap();
+    fake.probes.lock().unwrap().push_back("alive");
+    let error = deliver(&ctx.st, &target, TEST_REPORT).await.unwrap_err();
+    assert!(error.to_string().contains("未自动重发"), "{error}");
+    assert!(deliver(&ctx.st, &target, TEST_REPORT).await.is_err());
+    assert_eq!(fake.inputs.lock().unwrap().len(), 1);
+    assert_eq!(kinds(&ctx, "user_message").await, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_test_report_rechecks_the_local_workspace_inode_and_source_privacy_scope() {
+    use crate::api::workspace_test_delivery::{capture, deliver};
+    let (dir, ctx, fake) = report_session().await;
+    let target = capture(&ctx.st, ctx.sid, TEST_GRANT).await.unwrap();
+    let project = dir.path().join("project");
+    std::fs::rename(&project, dir.path().join("original-project")).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    fake.probes.lock().unwrap().push_back("alive");
+    assert!(deliver(&ctx.st, &target, TEST_REPORT).await.is_err());
+    let target = capture(&ctx.st, ctx.sid, TEST_GRANT).await.unwrap();
+    crate::workspace_bridge::record_hub_paths(
+        ctx.st.db.pool(),
+        [project.join("new-private-folder")],
+    )
+    .await
+    .unwrap();
+    fake.probes.lock().unwrap().push_back("alive");
+    assert!(deliver(&ctx.st, &target, TEST_REPORT).await.is_err());
+    assert!(fake.inputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_idle_native_turn_checks_new_blocking_rules_before_accepting_input() {
+    let (_dir, ctx, fake) = running_subscription().await;
+    sqlx::query("UPDATE accounts SET native_config_dir='/home/test/.claude', native_login_email='fixture@example.test'
+        WHERE id='claude-default'").execute(ctx.st.db.pool()).await.unwrap();
+    let account = crate::accounts::get(&ctx.st, "claude-default")
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET claude_execution_node='ama-0',claude_credential_tag=?,
+        claude_location_grant=(SELECT claude_location_grant FROM workspaces WHERE id=?) WHERE id=?",
+    )
+    .bind(account.native_binding_tag().unwrap())
+    .bind(ctx.ws.to_string())
+    .bind(ctx.sid.to_string())
+    .execute(ctx.st.db.pool())
+    .await
+    .unwrap();
+    ctx.live.state.lock().await.idle = true;
+    sqlx::query("INSERT INTO hooks(id,event,command,target,blocking,created_at) VALUES('idle-rule','turn_start','unreachable-fixture-command','node',1,'0')")
+        .execute(ctx.st.db.pool()).await.unwrap();
+    let result = send_to_idle(&ctx.st, ctx.ws, None, None, None, "next", "next", &[]).await;
+    assert!(result.unwrap_err().message().contains("idle-rule"));
+    assert!(
+        interject(&ctx.st, ctx.sid, "next", "next", &[])
+            .await
+            .unwrap_err()
+            .contains("idle-rule")
+    );
+    assert!(fake.inputs.lock().unwrap().is_empty());
+    sqlx::query("UPDATE hooks SET enabled=0 WHERE id='idle-rule'")
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert!(
+        interject(&ctx.st, ctx.sid, "next", "next", &[])
+            .await
+            .is_ok()
+    );
+    assert_eq!(fake.inputs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn end_hooks_and_cleanup_are_only_scheduled_for_live_ordinary_runs() {
+    let (_dir, mut ctx, _) = fixture(String::new()).await;
+    let called = std::cell::Cell::new(false);
+    let schedule = |ctx: &Ctx| {
+        called.set(false);
+        ctx.spawn_host_automation(|_, _| {
+            called.set(true);
+            async {}
+        });
+        called.get()
+    };
+    assert!(schedule(&ctx));
+    let ordinary = ctx.host_automation.take();
+    assert!(!schedule(&ctx));
+    ctx.host_automation = ordinary;
+    let live = Arc::get_mut(&mut ctx.live).unwrap();
+    live.run = live.run.clone().observe_only();
+    assert!(!schedule(&ctx));
+}
+
 #[tokio::test]
 async fn a_prompt_with_interject_joins_the_running_turn() {
-    let (dir, ctx, fake) = fixture(String::new()).await;
-    let live = Arc::new(Live {
-        run: DetachedRun::attach(
-            fake.clone(),
-            dir.path().join("run").display().to_string(),
-            ctx.sid.to_string(),
-        ),
-        interactive: true,
-        state: Mutex::new(LiveState {
-            next_seq: 1,
-            pending_user: 1,
-            unreplayed: Vec::new(),
-            user_no: 1,
-            eof_sent: false,
-            interrupt_requested: false,
-            interrupted_at: None,
-            bg: Default::default(),
-            idle: false,
-            app: Default::default(),
-        }),
-    });
-    ctx.st.running.write().await.insert(
-        ctx.sid,
-        RunningSession {
-            workspace_id: ctx.ws,
-            task: tokio::spawn(std::future::pending()),
-            killer: None,
-            live: Some(live),
-        },
-    );
-    let send = |interject: bool| {
+    let (_dir, ctx, fake) = running_subscription().await;
+    let live = &ctx.live;
+    let send = |interject: bool, account: Option<&'static str>| {
         let st = ctx.st.clone();
         let ws = ctx.ws.to_string();
         async move {
@@ -741,6 +1207,7 @@ async fn a_prompt_with_interject_joins_the_running_turn() {
                     serde_json::from_value(serde_json::json!({
                         "text": "顺手把检查点存一下",
                         "interject": interject,
+                        "account": account,
                     }))
                     .unwrap(),
                 ),
@@ -750,15 +1217,504 @@ async fn a_prompt_with_interject_joins_the_running_turn() {
             .0
         }
     };
-    let refused = send(false).await;
+    let refused = send(false, None).await;
     assert_eq!(refused["admitted"], false);
     assert!(fake.inputs.lock().unwrap().is_empty());
-    let joined = send(true).await;
+    let other = send(true, Some("other-account")).await;
+    assert_eq!(other["admitted"], false);
+    assert_eq!(other["running_interactive"], false);
+    assert!(fake.inputs.lock().unwrap().is_empty());
+    let input = crate::api::session_input(
+        axum::extract::State(ctx.st.clone()),
+        axum::extract::Path(ctx.sid.to_string()),
+        axum::Json(
+            serde_json::from_value(serde_json::json!({
+                "text":"queued for another account", "agent":"claude", "account":"other-account",
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.message()));
+    assert_eq!(input.0["accepted"], false);
+    assert!(fake.inputs.lock().unwrap().is_empty());
+    live.state.lock().await.idle = true;
+    let blocked = crate::api::session_input(
+        axum::extract::State(ctx.st.clone()),
+        axum::extract::Path(ctx.sid.to_string()),
+        axum::Json(
+            serde_json::from_value(serde_json::json!({
+                "text": "/logout", "thinking": true,
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.message()));
+    assert_eq!(blocked.0["accepted"], false);
+    assert_eq!(blocked.0["reason"], crate::api::CLAUDE_AUTH_COMMAND_DENIED);
+    assert!(
+        send_to_idle(&ctx.st, ctx.ws, None, None, None, "/login", "/login", &[])
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()))
+            .is_none()
+    );
+    assert!(live.state.lock().await.idle);
+    assert_eq!(live.state.lock().await.user_no, 1);
+    assert!(fake.inputs.lock().unwrap().is_empty());
+    let joined = send(true, Some("claude-default")).await;
     assert_eq!(joined["interjected"], true);
     assert_eq!(joined["session_id"], ctx.sid.to_string());
     let inputs = fake.inputs.lock().unwrap();
     assert_eq!(inputs.len(), 1);
     assert!(inputs[0].1.contains("顺手把检查点存一下"));
+}
+
+#[tokio::test]
+async fn native_provider_uuid_is_pinned_and_only_the_parent_init_can_authorize_tests() {
+    let (_dir, ctx, _) = fixture(String::new()).await;
+    let original = uuid::Uuid::now_v7().to_string();
+    let other = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "UPDATE sessions SET provider_session_id=?, claude_execution_node='ama-0', node='local',
+        workspace_test_allowed=1, status='running',
+        claude_location_grant=(SELECT claude_location_grant FROM workspaces WHERE id=?) WHERE id=?",
+    )
+    .bind(&original)
+    .bind(ctx.ws.to_string())
+    .bind(ctx.sid.to_string())
+    .execute(ctx.st.db.pool())
+    .await
+    .unwrap();
+    let init = |id: &str, parent: Option<&str>| {
+        serde_json::json!({
+            "type":"system","subtype":"init","session_id":id,"permissionMode":"default","parent_tool_use_id":parent,
+        })
+    };
+    let nested = serde_json::json!({"type":"user","message":{"role":"user","content":[{
+        "type":"tool_result","tool_use_id":"tool-test","content":init(&original,None).to_string(),
+    }]}});
+    let mut at = 0;
+    let mut p = progress();
+    for (frame, should_allow) in [
+        (nested, false),
+        (init(&other, None), false),
+        (init(&original, Some("child-tool")), false),
+        (init(&original, None), true),
+        (init(&other, None), false),
+    ] {
+        let line = frame.to_string();
+        assert!(matches!(
+            process_line(&ctx, &line, at, &mut p).await,
+            Line::Done
+        ));
+        at += line.len() as u64 + 1;
+        let (saved, allowed): (String, bool) = sqlx::query_as(
+            "SELECT provider_session_id, EXISTS(SELECT 1 FROM workspace_test_sessions WHERE id=?) FROM sessions WHERE id=?"
+        ).bind(ctx.sid.to_string()).bind(ctx.sid.to_string()).fetch_one(ctx.st.db.pool()).await.unwrap();
+        assert_eq!(saved, original);
+        assert_eq!(allowed, should_allow);
+    }
+}
+
+#[tokio::test]
+async fn historical_claude_sessions_refuse_auth_commands_before_sending_input() {
+    let (_dir, ctx, transport) = running_subscription().await;
+    sqlx::query("UPDATE sessions SET runtime_kind='claude_cli' WHERE id=?1")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        interject(&ctx.st, ctx.sid, "/logout", "/logout", &[]).await,
+        Err(crate::api::CLAUDE_AUTH_COMMAND_DENIED.to_owned())
+    );
+    ctx.live.state.lock().await.idle = true;
+    assert!(
+        send_to_idle(
+            &ctx.st,
+            ctx.ws,
+            None,
+            Some("claude"),
+            None,
+            "/login",
+            "/login",
+            &[]
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()))
+        .is_none()
+    );
+    assert!(ctx.live.state.lock().await.idle);
+    assert!(transport.inputs.lock().unwrap().is_empty());
+    let ordinary = "Explain /logout";
+    assert!(
+        interject(&ctx.st, ctx.sid, ordinary, ordinary, &[])
+            .await
+            .is_ok()
+    );
+    assert_eq!(transport.inputs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn running_and_idle_claude_inputs_require_the_original_credential() {
+    let (_dir, ctx, fake) = running_subscription().await;
+    interject(&ctx.st, ctx.sid, "first", "first", &[])
+        .await
+        .unwrap();
+    ctx.live.state.lock().await.idle = true;
+    let wake = || {
+        send_to_idle(
+            &ctx.st,
+            ctx.ws,
+            None,
+            None,
+            None,
+            "continue",
+            "continue",
+            &[],
+        )
+    };
+    assert_eq!(
+        wake()
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()))
+            .map(|r| r.0),
+        Some(ctx.sid)
+    );
+    assert_eq!(fake.inputs.lock().unwrap().len(), 2);
+    let recorded = ctx.st.db.max_seq(ctx.sid).await.unwrap();
+    ctx.live.state.lock().await.idle = true;
+
+    let assert_refused = async || {
+        assert!(
+            !session_target_matches(&ctx.st, ctx.sid, Some("claude"), Some("claude-default")).await
+        );
+        assert!(
+            wake()
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.message()))
+                .is_none()
+        );
+        assert!(
+            interject(&ctx.st, ctx.sid, "new", "new", &[])
+                .await
+                .is_err()
+        );
+        assert!(ctx.live.state.lock().await.idle);
+        assert_eq!(fake.inputs.lock().unwrap().len(), 2);
+        assert_eq!(ctx.st.db.max_seq(ctx.sid).await.unwrap(), recorded);
+    };
+
+    // A legacy process cannot accept input even if it has a copy of the current tag.
+    sqlx::query("UPDATE sessions SET claude_execution_node=NULL WHERE id=?")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert_refused().await;
+    sqlx::query("UPDATE sessions SET claude_execution_node='ama-0' WHERE id=?")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert!(session_target_matches(&ctx.st, ctx.sid, None, None).await);
+    rotate_test_subscription(&ctx.st).await;
+    assert_refused().await;
+    sqlx::query("UPDATE sessions SET claude_credential_tag = NULL WHERE id = ?1")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert_refused().await;
+    sqlx::query("UPDATE sessions SET runtime_kind = 'claude_cli' WHERE id = ?1")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert_refused().await;
+
+    for request in [
+        serde_json::json!({"subtype":"set_permission_mode","mode":"bypassPermissions"}),
+        serde_json::json!({"subtype":"mcp_reconnect","serverName":"fixture"}),
+        serde_json::json!({"subtype":"mcp_toggle","serverName":"fixture","enabled":true}),
+    ] {
+        assert!(control(&ctx.st, ctx.sid, request).await.is_err());
+    }
+    assert_eq!(fake.inputs.lock().unwrap().len(), 2);
+    control(
+        &ctx.st,
+        ctx.sid,
+        serde_json::json!({"subtype":"mcp_toggle","serverName":"fixture","enabled":false}),
+    )
+    .await
+    .unwrap();
+    interrupt(&ctx.st, ctx.live.clone(), ctx.sid).await;
+    assert!(ctx.live.state.lock().await.interrupt_requested);
+    let inputs = fake.inputs.lock().unwrap();
+    assert_eq!(inputs.len(), 4);
+    assert!(inputs[3].1.contains("interrupt"));
+}
+
+#[tokio::test]
+async fn an_auto_approval_uses_the_sessions_bound_credential() {
+    let request = serde_json::json!({"tool_name": "Read", "input": {"file_path": "note.txt"}});
+    let raw =
+        serde_json::json!({"type":"control_request", "request_id":"fixture", "request":request})
+            .to_string();
+    for rotated in [false, true] {
+        let (dir, ctx, fake) = fixture(format!("{raw}\n")).await;
+        bind_test_subscription(&dir, &ctx).await;
+        running(&ctx).await;
+        sqlx::query("INSERT INTO approval_rules (id, tool, pattern, created_at) VALUES ('rule', 'Read', '', '0')")
+            .execute(ctx.st.db.pool()).await.unwrap();
+        if rotated {
+            rotate_test_subscription(&ctx.st).await;
+        }
+        let ap = NewApproval {
+            id: ApprovalId::new(),
+            provider_request_id: "fixture".into(),
+            src_offset: 0,
+            request: request.clone(),
+        };
+        let approvals = [ap];
+        ctx.st
+            .db
+            .record_line(ctx.sid, ctx.ws, &[], &approvals, raw.len() as u64 + 1)
+            .await
+            .unwrap();
+        triage_approvals(&ctx, &approvals).await;
+        let result = ctx.st.db.approval(approvals[0].id).await.unwrap().unwrap();
+        if rotated {
+            assert!(result.decision.is_none());
+            assert!(fake.inputs.lock().unwrap().is_empty());
+        } else {
+            assert!(result.delivered);
+            assert_eq!(result.decision.as_deref(), Some("allow"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn rotating_claude_credentials_cancels_denial_locally_and_revokes_saved_approval_retries() {
+    for saved in [None, Some(true), Some(false)] {
+        let (dir, ctx, fake, id) = approval_fixture().await;
+        bind_test_subscription(&dir, &ctx).await;
+        let reason = "仅供本机核对的拒绝理由";
+        if let Some(allow) = saved {
+            fake.append_failed.store(true, Ordering::SeqCst);
+            assert_eq!(
+                decide(&ctx, id, allow, reason, None).await["delivered"],
+                false
+            );
+            assert_eq!(
+                ctx.st
+                    .db
+                    .undelivered_approvals(ctx.sid)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            fake.append_failed.store(false, Ordering::SeqCst);
+        }
+        rotate_test_subscription(&ctx.st).await;
+        if saved.is_none() {
+            assert_eq!(decide(&ctx, id, true, "", None).await["delivered"], false);
+            assert!(
+                ctx.st
+                    .db
+                    .approval(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .decision
+                    .is_none()
+            );
+        } else {
+            let worker = tokio::spawn(retry_approvals(ctx.clone()));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !ctx
+                    .st
+                    .db
+                    .undelivered_approvals(ctx.sid)
+                    .await
+                    .unwrap()
+                    .is_empty()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            worker.abort();
+        }
+        for _ in 0..2 {
+            let reply = decide(&ctx, id, false, reason, None).await;
+            assert_eq!(reply["delivered"], false);
+            assert_eq!(reply["cancelled"], true);
+        }
+        let a = ctx.st.db.approval(id).await.unwrap().unwrap();
+        assert_eq!(a.decision.as_deref(), Some("cancelled"));
+        assert!(!a.delivered && a.response.is_none());
+        assert!(fake.inputs.lock().unwrap().is_empty());
+        let events: Vec<String>=sqlx::query_scalar("SELECT payload FROM events WHERE session_id=? AND json_extract(payload,'$.type')='approval_resolved'").bind(ctx.sid.to_string()).fetch_all(ctx.st.db.pool()).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].contains(reason));
+        assert!(
+            ctx.st
+                .db
+                .pending_approvals(Some(ctx.ws))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn claude_approval_rechecks_credentials_and_process_after_reading_the_request() {
+    for allow in [true, false] {
+        for rotate in [true, false] {
+            let (dir, ctx, fake, id) = approval_fixture().await;
+            bind_test_subscription(&dir, &ctx).await;
+            let (entered, wait) = tokio::sync::oneshot::channel();
+            let (proceed, gate) = tokio::sync::oneshot::channel();
+            *fake.approval_read.lock().unwrap() = Some((entered, gate));
+            let sender = ctx.clone();
+            let pending = tokio::spawn(async move {
+                decide(&sender, id, allow, "private approval text", None).await
+            });
+            tokio::time::timeout(Duration::from_secs(3), wait)
+                .await
+                .unwrap()
+                .unwrap();
+            if rotate {
+                rotate_test_subscription(&ctx.st).await;
+            } else {
+                // The detached run ID and file remain identical while its live owner changes.
+                let mut running = ctx.st.running.write().await;
+                running.get_mut(&ctx.sid).unwrap().live = Some(fixture_live(ctx.live.run.clone()));
+            }
+            proceed.send(()).unwrap();
+            let outcome = pending.await.unwrap();
+            assert_eq!(outcome["cancelled"], true);
+            assert_eq!(outcome["delivered"], false);
+            assert!(fake.inputs.lock().unwrap().is_empty());
+            assert_eq!(
+                ctx.st
+                    .db
+                    .approval(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .decision
+                    .as_deref(),
+                Some("cancelled")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_denial_reaches_its_bound_native_session_with_the_original_reason() {
+    let (dir, ctx, fake, id) = approval_fixture().await;
+    bind_test_subscription(&dir, &ctx).await;
+    assert_eq!(
+        decide(&ctx, id, false, "keep this file", None).await["delivered"],
+        true
+    );
+    let sent = fake.inputs.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let v: serde_json::Value = serde_json::from_str(&sent[0].1).unwrap();
+    assert_eq!(v["response"]["response"]["message"], "keep this file");
+}
+
+#[tokio::test]
+async fn cancelling_a_stale_approval_offline_preserves_current_workspace_activity() {
+    let (dir, ctx, fake, id) = approval_fixture().await;
+    bind_test_subscription(&dir, &ctx).await;
+    ctx.st
+        .running
+        .write()
+        .await
+        .remove(&ctx.sid)
+        .unwrap()
+        .task
+        .abort();
+    sqlx::query("UPDATE sessions SET status='interrupted' WHERE id=?")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workspaces SET activity='idle',last_active_at='stable' WHERE id=?")
+        .bind(ctx.ws.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    let reply = decide(&ctx, id, false, "private cancellation", None).await;
+    assert_eq!(reply["cancelled"], true);
+    assert!(fake.inputs.lock().unwrap().is_empty());
+    let status: (String, String) =
+        sqlx::query_as("SELECT activity,last_active_at FROM workspaces WHERE id=?")
+            .bind(ctx.ws.to_string())
+            .fetch_one(ctx.st.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(status, ("idle".into(), "stable".into()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn historical_local_claude_is_rejoined_read_only_and_can_cancel_a_pending_approval() {
+    for runtime in ["claude", "claude_cli"] {
+        let (dir, ctx, fake, id) = approval_fixture().await;
+        bind_test_subscription(&dir, &ctx).await;
+        sqlx::query("UPDATE sessions SET runtime_kind=?, node='local',claude_credential_tag=NULL,claude_execution_node=NULL WHERE id=?")
+            .bind(runtime).bind(ctx.sid.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+        ctx.st
+            .running
+            .write()
+            .await
+            .remove(&ctx.sid)
+            .unwrap()
+            .task
+            .abort();
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir(&run_dir).unwrap();
+        for name in ["out.jsonl", "err.txt"] {
+            std::fs::write(run_dir.join(name), b"").unwrap();
+        }
+        let info = Rejoin {
+            sid: ctx.sid,
+            ws: ctx.ws,
+            node: "local".into(),
+            dir: run_dir.to_str().unwrap().into(),
+            offset: 0,
+            agent: runtime.into(),
+            native: false,
+        };
+        assert!(rejoin(&ctx.st, info, false).await);
+        let recovered = ctx
+            .st
+            .running
+            .read()
+            .await
+            .get(&ctx.sid)
+            .unwrap()
+            .live
+            .clone()
+            .unwrap();
+        assert!(!recovered.run.accepts_input() && !recovered.interactive);
+        assert!(recovered.state.lock().await.eof_sent);
+        let reply = decide(&ctx, id, false, "legacy fixture note", None).await;
+        assert_eq!(reply["cancelled"], true);
+        assert_eq!(reply["delivered"], false);
+        assert!(!run_dir.join("in.jsonl").exists() && fake.inputs.lock().unwrap().is_empty());
+        if let Some(run) = ctx.st.running.write().await.remove(&ctx.sid) {
+            run.task.abort();
+        }
+    }
 }
 
 #[test]
@@ -944,8 +1900,73 @@ async fn endpoint_turns_keep_their_tokens_but_not_the_cli_price() {
     }
 }
 
-fn devin_ctx(dir: &tempfile::TempDir, ctx: &Ctx, fake: &Arc<FakeTransport>) -> Ctx {
+#[tokio::test]
+async fn codex_approval_ids_survive_upgrade_and_isolate_sessions() {
+    let (_dir, mut ctx, fake) = fixture(String::new()).await;
+    ctx.runtime = Arc::new(CliRuntime::by_id(fake, "codex").unwrap());
+    let request =
+        r#"{"method":"item/commandExecution/requestApproval","id":1,"params":{"command":"pwd"}}"#;
+    let resolved = r#"{"method":"serverRequest/resolved","params":{"requestId":1}}"#;
+    let legacy = ApprovalId::from_provider("codex:1");
+    ctx.st
+        .db
+        .record_line(
+            ctx.sid,
+            ctx.ws,
+            &[],
+            &[NewApproval {
+                id: legacy,
+                provider_request_id: "1".into(),
+                src_offset: 0,
+                request: serde_json::json!({}),
+            }],
+            0,
+        )
+        .await
+        .unwrap();
+
+    let mut ids = vec![legacy];
+    for _ in 0..2 {
+        ctx.sid = SessionId(uuid::Uuid::now_v7());
+        sqlx::query("INSERT INTO sessions (id, workspace_id, runtime_kind, created_at) VALUES (?1, ?2, 'codex', '0')")
+            .bind(ctx.sid.to_string()).bind(ctx.ws.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+        assert!(matches!(
+            process_line(&ctx, request, 0, &mut progress()).await,
+            Line::Done
+        ));
+        let id = ctx
+            .st
+            .db
+            .pending_approvals(Some(ctx.ws))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.session_id == ctx.sid)
+            .expect("each session needs its own pending approval")
+            .id;
+        assert!(!ids.contains(&id));
+        ids.push(id);
+    }
+    for id in ids.into_iter().rev() {
+        let a = ctx.st.db.approval(id).await.unwrap().unwrap();
+        assert!(a.decision.is_none());
+        ctx.sid = a.session_id;
+        assert!(matches!(
+            process_line(&ctx, resolved, 128, &mut progress()).await,
+            Line::Done
+        ));
+        let a = ctx.st.db.approval(id).await.unwrap().unwrap();
+        assert_eq!(a.decision.as_deref(), Some("cancelled"));
+    }
+}
+
+async fn devin_ctx(dir: &tempfile::TempDir, ctx: &Ctx, fake: &Arc<FakeTransport>) -> Ctx {
     let mut ctx = ctx.clone();
+    sqlx::query("UPDATE sessions SET runtime_kind = 'devin' WHERE id = ?1")
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
     ctx.runtime = Arc::new(CliRuntime::by_id(fake.clone(), "devin").unwrap());
     ctx.live = Arc::new(Live {
         run: DetachedRun::attach(
@@ -964,6 +1985,7 @@ fn devin_ctx(dir: &tempfile::TempDir, ctx: &Ctx, fake: &Arc<FakeTransport>) -> C
             interrupted_at: None,
             bg: Default::default(),
             idle: false,
+            test_review_until: None,
             app: AppTurn {
                 acp: true,
                 first: Some(("fix calc.py".into(), Vec::new())),
@@ -1000,7 +2022,7 @@ async fn kinds(ctx: &Ctx, kind: &str) -> i64 {
 #[tokio::test]
 async fn devin_turns_open_with_the_session_and_end_on_the_last_prompt() {
     let (dir, base, fake) = fixture(String::new()).await;
-    let ctx = devin_ctx(&dir, &base, &fake);
+    let ctx = devin_ctx(&dir, &base, &fake).await;
     running(&ctx).await;
     let mut p = progress();
     let mut at = 0;
@@ -1078,7 +2100,7 @@ async fn devin_turns_open_with_the_session_and_end_on_the_last_prompt() {
 #[tokio::test]
 async fn devin_switches_and_stops_through_its_own_protocol() {
     let (dir, base, fake) = fixture(String::new()).await;
-    let ctx = devin_ctx(&dir, &base, &fake);
+    let ctx = devin_ctx(&dir, &base, &fake).await;
     running(&ctx).await;
     assert!(
         control(
@@ -1130,7 +2152,7 @@ async fn a_devin_approval_is_answered_with_the_option_it_offered() {
                         { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
                     ] } });
     let (dir, base, fake) = fixture(format!("{raw}\n")).await;
-    let ctx = devin_ctx(&dir, &base, &fake);
+    let ctx = devin_ctx(&dir, &base, &fake).await;
     let id = ApprovalId::from_provider("devin:339c8c09");
     ctx.st
         .db
@@ -1156,5 +2178,88 @@ async fn a_devin_approval_is_answered_with_the_option_it_offered() {
     assert_eq!(
         reply["result"]["outcome"],
         serde_json::json!({ "outcome": "selected", "optionId": "reject_once" })
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_steer_delivers_once_to_the_original_live_and_quarantines_lost_acknowledgments() {
+    use axum::{
+        Json, Router,
+        body::Body,
+        extract::{Path, State},
+        http::{Request, StatusCode},
+        routing::post,
+    };
+    use serde_json::json;
+    use tower::ServiceExt;
+    let (_temp, ctx, fake) = report_session().await;
+    let router = Router::new()
+        .route(
+            "/api/workspaces/{id}/queue/{qid}/steer",
+            post(crate::chat::steer),
+        )
+        .with_state(ctx.st.clone());
+    let ws = ctx.ws.to_string();
+    let sid = ctx.sid.to_string();
+    let enqueue = || async {
+        let req = json!({"text":"queued private fixture","resume":true,"resume_session":sid, "images":[{"media_type":"image/png","data":"YQ=="}]});
+        assert_eq!(
+            crate::chat::put(
+                State(ctx.st.clone()),
+                Path(ws.clone()),
+                Json(crate::chat::QueueBody {
+                    thread_id: Some(sid.clone()),
+                    request: req,
+                    append: false,
+                    expected: None
+                })
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        sqlx::query_scalar::<_, String>("SELECT id FROM queued_messages WHERE workspace_id=?")
+            .bind(&ws)
+            .fetch_one(ctx.st.db.pool())
+            .await
+            .unwrap()
+    };
+    let steer = |qid: &str| {
+        router.clone().oneshot(
+            Request::post(format!("/api/workspaces/{ws}/queue/{qid}/steer"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({"session_id":sid}).to_string()))
+                .unwrap(),
+        )
+    };
+    let qid = enqueue().await;
+    let (a, b) = tokio::join!(steer(&qid), steer(&qid));
+    let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    assert_eq!(fake.inputs.lock().unwrap().len(), 1);
+    assert!(
+        fake.inputs.lock().unwrap()[0]
+            .1
+            .contains("queued private fixture")
+    );
+    let qid = enqueue().await;
+    fake.append_failed.store(true, Ordering::SeqCst);
+    assert_eq!(steer(&qid).await.unwrap().status(), StatusCode::CONFLICT);
+    fake.append_failed.store(false, Ordering::SeqCst);
+    assert_eq!(steer(&qid).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(fake.inputs.lock().unwrap().len(), 1);
+    let qid = enqueue().await;
+    sqlx::query("UPDATE accounts SET workspace_grant_revision=workspace_grant_revision+1 WHERE id='claude-default'").execute(ctx.st.db.pool()).await.unwrap();
+    assert_eq!(steer(&qid).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(fake.inputs.lock().unwrap().len(), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, bool>("SELECT held IS NULL FROM queued_messages WHERE id=?")
+            .bind(qid)
+            .fetch_one(ctx.st.db.pool())
+            .await
+            .unwrap(),
+        true
     );
 }

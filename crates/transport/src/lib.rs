@@ -1,3 +1,6 @@
+mod ama_ssh;
+pub use ama_ssh::{AMA_SSH_PROGRAM, ama_ssh_options, set_ama_ssh_environment};
+
 pub mod detached;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -356,6 +359,12 @@ pub trait NodeTransport: Send + Sync {
 
     async fn exec(&self, spec: ExecSpec) -> Result<ExecOutput>;
 
+    /// Execute a command that sets up its own shell initialization and output
+    /// descriptors. SSH still uses this node's configured route and host checks.
+    async fn exec_without_login_shell(&self, spec: ExecSpec) -> Result<ExecOutput> {
+        self.exec(spec).await
+    }
+
     async fn spawn_lines(&self, spec: ExecSpec) -> Result<LineStream>;
 
     async fn spawn_bytes(&self, spec: ExecSpec) -> Result<ByteStream> {
@@ -384,7 +393,26 @@ pub trait NodeTransport: Send + Sync {
     }
 
     async fn health_with(&self, env: &BTreeMap<String, String>) -> Result<NodeHealth> {
-        let mut spec = ExecSpec::new("bash").arg("-lc").arg(HEALTH_SCRIPT);
+        self.health_probes(env, true).await
+    }
+
+    async fn health_without_claude(&self, env: &BTreeMap<String, String>) -> Result<NodeHealth> {
+        self.health_probes(env, false).await
+    }
+
+    async fn health_probes(
+        &self,
+        env: &BTreeMap<String, String>,
+        include_anthropic: bool,
+    ) -> Result<NodeHealth> {
+        let targets = if include_anthropic && matches!(self.target(), "ama-0" | "ama-1") {
+            "openai:api.openai.com/v1/models anthropic:api.anthropic.com/v1/models github:github.com"
+        } else {
+            "openai:api.openai.com/v1/models github:github.com"
+        };
+        let mut spec = ExecSpec::new("bash")
+            .arg("-lc")
+            .arg(HEALTH_SCRIPT.replace("__TARGETS__", targets));
         for (k, v) in env {
             spec = spec.env(k, v);
         }
@@ -418,9 +446,9 @@ echo "cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 0)"
 command -v nvidia-smi >/dev/null 2>&1 && \
   nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | \
   while IFS=, read -r n m; do echo "gpu=${n# }|${m# }"; done
-for t in openai:api.openai.com/v1/models anthropic:api.anthropic.com/v1/models github:github.com; do
+for t in __TARGETS__; do
   n=${t%%:*}; u=${t#*:}
-  echo "egress_$n=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "https://$u" 2>/dev/null || echo 000)"
+  echo "egress_$n=$(curl -q -s -o /dev/null -w '%{http_code}' --max-time 6 "https://$u" 2>/dev/null || echo 000)"
 done
 "#;
 
@@ -785,6 +813,12 @@ impl SshTransport {
     #[must_use]
     pub fn multiplexed(mut self, control_dir: impl Into<PathBuf>) -> Self {
         let dir = control_dir.into();
+        if ama_ssh_options(&self.host).is_some() {
+            // Check the private directory at each use, without chmod'ing any
+            // existing directory or following a link supplied in its place.
+            self.multiplex = Some(dir);
+            return self;
+        }
         if std::fs::create_dir_all(&dir).is_ok() {
             #[cfg(unix)]
             {
@@ -814,22 +848,16 @@ impl NodeTransport for SshTransport {
     }
 
     async fn exec(&self, spec: ExecSpec) -> Result<ExecOutput> {
-        let mut cmd = self.build(&spec)?;
+        self.exec_command(self.build(&spec)?, spec.stdin.as_deref())
+            .await
+    }
 
-        cmd.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let limit = std::time::Duration::from_secs(self.exec_timeout_secs);
-        match tokio::time::timeout(limit, run_with_stdin(cmd, spec.stdin.as_deref())).await {
-            Ok(out) => out,
-            Err(_) => Err(TransportError::Command {
-                code: -1,
-                stderr: format!(
-                    "{} 上的命令 {} 秒内没有结束，已断开",
-                    self.host, self.exec_timeout_secs
-                ),
-            }),
-        }
+    async fn exec_without_login_shell(&self, spec: ExecSpec) -> Result<ExecOutput> {
+        self.exec_command(
+            self.build_without_login_shell(&spec)?,
+            spec.stdin.as_deref(),
+        )
+        .await
     }
 
     async fn spawn_lines(&self, spec: ExecSpec) -> Result<LineStream> {
@@ -865,45 +893,105 @@ fn wrap_with_watchdog(inner: &str) -> String {
 }
 
 impl SshTransport {
+    async fn exec_command(&self, mut cmd: Command, input: Option<&[u8]>) -> Result<ExecOutput> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let limit = std::time::Duration::from_secs(self.exec_timeout_secs);
+        tokio::time::timeout(limit, run_with_stdin(cmd, input))
+            .await
+            .map_err(|_| TransportError::Command {
+                code: -1,
+                stderr: format!(
+                    "{} 上的命令 {} 秒内没有结束，已断开",
+                    self.host, self.exec_timeout_secs
+                ),
+            })?
+    }
+
     fn ssh_base(&self, remote: &str) -> Result<Command> {
         validate_ssh_target(&self.host)?;
-        let mut cmd = Command::new("ssh");
+        let route = ama_ssh_options(&self.host);
+        let mut cmd = Command::new(if route.is_some() {
+            AMA_SSH_PROGRAM
+        } else {
+            "ssh"
+        });
         cmd.arg("-o")
-            .arg(format!("ConnectTimeout={}", self.connect_timeout_secs))
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-o")
-            .arg("NumberOfPasswordPrompts=0")
-            .arg("-o")
-            .arg("StrictHostKeyChecking=accept-new")
-            .arg("-o")
+            .arg(format!("ConnectTimeout={}", self.connect_timeout_secs));
+        if let Some(options) = route {
+            set_ama_ssh_environment(cmd.as_std_mut());
+            cmd.args(options);
+        } else {
+            cmd.args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "NumberOfPasswordPrompts=0",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+            ]);
+        }
+        cmd.arg("-o")
             .arg("ServerAliveInterval=30")
             .arg("-o")
             .arg("ServerAliveCountMax=3");
-        if let Some(dir) = &self.multiplex {
+        let dir = self.multiplex.as_deref();
+        #[cfg(unix)]
+        let checked;
+        #[cfg(unix)]
+        let dir = if route.is_some() {
+            checked = dir.and_then(ama_ssh::private_control_dir);
+            checked.as_deref()
+        } else {
+            dir
+        };
+        if let Some(dir) = dir {
+            cmd.arg("-o").arg("ControlMaster=auto");
+            if route.is_some() {
+                // The legacy %C alone trusted accept-new connections. Keep the
+                // aliases apart even if their effective host, user and port match.
+                cmd.arg("-S").arg(dir.join(format!("b1-{}-%C", self.host)));
+            } else {
+                cmd.arg("-o")
+                    .arg(format!("ControlPath={}/%C", dir.display()));
+            }
             cmd.arg("-o")
-                .arg("ControlMaster=auto")
-                .arg("-o")
-                .arg(format!("ControlPath={}/%C", dir.display()))
-                .arg("-o")
                 .arg("ControlPersist=600")
                 .arg("-o")
                 .arg("ClearAllForwardings=yes");
+        } else if route.is_some() {
+            cmd.args([
+                "-S",
+                "none",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPersist=no",
+                "-o",
+                "ClearAllForwardings=yes",
+            ]);
         }
-        cmd.arg("--")
-            .arg(&self.host)
-            .arg(format!("bash -lc {remote}"));
+        cmd.arg("--").arg(&self.host).arg(remote);
         Ok(cmd)
     }
 
     fn build(&self, spec: &ExecSpec) -> Result<Command> {
-        let mut cmd = self.ssh_base(&shell_quote(&spec.to_shell()?))?;
+        let mut cmd = self.ssh_base(&format!("bash -lc {}", shell_quote(&spec.to_shell()?)))?;
         cmd.stdin(Stdio::null());
         Ok(cmd)
     }
 
+    fn build_without_login_shell(&self, spec: &ExecSpec) -> Result<Command> {
+        self.ssh_base(&spec.to_shell()?)
+    }
+
     fn build_streaming(&self, spec: &ExecSpec) -> Result<Command> {
-        let mut cmd = self.ssh_base(&shell_quote(&wrap_with_watchdog(&spec.to_shell()?)))?;
+        let mut cmd = self.ssh_base(&format!(
+            "bash -lc {}",
+            shell_quote(&wrap_with_watchdog(&spec.to_shell()?))
+        ))?;
 
         cmd.stdin(Stdio::piped());
         Ok(cmd)
@@ -953,6 +1041,41 @@ fn resolved_without_forwards(resolved: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn explicit_shell_bootstrap_keeps_the_same_ssh_route_without_outer_login_startup() {
+        use super::{ExecSpec, SshTransport};
+        for node in ["ama-0", "ordinary-fixture"] {
+            let transport = SshTransport::new(node);
+            let spec = ExecSpec::new("/bin/printf").arg("fixture argument");
+            let ordinary = transport.build(&spec).unwrap();
+            let direct = transport.build_without_login_shell(&spec).unwrap();
+            let args = |cmd: &tokio::process::Command| {
+                cmd.as_std()
+                    .get_args()
+                    .map(|s| s.to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let mut before = args(&ordinary);
+            let mut after = args(&direct);
+            assert_eq!(
+                direct.as_std().get_program(),
+                ordinary.as_std().get_program()
+            );
+            assert!(
+                before
+                    .pop()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("bash -lc ")
+            );
+            assert_eq!(
+                after.pop().unwrap(),
+                std::ffi::OsStr::new(&spec.to_shell().unwrap())
+            );
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
     fn resolved_config_drops_forwards() {
         let args = super::resolved_without_forwards(
             "host data\nuser root\nhostname 1.2.3.4\nport 3555\nremoteforward 9530 [127.0.0.1]:7897\nlocalforward 8080 [127.0.0.1]:80\nidentityfile ~/.ssh/a\nidentityfile ~/.ssh/b\n",
@@ -978,6 +1101,43 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn passive_health_keeps_other_targets_and_omits_anthropic() {
+        struct Capture;
+        #[async_trait]
+        impl NodeTransport for Capture {
+            fn kind(&self) -> TransportKind {
+                TransportKind::Local
+            }
+            fn target(&self) -> &str {
+                "fixture"
+            }
+            async fn exec(&self, spec: ExecSpec) -> Result<ExecOutput> {
+                let script = spec.args.last().unwrap();
+                assert!(
+                    script.contains("api.openai.com/v1/models") && script.contains("github.com")
+                );
+                assert!(!script.contains("anthropic") && !script.contains("claude"));
+                Ok(ExecOutput {
+                    code: 0,
+                    stdout: "os=fixture\n".into(),
+                    stderr: String::new(),
+                })
+            }
+            async fn spawn_lines(&self, _: ExecSpec) -> Result<LineStream> {
+                unreachable!()
+            }
+        }
+        assert_eq!(
+            Capture
+                .health_without_claude(&BTreeMap::new())
+                .await
+                .unwrap()
+                .os,
+            "fixture"
+        );
+    }
 
     #[tokio::test]
     async fn a_command_that_exits_without_reading_its_input_still_reports_its_code() {

@@ -15,6 +15,7 @@ use crate::components::dialog::{self, Choice};
 use crate::components::toast::toast;
 use crate::md;
 
+use super::shell_block::Source;
 use super::state::{Chat, SubLoad};
 use super::turns::{Turn, group_turns};
 
@@ -76,7 +77,7 @@ fn details(
     }
 }
 
-fn wrap_code(root: &web_sys::Element) {
+fn wrap_code(root: &web_sys::Element, shell: Option<(&[Option<String>], Memo<bool>)>) {
     let Ok(list) = root.query_selector_all("pre") else {
         return;
     };
@@ -110,6 +111,28 @@ fn wrap_code(root: &web_sys::Element) {
         if parent.insert_before(&wrap, Some(&pre)).is_ok() {
             let _ = wrap.append_child(&pre);
             let _ = wrap.append_child(&button);
+            if let Some((blocks, available)) = shell
+                && let Some(Some(script)) = blocks.get(i as usize)
+                && let Ok(Some(code)) = pre.query_selector("code")
+                && code.text_content().as_ref() == Some(script)
+                && let Ok(review) = doc.create_element("button")
+            {
+                review.set_class_name("cc-shell-review linkbtn");
+                review.set_text_content(Some("核对这段 Shell 命令…"));
+                let _ = review.set_attribute("type", "button");
+                let _ = review.set_attribute("data-shell-block", &i.to_string());
+                let _ = review.set_attribute("hidden", "");
+                // Highlighting can replace literal whitespace with presentation spans.
+                let _ = code.set_attribute("data-hl", "");
+                let _ = wrap.append_child(&review);
+                Effect::new(move |_| {
+                    if available.get() {
+                        let _ = review.remove_attribute("hidden");
+                    } else {
+                        let _ = review.set_attribute("hidden", "");
+                    }
+                });
+            }
         }
     }
 }
@@ -142,12 +165,39 @@ fn copy_code(e: &leptos::ev::MouseEvent) {
 }
 
 #[component]
-pub fn Md(text: String, ws: String) -> impl IntoView {
+pub fn Md(
+    text: String,
+    ws: String,
+    #[prop(optional)] shell_origin: Option<(Chat, String)>,
+) -> impl IntoView {
     let el = NodeRef::<html::Div>::new();
     let html = md::render(&text, "", &ws);
+    let shell = shell_origin.and_then(|(chat, key)| {
+        let blocks = md::shell_blocks(&text);
+        if !blocks.iter().any(Option::is_some) {
+            return None;
+        }
+        let source = Source::new(chat, &key, &text)?;
+        let visible = source.clone();
+        let available = Memo::new(move |_| visible.current(chat));
+        let blocks = blocks
+            .into_iter()
+            .map(|b| b.map(str::to_owned))
+            .collect::<Vec<_>>();
+        Some((
+            chat,
+            StoredValue::new(source),
+            StoredValue::new(blocks),
+            available,
+        ))
+    });
     Effect::new(move |_| {
         let Some(root) = el.get() else { return };
-        wrap_code(&root);
+        if let Some((_, _, blocks, available)) = shell {
+            blocks.with_value(|blocks| wrap_code(&root, Some((blocks, available))));
+        } else {
+            wrap_code(&root, None);
+        }
         crate::images_js::settle_images(&root);
         let Ok(list) = root.query_selector_all("pre code[class^=\"language-\"]:not([data-hl])")
         else {
@@ -182,7 +232,23 @@ pub fn Md(text: String, ws: String) -> impl IntoView {
             lang=lang
             node_ref=el
             inner_html=html
-            on:click=move |e| copy_code(&e)
+            on:click=move |e: leptos::ev::MouseEvent| {
+                if let Some((chat, source, blocks, _)) = shell
+                    && e.is_trusted()
+                    && let Some(button) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    && button.is_connected() && button.matches("button.cc-shell-review:not([hidden])").unwrap_or(false)
+                    && let Some(index) = button.get_attribute("data-shell-block").and_then(|i| i.parse::<usize>().ok())
+                    && let Some(display) = button.parent_element()
+                        .and_then(|p| p.query_selector("pre > code").ok().flatten()).and_then(|c| c.text_content())
+                {
+                    blocks.with_value(|blocks| {
+                        if let Some(Some(script)) = blocks.get(index) && script == &display {
+                            e.stop_propagation();
+                            source.with_value(|s| s.open(chat, script));
+                        }
+                    });
+                } else { copy_code(&e); }
+            }
         ></div>
     }
 }
@@ -1589,7 +1655,7 @@ fn item_view(it: Item, chat: Chat, opened: Opened, ws: String, copyable: bool) -
                 <div class="cc-row cc-msg">
                     <span class="cc-dot"></span>
                     <div class="cc-main">
-                        <Md text ws />
+                        <Md text ws shell_origin=(chat, key) />
                         {copyable
                             .then(|| {
                                 view! {
@@ -2237,7 +2303,7 @@ fn Empty(chat: Chat) -> impl IntoView {
         // 问候语只有两行：智能体的名字和一句问话；档案的描述放在悬停提示里，快捷键说明放到底部。
         let (mark, name, about) = match chat.profile() {
             Some(p) => (None, p.name, p.description.unwrap_or_default()),
-            None if chat.no_agent.get() => return ().into_any(),
+            None if chat.no_agent() => return ().into_any(),
             None => {
                 let rt = chat.runtime();
                 let name = if rt == "auto" {
@@ -2284,7 +2350,7 @@ pub(super) fn Starters(chat: Chat, blank: Memo<bool>) -> impl IntoView {
                 })
                 .take(4)
                 .collect(),
-            None if chat.no_agent.get() => Vec::new(),
+            None if chat.no_agent() => Vec::new(),
             None => DEFAULT_STARTERS
                 .iter()
                 .map(|(l, p)| ((*l).to_owned(), (*p).to_owned()))
@@ -2326,7 +2392,7 @@ pub(super) fn Starters(chat: Chat, blank: Memo<bool>) -> impl IntoView {
                         .collect_view()
                 }}
             </div>
-            <Show when=move || blank.get() && !chat.no_agent.get()>
+            <Show when=move || blank.get() && !chat.no_agent()>
                 <p class="cc-keys">
                     {move || {
                         (!chat.modes().is_empty())

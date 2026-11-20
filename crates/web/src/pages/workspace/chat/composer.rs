@@ -168,17 +168,7 @@ fn FailedCard(
     })
     .forget();
     view! {
-        <div
-            class="cc-failed"
-            role="alert"
-            data-cause=cause
-            on:keydown=move |e: ev::KeyboardEvent| {
-                if e.key() == "Enter" && !e.is_composing() {
-                    e.prevent_default();
-                    act();
-                }
-            }
-        >
+        <div class="cc-failed" role="alert" data-cause=cause>
             <div class="cf-head">
                 <span class="dot" aria-hidden="true"></span>
                 <span>{headline}</span>
@@ -226,6 +216,16 @@ pub fn Composer(
     log_h: RwSignal<f64>,
 ) -> impl IntoView {
     let pop = RwSignal::new(None::<Pop>);
+    let test_open = RwSignal::new(false);
+    Effect::new(move |_| {
+        if chat
+            .block_draft
+            .with(|d| d.as_ref().is_some_and(|d| !d.source.current(chat)))
+        {
+            chat.block_draft.set(None);
+        }
+    });
+    let test_target = Memo::new(move |_| super::super::test_task::TestTarget::selected(Some(chat)));
     let sel = RwSignal::new(0usize);
     let ta = NodeRef::<html::Textarea>::new();
     ta.on_load(|t| {
@@ -775,12 +775,10 @@ pub fn Composer(
             return None;
         }
         let view = chat.view.get();
-        let thread_meta = chat.threads.with(|t| {
-            t.iter()
-                .find(|x| Some(&x.id) == view.as_ref())
-                .map(|x| (x.handled, x.account.clone()))
-        });
-        if thread_meta.as_ref().is_some_and(|(handled, _)| *handled) {
+        let thread_meta = chat
+            .threads
+            .with(|t| t.iter().find(|x| Some(&x.id) == view.as_ref()).cloned());
+        if thread_meta.as_ref().is_some_and(|thread| thread.handled) {
             return None;
         }
         chat.transcript.with(|t| {
@@ -791,28 +789,38 @@ pub fn Composer(
             if dismissed.get().as_deref() == Some(last.key.as_str()) {
                 return None;
             }
-            let sid = t.items.iter().rev().find_map(|i| match &i.body {
-                Body::User { sid, .. } => Some(sid.clone()),
-                _ => None,
-            })?;
+            let (failed_session, _) = crate::card_link::key_pos(&last.key)?;
+            let sid = failed_session.to_owned();
             let ws = chat.ws_id();
             let thread = view.clone().unwrap_or_else(|| sid.clone());
             let failure = app
                 .workspace(&ws)
                 .and_then(|w| Failure::of_workspace(&w))
-                .filter(|f| f.thread == thread)
-                .unwrap_or_else(|| Failure {
-                    cause: *cause,
-                    message: text
-                        .split_once('\n')
-                        .map_or(text.clone(), |(_, d)| d.trim().to_owned()),
-                    workspace: ws,
-                    session: sid,
-                    thread,
-                    node: chat.node.get_value(),
-                    runtime: chat.runtime(),
-                    account: thread_meta.and_then(|(_, a)| a),
-                    resets_at: None,
+                .filter(|f| f.thread == thread && f.session == sid)
+                .unwrap_or_else(|| {
+                    // Thread summaries describe their latest session. A different turn
+                    // can have a different account, even in the same conversation.
+                    let (runtime, account) = if *cause == FailureCause::Login {
+                        thread_meta
+                            .filter(|t| t.latest.as_deref() == Some(failed_session))
+                            .map(|t| (t.runtime, t.account))
+                            .unwrap_or_default()
+                    } else {
+                        (chat.runtime(), thread_meta.and_then(|t| t.account))
+                    };
+                    Failure {
+                        cause: *cause,
+                        message: text
+                            .split_once('\n')
+                            .map_or(text.clone(), |(_, d)| d.trim().to_owned()),
+                        workspace: ws,
+                        session: sid,
+                        thread,
+                        node: chat.node.get_value(),
+                        runtime,
+                        account,
+                        resets_at: None,
+                    }
                 });
             Some((last.key.clone(), text.clone(), failure))
         })
@@ -829,6 +837,11 @@ pub fn Composer(
     });
 
     view! {
+        <Show when=move || test_open.get() || chat.block_draft.with(Option::is_some)>
+            <super::super::test_task::TestDialog workspace=chat.ws_id() target=test_target files=chat.files
+                shell_draft=chat.block_draft.with_untracked(|d| d.as_ref().map(|d|d.input.clone()))
+                close=Callback::new(move|()| { test_open.set(false); chat.block_draft.set(None); })/>
+        </Show>
         <div
             class="composer"
             node_ref=shell
@@ -853,7 +866,7 @@ pub fn Composer(
                             }
                                 .into_any()
                         }
-                        Some(Pop::Plus) => plus_pop(chat, pop, file_in).into_any(),
+                        Some(Pop::Plus) => plus_pop(chat, pop, file_in, test_target, test_open).into_any(),
                         Some(Pop::Mode) => mode_pop(chat, pop).into_any(),
                         Some(Pop::Model) => model_pop(chat, pop).into_any(),
                         Some(Pop::Agent) => agent_pop(chat, pop).into_any(),
@@ -1068,11 +1081,11 @@ pub fn Composer(
                         view! { <FailedCard chat key text failure dismissed /> }
                     })
             }}
-            {move || chat.no_agent.get().then(|| view! { <NoAgent chat /> })}
+            {move || chat.no_agent().then(|| view! { <NoAgent chat /> })}
             <div
                 class="cc-box"
                 hidden=move || {
-                    deciding.get() || failed.with(Option::is_some) || chat.no_agent.get()
+                    deciding.get() || failed.with(Option::is_some) || chat.no_agent()
                 }
                 data-bash=move || chat.prompt.with(|p| p.trim_start().starts_with('!')).to_string()
                 on:dragover=move |e: ev::DragEvent| {
@@ -1100,6 +1113,22 @@ pub fn Composer(
                 }
             >
                 <Tray chat log_h />
+                {move || chat.selected_claude_account().and_then(|a| {
+                    let hint = a.registration_needed()?;
+                    Some(view! {
+                        <div class="muted small" role="status">
+                            {format!("「{}」已导入，待登记。{hint} ", a.label)}
+                            <a href=a.registration_url()>"登记此账号"</a>
+                        </div>
+                    })
+                })}
+                {move || {
+                    let reason = chat.account_block_reason()?;
+                    if chat.selected_claude_account().is_some_and(|a| a.registration_needed().is_some()) {
+                        return None;
+                    }
+                    Some(view! { <div class="muted small" role="status">{reason}</div> })
+                }}
                 {move || {
                     let list = chat.attach.get();
                     (!list.is_empty())
@@ -1367,8 +1396,12 @@ pub fn Composer(
                         <button
                             class="cb-btn cb-trigger cb-agent"
                             aria-label="Agent and runtime"
+                            disabled=move || chat.view_confirmed.get() != Some(true)
                             title=move || {
                                 let rt = chat.runtime();
+                                if rt == "claude" && let Some(a) = chat.selected_claude_account() {
+                                    return format!("当前账号 · {}", a.label);
+                                }
                                 let account = (ACC_RUNTIMES.contains(&rt.as_str())
                                     && chat.agent.get().starts_with("r:"))
                                     .then(|| match chat.current_account(&rt) {
@@ -1448,6 +1481,7 @@ pub fn Composer(
                         }}
                         <button
                             class="cb-send"
+                            disabled=move || !stop_mode() && chat.account_block_reason().is_some() && !chat.prompt.with(|p| p.trim_start().starts_with('!'))
                             data-mode=move || if stop_mode() { "stop" } else { "send" }
                             data-busy=move || (chat.busy.get() > 0).to_string()
                             data-pmode=move || chat.effective_mode().map(|m| m.0).unwrap_or("")

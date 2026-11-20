@@ -33,6 +33,8 @@ pub mod events;
 pub mod services;
 pub mod state;
 pub mod ui_driver;
+#[cfg(unix)]
+pub mod workspace_bridge;
 
 pub use routes::build_router;
 pub use state::AppState;
@@ -103,7 +105,30 @@ pub async fn build_state_with_services(
         mesh_ctx,
         services,
     );
-    let auth = auth::Session::new(&cfg.db_path, std::env::var("BLAZAR_DEV_ORIGIN").ok())?;
+    let token_file = auth::Session::configured_token_file();
+    #[cfg(unix)]
+    {
+        let mut private = blazar_mcp::workspace::configured_private_paths();
+        private.extend(workspace_bridge::hub_data_paths(&std::path::absolute(
+            &cfg.db_path,
+        )?)?);
+        private.extend([st.mesh_ctx.layout.root.clone(), state::ssh_control_dir()]);
+        private.extend(token_file.clone());
+        private.extend(
+            std::env::var_os("BLAZAR_SSH_CONFIG")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from),
+        );
+        if let Some(home) = std::env::var_os("BLAZAR_GLOBAL_HOME").filter(|p| !p.is_empty()) {
+            private.push(std::path::PathBuf::from(home).join(".codex"));
+        }
+        workspace_bridge::record_hub_paths(st.db.pool(), private).await?;
+    }
+    let auth = auth::Session::with_token_file(
+        &cfg.db_path,
+        std::env::var("BLAZAR_DEV_ORIGIN").ok(),
+        token_file.as_deref(),
+    )?;
     let _ = st.auth.set(auth);
 
     fleet::restore(&st).await;

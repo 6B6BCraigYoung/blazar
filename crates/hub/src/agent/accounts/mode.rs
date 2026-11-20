@@ -34,7 +34,7 @@ pub async fn set_mode(State(st): State<Shared>, Json(m): Json<Mode>) -> Response
     if let Err(e) = crate::office::kv_put(&st, &mode_key(&m.provider), &json!(mode)).await {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
-    let global = if global_enabled(&st).await && mode != "auto" {
+    let global = if m.provider == "codex" && global_enabled(&st).await && mode != "auto" {
         Some(sync_global(&st, &m.provider, mode).await)
     } else {
         None
@@ -69,7 +69,11 @@ pub async fn menu_state(st: &Shared) -> (bool, Vec<MenuProvider>) {
             mode: "auto".into(),
             label: "自动分摊".into(),
         }];
-        for a in all(st, Some(p)).await.into_iter().filter(|a| !a.disabled) {
+        for a in all(st, Some(p))
+            .await
+            .into_iter()
+            .filter(|a| !a.disabled && (*p != "claude" || a.usable()))
+        {
             let label = match a
                 .email
                 .as_deref()
@@ -83,7 +87,7 @@ pub async fn menu_state(st: &Shared) -> (bool, Vec<MenuProvider>) {
                 label,
             });
         }
-        if !choices.iter().any(|c| c.mode.is_empty()) {
+        if *p != "claude" && !choices.iter().any(|c| c.mode.is_empty()) {
             choices.insert(
                 1,
                 MenuChoice {
@@ -154,6 +158,9 @@ async fn global_current(st: &Shared, provider: &str) -> Option<Account> {
 }
 
 async fn sync_global(st: &Shared, provider: &str, mode: &str) -> Result<(), String> {
+    if provider == "claude" {
+        return Err("Claude 账号仅用于 Blazar，凭据保存在账号目录内".into());
+    }
     let target = if mode.is_empty() {
         None
     } else {
@@ -168,13 +175,9 @@ async fn sync_global(st: &Shared, provider: &str, mode: &str) -> Result<(), Stri
     }
     let backups = root(st).join("global-backup");
     let places = global_login::Places::from_env();
-    let p2 = provider.to_owned();
     let (prev2, target2) = (prev.clone(), target.clone());
-    tokio::task::spawn_blocking(move || match p2.as_str() {
-        "claude" => {
-            global_login::switch_claude(&places, &backups, prev2.as_ref(), target2.as_ref())
-        }
-        _ => global_login::switch_codex(&places, &backups, prev2.as_ref(), target2.as_ref()),
+    tokio::task::spawn_blocking(move || {
+        global_login::switch_codex(&places, &backups, prev2.as_ref(), target2.as_ref())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -209,7 +212,7 @@ pub struct GlobalBody {
 
 pub async fn global_put(State(st): State<Shared>, Json(b): Json<GlobalBody>) -> Response {
     let mut errors = Vec::new();
-    for p in PROVIDERS {
+    for p in ["codex"] {
         let mode = if b.enabled {
             mode_of(&st, p).await
         } else {

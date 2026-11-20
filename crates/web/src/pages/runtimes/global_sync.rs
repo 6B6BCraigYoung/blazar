@@ -42,12 +42,9 @@ pub(super) fn GlobalSync(
         let enable = !on();
         spawn_local(async move {
             if enable {
-                let body = "打开后，在 Blazar 里点「使用」切换账号时，这台电脑上终端里的 claude / codex 和 Cursor 的 Claude 插件也会换成同一个账号。\n\n\
-                    · 会改：钥匙串里的 Claude Code 登录、~/.claude.json 里的账号信息、~/.codex/auth.json。项目设置、MCP 配置和登录不受影响。\n\
-                    · 原来的登录会先备份；关掉这个开关就恢复原样。\n\
-                    · 正在运行的 claude / codex 要重开一次才会用新账号。";
+                let body = "切换 Codex 账号时，Blazar 会先备份本机终端的登录，再更新 ~/.codex/auth.json。关闭同步可恢复原来的登录。";
                 if dialog::ask(
-                    "同步到终端和 Cursor",
+                    "将 Codex 账号同步到终端",
                     body,
                     vec![Choice::plain("取消"), Choice::plain("打开")],
                 )
@@ -62,9 +59,9 @@ pub(super) fn GlobalSync(
                 .await
             {
                 Ok(_) => toast(if enable {
-                    "已打开：终端和 Cursor 现在跟着 Blazar 用同一个账号"
+                    "已开启 Codex 终端账号同步"
                 } else {
-                    "已关掉：终端和 Cursor 换回原来的登录"
+                    "Codex 终端已恢复原来的登录"
                 }),
                 Err(e) => toast_error("没切成", &e),
             }
@@ -74,7 +71,7 @@ pub(super) fn GlobalSync(
     view! {
         <details class="runtime-details global-sync">
             <summary>
-                "终端与 Cursor" <span class="status" data-tone="other">
+                "Codex 终端账号" <span class="status" data-tone="other">
                     {move || match state.get() {
                         None => "加载中",
                         Some(Err(_)) => "待重试",
@@ -102,12 +99,11 @@ pub(super) fn GlobalSync(
                     if on() {
                         let v = state.get().and_then(Result::ok).unwrap_or(Value::Null);
                         format!(
-                            "终端里的 claude 和 Cursor 插件现在用「{}」，codex 用「{}」。在上面点「使用」会一起换。",
-                            label_of(v["current"]["claude"].as_str()),
+                            "终端里的 Codex 现在用「{}」。",
                             label_of(v["current"]["codex"].as_str()),
                         )
                     } else {
-                        "现在只换 Blazar 自己的对话。打开后，终端里的 claude / codex 和 Cursor 插件也跟着这里选的账号走。"
+                        "打开后，终端里的 Codex 会使用你在 Blazar 中选择的 Codex 账号。"
                             .to_owned()
                     }
                 }}

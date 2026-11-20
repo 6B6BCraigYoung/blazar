@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+#[cfg(test)]
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -16,8 +17,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 use crate::api::Shared;
 
-const UPSTREAM: &str = "https://api.anthropic.com";
-const MAX_BODY: usize = 64 * 1024 * 1024;
+
 
 pub struct Proxy {
     port: u16,
@@ -39,10 +39,87 @@ pub struct ProxyState {
     tunnels: Mutex<HashMap<String, Tunnel>>,
     watched: Mutex<std::collections::HashSet<String>>,
     net_env: Mutex<HashMap<String, (std::time::Instant, NetEnv)>>,
+    #[cfg(unix)]
+    pub(crate) egress:
+        Mutex<HashMap<String, Arc<Mutex<crate::workspace_bridge::ssh::Master>>>>,
 }
 
 const NET_KEYS: &[&str] = &["http_proxy", "https_proxy", "all_proxy", "no_proxy"];
 const NET_ENV_TTL: Duration = Duration::from_secs(600);
+
+// The bootstrap redirects the output of both login and interactive startup
+// files on the source machine. Descriptor 3 carries only the framed result.
+const NET_ENV_BOOTSTRAP: &str = r#"exec 3>&1 </dev/null >/dev/null 2>&1
+exec "$@""#;
+
+// Bash 3 (macOS) supports compgen -e and indirect expansion. Enumerate names
+// on the source: only expand the value after matching a proxy variable.
+const NET_ENV_FILTER: &str = r#"builtin set +x
+LC_ALL=C
+builtin shopt -s nocasematch || exit 1
+builtin printf 'blazar-net-env/1\0' >&3 || exit 1
+blazar_proxy_bytes=0
+while IFS= builtin read -r blazar_proxy_key; do
+    case "$blazar_proxy_key" in
+        http_proxy|https_proxy|all_proxy|no_proxy)
+            blazar_proxy_value=${!blazar_proxy_key}
+            case "$blazar_proxy_value" in ''|*[[:cntrl:]]*) continue ;; esac
+            (( blazar_proxy_bytes += ${#blazar_proxy_key} + ${#blazar_proxy_value} + 2 ))
+            (( blazar_proxy_bytes <= 524288 )) || exit 1
+            builtin printf '%s=%s\n' "$blazar_proxy_key" "$blazar_proxy_value" >&3 || exit 1
+            ;;
+    esac
+done < <(builtin compgen -e)
+builtin printf '\0end' >&3"#;
+
+fn net_env_probe(remote: bool) -> ExecSpec {
+    // A Windows notebook can use its existing Bash installation. SSH workspace
+    // nodes and POSIX notebooks use the system interpreter.
+    let program = if cfg!(windows) && !remote {
+        "bash"
+    } else {
+        "/bin/bash"
+    };
+    let spec = ExecSpec::new(program).args([
+        "--noprofile",
+        "--norc",
+        "-p",
+        "-c",
+        NET_ENV_BOOTSTRAP,
+        "blazar",
+        "/bin/bash",
+    ]);
+    if remote {
+        spec.args([
+            "-lc",
+            r#"exec /bin/bash -ic "$1""#,
+            "blazar",
+            NET_ENV_FILTER,
+        ])
+    } else {
+        spec.args(["-ic", NET_ENV_FILTER])
+    }
+}
+
+fn parse_net_env_frame(stdout: &str) -> Option<NetEnv> {
+    let payload = stdout
+        .strip_prefix("blazar-net-env/1\0")?
+        .strip_suffix("\0end")?;
+    if payload.len() > 524_288
+        || payload.contains('\0')
+        || (!payload.is_empty() && !payload.ends_with('\n'))
+        || !payload.split_terminator('\n').all(|line| {
+            line.split_once('=').is_some_and(|(k, v)| {
+                NET_KEYS.contains(&k.to_ascii_lowercase().as_str())
+                    && !v.is_empty()
+                    && !v.chars().any(char::is_control)
+            })
+        })
+    {
+        return None;
+    }
+    Some(parse_net_env(payload))
+}
 
 #[must_use]
 pub fn parse_net_env(env_dump: &str) -> NetEnv {
@@ -61,20 +138,14 @@ pub fn point_at_proxy(
     env: &mut std::collections::BTreeMap<String, String>,
     port: u16,
     secret: String,
-    endpoint: bool,
 ) {
-    let (keep, drop) = if endpoint {
-        ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
-    } else {
-        ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
-    };
     env.insert(
         "ANTHROPIC_BASE_URL".into(),
         format!("http://127.0.0.1:{port}"),
     );
-    env.insert(keep.into(), secret);
+    env.insert("ANTHROPIC_AUTH_TOKEN".into(), secret);
     env.remove("ANTHROPIC_API_KEY");
-    env.remove(drop);
+    env.remove("CLAUDE_CODE_OAUTH_TOKEN");
 }
 
 pub fn bypass_loopback(env: &mut std::collections::BTreeMap<String, String>) {
@@ -104,15 +175,12 @@ pub async fn node_net_env(st: &Shared, node: &str) -> NetEnv {
         return env.clone();
     }
     let t = st.transport(node);
-    let probe = t.exec(
-        ExecSpec::new("bash")
-            .arg("-c")
-            .arg("bash -ic env </dev/null 2>/dev/null"),
-    );
+    let probe = t.exec_without_login_shell(net_env_probe(node != "local"));
     let env = match tokio::time::timeout(Duration::from_secs(20), probe).await {
-        Ok(Ok(out)) => parse_net_env(&out.stdout),
-        _ => return Vec::new(),
+        Ok(Ok(out)) if out.code == 0 => parse_net_env_frame(&out.stdout),
+        _ => None,
     };
+    let Some(env) = env else { return Vec::new() };
     st.proxy
         .net_env
         .lock()
@@ -229,6 +297,15 @@ pub fn secret_for(key: &[u8], account: &str) -> String {
     format!("blz-{hex}")
 }
 
+/// A session can compare grant generations without storing a usable proxy credential.
+#[must_use]
+pub fn session_credential_tag(grant: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"blazar/claude/session-credential-tag/v1\0");
+    hash.update(grant.as_bytes());
+    format!("{:x}", hash.finalize())
+}
+
 async fn proxy(st: &Shared) -> Result<Arc<Proxy>, String> {
     st.proxy
         .proxy
@@ -245,7 +322,12 @@ async fn proxy(st: &Shared) -> Result<Arc<Proxy>, String> {
                 .connect_timeout(Duration::from_secs(20))
                 .build()
                 .map_err(|e| format!("建 HTTP 客户端失败：{e}"))?;
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            let port = std::env::var("BLAZAR_PROXY_PORT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|p| *p != 0)
+                .unwrap_or(0);
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
                 .await
                 .map_err(|e| format!("代理监听失败：{e}"))?;
             let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -265,7 +347,25 @@ async fn proxy(st: &Shared) -> Result<Arc<Proxy>, String> {
 }
 
 pub async fn secret(st: &Shared, account: &str) -> Result<String, String> {
-    Ok(secret_for(&proxy(st).await?.key, account))
+    let a = crate::accounts::get(st, account)
+        .await
+        .ok_or("找不到选定账号")?;
+    if a.provider == "claude" {
+        match a.kind.as_str() {
+            "endpoint" => {}
+            "token" if a.native_binding_tag().is_some() => {}
+            "token" => {
+                return Err(
+                    "Claude 订阅账号需要先登记原 AMA、已有 CLI 配置目录和登录邮箱".into(),
+                );
+            }
+            _ => return Err("所选账号不可用".into()),
+        }
+    }
+    if a.disabled {
+        return Err("所选账号不可用".into());
+    }
+    Ok(secret_for(&load_key(&data_dir(st))?, &a.id))
 }
 
 pub async fn ca_pem(st: &Shared) -> Result<String, String> {
@@ -287,42 +387,105 @@ fn deny(status: StatusCode, msg: &str) -> Response {
 }
 
 struct Upstream {
+    client: reqwest::Client,
     token: String,
     base: String,
 }
 
-async fn upstream_for(st: &Shared, key: &[u8], presented: &str) -> Option<Upstream> {
-    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, config_dir, auth_mode, endpoint FROM accounts
-         WHERE provider = 'claude' AND auth_mode IN ('token', 'endpoint') AND disabled = 0
-           AND config_dir IS NOT NULL",
+async fn upstream_for(
+    st: &Shared,
+    proxy: &Proxy,
+    presented: &str,
+) -> Result<Option<Upstream>, String> {
+    // Subscription grants from earlier Hub releases must never be redeemed.
+    // An endpoint key identifies just its configured API, independent of the workspace.
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, config_dir, endpoint FROM accounts
+         WHERE provider = 'claude' AND auth_mode = 'endpoint' AND disabled = 0
+           AND config_dir IS NOT NULL AND endpoint IS NOT NULL",
     )
     .fetch_all(st.db.pool())
     .await
-    .ok()?;
-    let (_, dir, mode, endpoint) = rows
+    .map_err(|_| "无法读取账号配置")?;
+    let Some((_, dir, endpoint)) = rows
         .into_iter()
-        .find(|(id, ..)| secret_for(key, id) == presented)?;
-    let (file, base) = match mode.as_str() {
-        "endpoint" => {
-            let e: crate::accounts::Endpoint = serde_json::from_str(endpoint.as_deref()?).ok()?;
-            (crate::accounts::KEY_FILE, e.base_url)
-        }
-        _ => (crate::accounts::TOKEN_FILE, UPSTREAM.to_owned()),
+        .find(|(id, _, _)| secret_for(&proxy.key, id) == presented)
+    else {
+        return Ok(None);
     };
-    let token = tokio::fs::read_to_string(PathBuf::from(dir).join(file))
-        .await
-        .ok()?
-        .trim()
-        .to_owned();
-    Some(Upstream { token, base })
+    let e: crate::accounts::Endpoint =
+        serde_json::from_str(&endpoint).map_err(|_| "接口配置无效")?;
+    let token =
+        crate::accounts::endpoint::read_key(&PathBuf::from(dir).join(crate::accounts::KEY_FILE))
+            .await?;
+    Ok(Some(Upstream {
+        token,
+        base: e.base_url,
+        client: proxy.client.clone(),
+    }))
 }
 
 fn proxy_boxed(st: &Shared) -> futures::future::BoxFuture<'_, Result<Arc<Proxy>, String>> {
     Box::pin(proxy(st))
 }
 
-async fn forward(State(st): State<Shared>, req: Request) -> Response {
+async fn forward_endpoint(up: Upstream, req: Request) -> Response {
+    let method = req.method().clone();
+    let path = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |x| x.as_str())
+        .to_owned();
+    let mut headers = req.headers().clone();
+    for h in [
+        "host",
+        "authorization",
+        "x-api-key",
+        "content-length",
+        "connection",
+        "proxy-authorization",
+        "transfer-encoding",
+        "cookie",
+    ] {
+        headers.remove(h);
+    }
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return deny(StatusCode::PAYLOAD_TOO_LARGE, &e.to_string()),
+    };
+    let url = format!("{}{}", up.base.trim_end_matches('/'), path);
+    let up = match up
+        .client
+        .request(method, &url)
+        .headers(headers)
+        .bearer_auth(up.token)
+        .body(body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return deny(
+                StatusCode::BAD_GATEWAY,
+                &format!("Blazar could not reach the endpoint: {e}"),
+            );
+        }
+    };
+    let mut out = Response::builder().status(up.status());
+    for (k, v) in up.headers() {
+        if !matches!(
+            k.as_str(),
+            "connection" | "transfer-encoding" | "content-length"
+        ) {
+            out = out.header(k, v);
+        }
+    }
+    let stream = up.bytes_stream().map_err(std::io::Error::other);
+    out.body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| deny(StatusCode::BAD_GATEWAY, "Failed to forward the response"))
+}
+
+pub(super) async fn forward(State(st): State<Shared>, req: Request) -> Response {
     let Ok(p) = proxy_boxed(&st).await else {
         return deny(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -337,70 +500,25 @@ async fn forward(State(st): State<Shared>, req: Request) -> Response {
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or_default()
-        .to_owned();
-    let Some(up) = upstream_for(&st, &p.key, &presented).await else {
-        return deny(
-            StatusCode::UNAUTHORIZED,
-            "Blazar does not recognize this account key (the account may have been deleted or disabled)",
-        );
-    };
-    let url = format!(
-        "{}{}",
-        up.base,
-        req.uri().path_and_query().map_or("/", |x| x.as_str())
-    );
-    let host = reqwest::Url::parse(&up.base)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_default();
-    let method = req.method().clone();
-    let mut headers = req.headers().clone();
-    for h in [
-        "host",
-        "authorization",
-        "content-length",
-        "connection",
-        "proxy-authorization",
-        "transfer-encoding",
-    ] {
-        headers.remove(h);
-    }
-    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
-        Ok(b) => b,
-        Err(e) => return deny(StatusCode::PAYLOAD_TOO_LARGE, &e.to_string()),
-    };
-    let up = p
-        .client
-        .request(method, &url)
-        .headers(headers)
-        .bearer_auth(up.token)
-        .body(body)
-        .send()
-        .await;
-    let up = match up {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                axum::Json(json!({ "type": "error", "error": { "type": "api_error",
-                    "message": format!("Blazar could not reach {host}: {e}") } })),
-            )
-                .into_response();
-        }
-    };
-    let mut out = Response::builder().status(up.status());
-    for (k, v) in up.headers() {
-        if !matches!(
-            k.as_str(),
-            "connection" | "transfer-encoding" | "content-length"
-        ) {
-            out = out.header(k, v);
+        .map(str::to_owned);
+    if let Some(presented) = presented {
+        match upstream_for(&st, &p, &presented).await {
+            Err(e) => return deny(StatusCode::SERVICE_UNAVAILABLE, &e),
+            Ok(Some(up)) => return forward_endpoint(up, req).await,
+            Ok(None) => {}
         }
     }
-    let stream = up.bytes_stream().map_err(std::io::Error::other);
-    out.body(Body::from_stream(stream))
-        .unwrap_or_else(|_| deny(StatusCode::BAD_GATEWAY, "Failed to forward the response"))
+    #[cfg(unix)]
+    {
+        crate::agent::ama_egress::forward(&st, &p.key, req).await
+    }
+    #[cfg(not(unix))]
+    {
+        deny(
+            StatusCode::FORBIDDEN,
+            "Claude requests must originate on the bound AMA",
+        )
+    }
 }
 
 fn pick_port() -> u16 {
@@ -465,7 +583,7 @@ fn probe_script(port: u16) -> String {
     )
 }
 
-/// `nocurl` 时没法判断，当作还通着（别误杀别的隧道）；否则取末尾的 HTTP 码，
+/// `nocurl` 时没法判断，当作还通着；否则取末尾的 HTTP 码，
 /// 代理没带有效账号密钥会回 401，拿得到任何回应就说明隧道还活着；连不上是 `000`。
 fn probe_says_up(stdout: &str) -> bool {
     let last = stdout.split_whitespace().next_back().unwrap_or("");
@@ -483,38 +601,17 @@ async fn tunnel_works(st: &Shared, node: &str, port: u16) -> bool {
     }
 }
 
-fn reclaim_script(port: u16) -> String {
-    format!(
-        r#"for P in $( (lsof -nP -t -iTCP:{port} -sTCP:LISTEN 2>/dev/null; ss -Hltnp "sport = :{port}" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2) | sort -u); do
-  case "$(ps -o comm= -p "$P" 2>/dev/null)" in *sshd*) kill "$P" 2>/dev/null && echo "reclaimed $P" ;; esac
-done"#
-    )
-}
-
-async fn reclaim(st: &Shared, node: &str, port: u16) -> bool {
-    if tunnel_works(st, node, port).await {
-        return false;
-    }
-    kill_remote_listener(st, node, port).await
-}
-
-/// Kill a stale `sshd` still holding a reverse-tunnel port on `node`. Use only when a fresh
-/// forward to that port just failed, so the holder is our own orphan from a past run.
-pub(crate) async fn kill_remote_listener(st: &Shared, node: &str, port: u16) -> bool {
-    let out = st
-        .transport(node)
-        .exec(ExecSpec::new("bash").arg("-lc").arg(reclaim_script(port)))
-        .await;
-    let freed = out.is_ok_and(|o| o.stdout.contains("reclaimed"));
-    if freed {
-        tracing::info!(target: "blazar::proxy", "{node} 上端口 {port} 被断掉的旧隧道占着，已释放");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    freed
-}
-
 pub async fn ensure_tunnel(st: &Shared, node: &str) -> Result<u16, String> {
     let local = proxy(st).await?.port;
+    if node == "local" {
+        return Ok(local);
+    }
+    #[cfg(test)]
+    if st.services == crate::services::Services::Isolated {
+        // Remote tunnels need a live SSH host; isolated tests stand in at the
+        // notebook proxy port so launch/env assertions still exercise the path.
+        return Ok(local);
+    }
     let mut tunnels = st.proxy.tunnels.lock().await;
     if let Some(t) = tunnels.get_mut(node)
         && matches!(t.child.try_wait(), Ok(None))
@@ -533,11 +630,7 @@ pub async fn ensure_tunnel(st: &Shared, node: &str) -> Result<u16, String> {
         .take(4)
         .enumerate()
     {
-        let mut opened = open_tunnel(node, port, local).await;
-        if opened.is_err() && i == 0 && saved == Some(port) && reclaim(st, node, port).await {
-            opened = open_tunnel(node, port, local).await;
-        }
-        match opened {
+        match open_tunnel(node, port, local).await {
             Ok(child) => {
                 if !tunnel_works(st, node, port).await {
                     last = "隧道建好了但在远端访问不到".into();
@@ -578,7 +671,7 @@ async fn watch(st: &Shared, node: &str) {
                 t.get_mut(&node)
                     .is_some_and(|t| matches!(t.child.try_wait(), Ok(None)))
             };
-            if alive || !needs_tunnel(&st, &node).await {
+            if alive || tunnel_nodes(&st, Some(&node)).await.is_empty() {
                 continue;
             }
             if let Err(e) = ensure_boxed(&st, &node).await {
@@ -588,28 +681,21 @@ async fn watch(st: &Shared, node: &str) {
     });
 }
 
-async fn needs_tunnel(st: &Shared, node: &str) -> bool {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM sessions s JOIN accounts a ON a.id = s.account_id
-         WHERE s.status = 'running' AND s.node = ?1 AND (a.auth_mode = 'token' OR a.provider = 'codex')",
+async fn tunnel_nodes(st: &Shared, node: Option<&str>) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT s.node FROM sessions s JOIN accounts a ON a.id = s.account_id
+         WHERE s.status = 'running' AND a.disabled = 0 AND s.node != 'local'
+           AND (?1 IS NULL OR s.node = ?1)
+           AND ((a.provider = 'claude' AND a.auth_mode IN ('endpoint', 'token')) OR a.provider = 'codex')",
     )
     .bind(node)
-    .fetch_one(st.db.pool())
+    .fetch_all(st.db.pool())
     .await
-    .unwrap_or(0)
-        > 0
+    .unwrap_or_default()
 }
 
 pub async fn restore(st: Shared) {
-    let nodes: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT s.node FROM sessions s JOIN accounts a ON a.id = s.account_id
-         WHERE s.status = 'running' AND s.node IS NOT NULL AND s.node != 'local'
-           AND (a.auth_mode IN ('token', 'endpoint') OR a.provider = 'codex')",
-    )
-    .fetch_all(st.db.pool())
-    .await
-    .unwrap_or_default();
-    for node in nodes {
+    for node in tunnel_nodes(&st, None).await {
         if let Err(e) = ensure_tunnel(&st, &node).await {
             tracing::warn!(target: "blazar::proxy", "恢复 {node} 的隧道失败：{e}");
         }
@@ -640,6 +726,220 @@ mod tests {
 
     use super::*;
 
+    // Former HMAC grant for claude-default, ama-0, sk-ant-oat01-old-fixture and key [3; 32].
+    const LEGACY_SUBSCRIPTION_GRANT: &str = "blz-a0fb172c69f2286b237b19fc6a90ba584a1940303b1b5ee95adb2c6b39880db8.Qa6mLGPRj4DIVZb284IebMEccYWJDgw3IpXHmqTt9EI";
+
+    #[test]
+    fn session_tag_is_stable_and_changes_with_the_grant() {
+        assert_eq!(
+            session_credential_tag("fixture-grant"),
+            "bed9c3aa5a364514397f20a0c811e8c748583cd7d0b8123118ed4affedf85de9"
+        );
+        assert_ne!(
+            session_credential_tag("fixture-grant"),
+            session_credential_tag("replacement-fixture-grant")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_binding_revokes_proxy_and_authorizes_only_matching_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::AppState::with_services(
+            blazar_db::Db::open_in_memory().await.unwrap(),
+            "local".into(),
+            None,
+            crate::mesh::MeshCtx::new(None, tmp.path().join("mesh")),
+            crate::services::Services::Isolated,
+        );
+        let db = st.db.pool();
+        let acc = "claude-default";
+        sqlx::query("UPDATE accounts SET auth_mode='token',egress_node='ama-0',status='unknown',
+                     config_dir=?,native_config_dir='/fixture/.claude',native_login_email='fixture@example.test' WHERE id=?")
+            .bind(tmp.path().to_str().unwrap()).bind(acc).execute(db).await.unwrap();
+        let account = crate::accounts::get(&st, acc).await.unwrap();
+        let tag = account.native_binding_tag().unwrap();
+        assert_eq!(tag.len(), 64);
+        assert!(
+            tag.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert!(secret(&st, acc).await.is_ok());
+        let proxy = Proxy {
+            port: 0,
+            key: vec![3; 32],
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            ca_pem: None,
+        };
+        for rejected in [LEGACY_SUBSCRIPTION_GRANT, &tag] {
+            assert!(upstream_for(&st, &proxy, rejected).await.unwrap().is_none());
+        }
+        let ws = blazar_core_types::WorkspaceId::new();
+        let sid = blazar_core_types::SessionId::new();
+        sqlx::query(
+            "INSERT INTO nodes (id,name,transport,created_at) VALUES ('n','local','local','0')",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO workspaces (id,node_id,name,path,created_at) VALUES (?,'n','work','.','0')").bind(ws.to_string()).execute(db).await.unwrap();
+        sqlx::query("INSERT INTO sessions (id,workspace_id,runtime_kind,created_at,account_id,claude_credential_tag,claude_execution_node,claude_location_grant)
+                SELECT ?,id,'claude_cli','0',?,?,'ama-0',claude_location_grant FROM workspaces WHERE id=?")
+            .bind(sid.to_string()).bind(acc).bind(&tag).bind(ws.to_string()).execute(db).await.unwrap();
+        assert!(crate::run::session_target_matches(&st, sid, None, Some(acc)).await);
+        let input = json!({"type":"user_message","text":"修复编译测试"});
+        sqlx::query("INSERT INTO events (session_id,seq,ts,payload) VALUES (?,1,'0',?)")
+            .bind(sid.to_string())
+            .bind(input.to_string())
+            .execute(db)
+            .await
+            .unwrap();
+        crate::titles::maybe_title(st.clone(), sid, ws).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT title FROM sessions WHERE id=?")
+                .bind(sid.to_string())
+                .fetch_one(db)
+                .await
+                .unwrap(),
+            "修复编译测试"
+        );
+        let status = async || crate::accounts::get(&st, acc).await.unwrap().status;
+        crate::accounts::note_failure(&st, sid, "401 unauthorized").await;
+        assert_eq!(status().await, "logged_out");
+        sqlx::query("UPDATE accounts SET status='unknown',workspace_grant_revision=workspace_grant_revision+1 WHERE id=?").bind(acc).execute(db).await.unwrap();
+        assert!(!crate::run::session_target_matches(&st, sid, None, Some(acc)).await);
+        crate::accounts::note_failure(&st, sid, "401 unauthorized").await;
+        assert_eq!(status().await, "unknown");
+        assert!(st.proxy.proxy.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_all_subscription_grants_and_forwards_only_the_selected_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::AppState::with_services(
+            blazar_db::Db::open_in_memory().await.unwrap(),
+            "local".into(),
+            None,
+            crate::mesh::MeshCtx::new(None, tmp.path().join("mesh")),
+            crate::services::Services::Isolated,
+        );
+        let db = st.db.pool();
+        let acc = "claude-default";
+        let key = [3; 32];
+        std::fs::write(tmp.path().join("proxy.key"), key).unwrap();
+        std::fs::write(
+            tmp.path().join(crate::accounts::TOKEN_FILE),
+            "sk-ant-oat01-old-fixture",
+        )
+        .unwrap();
+        sqlx::query("UPDATE accounts SET config_dir=?,auth_mode='token',egress_node='ama-0',status='unknown' WHERE id=?")
+            .bind(tmp.path().to_str().unwrap()).bind(acc).execute(db).await.unwrap();
+        assert!(secret(&st, acc).await.is_err());
+        assert!(st.proxy.proxy.get().is_none());
+        let port = ensure_tunnel(&st, "local").await.unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let proxy_url = format!("http://127.0.0.1:{port}/v1/messages?beta=1");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}/compat", listener.local_addr().unwrap());
+        let endpoint = json!({"base_url":base,"models":["external"],"default_model":"external"});
+        let dir = tmp.path().join("endpoint");
+        std::fs::create_dir(&dir).unwrap();
+        let api_key = dir.join(crate::accounts::KEY_FILE);
+        std::fs::write(&api_key, "fixture-endpoint-key").unwrap();
+        sqlx::query("INSERT INTO accounts(id,provider,display_name,auth_mode,config_dir,endpoint,created_at)
+            VALUES('third-party','claude','fixture','endpoint',?,?,'0')")
+            .bind(dir.to_str().unwrap()).bind(endpoint.to_string()).execute(db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO nodes (id,name,transport,created_at) VALUES ('n','local','local','0')",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO workspaces (id,node_id,name,path,created_at) VALUES ('w','n','fixture','.','0')").execute(db).await.unwrap();
+        for (id, node, account, runtime) in [
+            ("s0", "unregistered", "claude-default", "claude"),
+            ("s1", "remote", "third-party", "claude"),
+            ("s2", "coding", "codex-default", "codex"),
+            ("s3", "local", "third-party", "claude"),
+        ] {
+            sqlx::query("INSERT INTO sessions (id,workspace_id,node,runtime_kind,status,created_at,account_id) VALUES (?,'w',?,?,'running','0',?)")
+                .bind(id).bind(node).bind(runtime).bind(account).execute(db).await.unwrap();
+        }
+        let mut restored = tunnel_nodes(&st, None).await;
+        restored.sort();
+        assert_eq!(
+            restored,
+            ["coding", "remote", "unregistered"],
+            "订阅账号的会话也需要隧道，才能让替身密钥回到本机"
+        );
+        assert_eq!(tunnel_nodes(&st, Some("unregistered")).await, ["unregistered"]);
+        let endpoint_grant = secret(&st, "third-party").await.unwrap();
+        let codex_grant = secret(&st, "codex-default").await.unwrap();
+        assert_eq!(codex_grant, secret_for(&key, "codex-default"));
+        let send = async |grant: &str| {
+            http.post(&proxy_url)
+                .bearer_auth(grant)
+                .header("cookie", "local")
+                .header("x-api-key", "local")
+                .body("fixture request")
+                .send()
+                .await
+                .unwrap()
+        };
+        for invalid in [
+            LEGACY_SUBSCRIPTION_GRANT,
+            LEGACY_SUBSCRIPTION_GRANT.split_once('.').unwrap().0,
+            &secret_for(&key, acc),
+            &codex_grant,
+        ] {
+            assert_eq!(send(invalid).await.status(), StatusCode::UNAUTHORIZED);
+        }
+        let app = Router::new().fallback(|req: Request| async {
+            assert_eq!(
+                req.uri().path_and_query().unwrap().as_str(),
+                "/compat/v1/messages?beta=1"
+            );
+            assert_eq!(
+                req.headers()["authorization"],
+                "Bearer fixture-endpoint-key"
+            );
+            assert!(!req.headers().contains_key("cookie"));
+            assert!(!req.headers().contains_key("x-api-key"));
+            assert_eq!(
+                axum::body::to_bytes(req.into_body(), 1024)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"fixture request"
+            );
+            "fixture reply"
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(
+            send(&endpoint_grant).await.text().await.unwrap(),
+            "fixture reply"
+        );
+        std::fs::write(api_key, "sk-ant-oat01-subscription-in-wrong-file").unwrap();
+        assert_eq!(
+            send(&endpoint_grant).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        sqlx::query("UPDATE accounts SET disabled=1 WHERE id='third-party'")
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(
+            send(&endpoint_grant).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        server.abort();
+    }
+
     #[test]
     fn secrets_are_per_account_and_stable() {
         let k = [7u8; 32];
@@ -661,67 +961,90 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reclaim_frees_only_ports_held_by_sshd() {
-        let Some(nc) = ["/usr/bin/nc", "/bin/nc"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).exists())
-        else {
-            return;
+    fn proxy_discovery_filters_at_source_before_the_transport_receives_output() {
+        use std::process::{Command, Stdio};
+        let home = tempfile::tempdir().unwrap();
+        let rc = home.path().join(".bashrc");
+        std::fs::write(
+            &rc,
+            r#"printf 'startup-output-with-private-data\n'
+printf 'startup-error-with-private-data\n' >&2
+export CLAUDE_CODE_OAUTH_TOKEN=fixture-only
+export HTTPS_PROXY='https://proxy.invalid/a?key=one&other=two'
+export nO_prOxY='localhost,127.0.0.1'
+export ALL_PROXY=$'invalid\nHTTP_PROXY=forged'
+http_proxy=not-exported
+"#,
+        )
+        .unwrap();
+        let hook = home.path().join("non-interactive-hook");
+        std::fs::write(
+            &hook,
+            "printf 'unexpected hook output\\n'; printf 'unexpected hook error\\n' >&2\n",
+        )
+        .unwrap();
+        let run = |spec: &ExecSpec| {
+            Command::new(&spec.program)
+                .args(&spec.args)
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("BASH_ENV", &hook)
+                .env("blazar_unrelated", "synthetic-parent-credential")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
         };
-        let dir = tempfile::tempdir().unwrap();
-        let fake = dir.path().join("sshd-stale");
-        std::fs::copy(nc, &fake).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut stale = std::process::Command::new(&fake)
-            .args(["-l", "127.0.0.1", &port.to_string()])
-            .spawn()
-            .unwrap();
-        let up = (0..50).any(|_| {
-            std::thread::sleep(Duration::from_millis(100));
-            std::process::Command::new("bash")
-                .arg("-c")
-                .arg(format!(
-                    "lsof -nP -t -iTCP:{port} -sTCP:LISTEN >/dev/null 2>&1 || ss -Hltn \"sport = :{port}\" 2>/dev/null | grep -q ."
-                ))
-                .status()
-                .is_ok_and(|s| s.success())
-        });
-        if !up {
-            let _ = stale.kill();
-            let _ = stale.wait();
-            return;
-        }
-        let out = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(reclaim_script(port))
-            .output()
-            .unwrap();
-        assert!(String::from_utf8_lossy(&out.stdout).contains("reclaimed"));
-        let reaped = (0..30).any(|_| {
-            std::thread::sleep(Duration::from_millis(100));
-            matches!(stale.try_wait(), Ok(Some(_)))
-        });
-        let _ = stale.kill();
-        let _ = stale.wait();
-        assert!(reaped, "残留的 sshd 监听必须被结束");
+        let spec = net_env_probe(false);
+        let output = run(&spec);
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        // Assert what crossed the transport boundary, before parsing or caching.
+        assert_eq!(output.stdout, b"blazar-net-env/1\0HTTPS_PROXY=https://proxy.invalid/a?key=one&other=two\nnO_prOxY=localhost,127.0.0.1\n\0end");
+        assert_eq!(
+            parse_net_env_frame(std::str::from_utf8(&output.stdout).unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
+        // Exercise the remote bootstrap and the real inner interactive Bash.
+        // Replace only the system login-file lookup to avoid reading /etc/profile
+        // or the tester's account. All login output is already redirected.
+        std::fs::write(home.path().join(".bash_profile"),
+            "echo login-noise; echo login-error >&2; export NO_PROXY=from-login; export PRIVATE_LOGIN=synthetic\n").unwrap();
+        let mut remote = net_env_probe(true);
+        let login = remote.args.iter().position(|arg| arg == "-lc").unwrap();
+        remote.args[login] = "-c".into();
+        remote.args[login + 1] = format!(". \"$HOME/.bash_profile\"\n{}", remote.args[login + 1]);
+        let result = run(&remote);
+        assert!(result.status.success() && result.stderr.is_empty());
+        assert_eq!(result.stdout,b"blazar-net-env/1\0HTTPS_PROXY=https://proxy.invalid/a?key=one&other=two\nNO_PROXY=from-login\nnO_prOxY=localhost,127.0.0.1\n\0end");
 
-        let mine = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mine_port = mine.local_addr().unwrap().port();
-        let out = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(reclaim_script(mine_port))
-            .output()
-            .unwrap();
-        assert!(!String::from_utf8_lossy(&out.stdout).contains("reclaimed"));
-        assert!(std::net::TcpStream::connect(("127.0.0.1", mine_port)).is_ok());
+        std::fs::write(rc, "echo partial >&2; exit 0\n").unwrap();
+        let stopped = run(&spec);
+        assert!(stopped.stdout.is_empty() && stopped.stderr.is_empty());
+        assert!(parse_net_env_frame("").is_none());
     }
 
     #[test]
-    fn a_dead_tunnel_reads_as_down_so_its_port_can_be_reclaimed() {
+    fn proxy_discovery_rejects_incomplete_or_polluted_frames() {
+        for output in [
+            "noise\nblazar-net-env/1\0\0end",
+            "blazar-net-env/1\0HTTPS_PROXY=incomplete",
+            "blazar-net-env/1\0HTTP_PROXY=missing terminator\0end",
+            "blazar-net-env/1\0OTHER=fixture\n\0end",
+            "blazar-net-env/1\0HTTP_PROXY=value\rtext\n\0end",
+        ] {
+            assert!(parse_net_env_frame(output).is_none());
+        }
+        assert_eq!(
+            parse_net_env_frame("blazar-net-env/1\0\0end"),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn proxy_health_probe_recognizes_a_dead_tunnel() {
         assert!(probe_says_up("401"));
         assert!(probe_says_up("200"));
         assert!(probe_says_up("204\n"));
@@ -743,15 +1066,11 @@ mod tests {
             ])
         };
         let mut env = start();
-        point_at_proxy(&mut env, 4000, "blz-1".into(), true);
+        point_at_proxy(&mut env, 4000, "blz-1".into());
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4000");
         assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "blz-1");
         assert!(!env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(!env.contains_key("ANTHROPIC_API_KEY"));
-        let mut env = start();
-        point_at_proxy(&mut env, 4000, "blz-2".into(), false);
-        assert_eq!(env["CLAUDE_CODE_OAUTH_TOKEN"], "blz-2");
-        assert!(!env.contains_key("ANTHROPIC_AUTH_TOKEN"));
     }
 
     #[tokio::test]

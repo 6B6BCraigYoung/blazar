@@ -44,6 +44,8 @@ pub struct Job {
     pub bot_handle: Option<String>,
     pub bot_name: Option<String>,
     pub session_id: Option<String>,
+    #[serde(skip)]
+    pub(super) source_session_id: Option<String>,
     pub owner_workspace: Option<String>,
     pub workspace_id: Option<String>,
     pub workspace_name: Option<String>,
@@ -113,6 +115,7 @@ impl Job {
             },
             ("session", _, Some(thread)) => Owner::Session {
                 thread: thread.clone(),
+                source: self.source_session_id.clone(),
                 workspace: String::new(),
             },
             _ => Owner::User,
@@ -144,6 +147,7 @@ fn job_of(r: &SqliteRow) -> Job {
         bot_handle: opt(r, "bot_handle"),
         bot_name: opt(r, "bot_name"),
         session_id: opt(r, "session_id"),
+        source_session_id: opt(r, "source_session_id"),
         owner_workspace: opt(r, "owner_workspace"),
         workspace_id: opt(r, "workspace_id"),
         workspace_name: opt(r, "workspace_name"),
@@ -179,8 +183,15 @@ const SELECT: &str = "SELECT j.*, n.name AS node, b.handle AS bot_handle, b.disp
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Owner {
-    Bot { bot: String, thread: Option<String> },
-    Session { thread: String, workspace: String },
+    Bot {
+        bot: String,
+        thread: Option<String>,
+    },
+    Session {
+        thread: String,
+        workspace: String,
+        source: Option<String>,
+    },
     User,
 }
 
@@ -223,7 +234,11 @@ pub async fn owner_of(st: &Shared, headers: &HeaderMap) -> Owner {
     }
     let sid = headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok());
     match session_thread(st, sid).await {
-        Some((thread, workspace)) => Owner::Session { thread, workspace },
+        Some((thread, workspace)) => Owner::Session {
+            thread,
+            workspace,
+            source: sid.map(str::to_owned),
+        },
         None => Owner::User,
     }
 }

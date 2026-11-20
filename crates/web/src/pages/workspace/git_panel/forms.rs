@@ -77,6 +77,44 @@ fn GitFormReady(
     prefs: GitPreferences,
 ) -> impl IntoView {
     let g = git.status.get_untracked().unwrap_or_default();
+    let show_ai = prefs.show_ai
+        && match f {
+            Form::Commit => true,
+            Form::Pr => g.gh,
+            Form::Rename => false,
+        };
+    // Capture the conversation at form opening. Editing the account picker explicitly starts an independent draft.
+    let chat = use_context::<RwSignal<Option<super::super::chat::Chat>, LocalStorage>>()
+        .and_then(|slot| slot.get_untracked());
+    let origin = chat
+        .map(|chat| untrack(move || chat.git_draft_source()))
+        .unwrap_or_default();
+    let default_label = if origin.0.is_some() {
+        "沿用当前 Claude 对话账号".to_owned()
+    } else if let Some(id) = origin.1.as_ref().filter(|id| id.as_str() != "auto") {
+        chat.and_then(|c| untrack(|| c.account(id))).map_or_else(
+            || "当前聊天所选账号".to_owned(),
+            |a| format!("当前聊天所选账号 · {}", a.label),
+        )
+    } else {
+        "使用 Blazar 的 Claude 账号设置".to_owned()
+    };
+    let origin = StoredValue::new(origin);
+    let account = RwSignal::new(String::new());
+    let choices = RwSignal::new(Vec::<(String, String)>::new());
+    if show_ai {
+        spawn_local(async move {
+            if let Ok(list) = api::get::<api::Accounts>("/api/accounts").await {
+                let _ = choices.try_set(
+                    list.accounts
+                        .into_iter()
+                        .filter(|a| a.provider == "claude" && a.usable())
+                        .map(|a| (a.id, a.label))
+                        .collect(),
+                );
+            }
+        });
+    }
     let title = RwSignal::new(match f {
         Form::Pr if g.commits.len() == 1 => g.commits[0].subject.clone(),
         Form::Rename => g.branch.clone(),
@@ -103,13 +141,22 @@ fn GitFormReady(
         let f = f.clone();
         move |_| {
             let kind = if f == Form::Pr { "pr" } else { "commit" };
+            if drafting.get_untracked() {
+                return;
+            }
             drafting.set(true);
+            let choice = account.get_untracked();
+            let (source_thread, selected) = if choice.is_empty() {
+                origin.get_value()
+            } else {
+                (None, Some(choice))
+            };
             let ws = git.ws.get_value();
             spawn_local(async move {
                 match api::send::<serde_json::Value>(
                     "POST",
                     &format!("/api/workspaces/{ws}/git/describe"),
-                    &serde_json::json!({ "kind": kind }),
+                    &serde_json::json!({ "kind": kind, "source_thread":source_thread, "account":selected }),
                 )
                 .await
                 {
@@ -333,16 +380,22 @@ fn GitFormReady(
             </label>
         }.into_any(),
     };
-    let show_ai = prefs.show_ai
-        && match f {
-            Form::Commit => true,
-            Form::Pr => g.gh,
-            Form::Rename => false,
-        };
     view! {
         <Modal label=head_title class="dlg wide" on_close=Callback::new(move |_| close())>
             <h3>{head_title}</h3>
             {fields}
+            {show_ai.then(|| view! {
+                <label class="field">
+                    "AI 起草账号"
+                    <select disabled=move || drafting.get() prop:value=move||account.get()
+                        on:change=move|e|account.set(event_target_value(&e))>
+                        <option value="">{default_label}</option>
+                        {move||choices.get().into_iter().map(|(id,label)|view!{
+                            <option value=id>{format!("单独起草 · {label}")}</option>
+                        }).collect_view()}
+                    </select>
+                </label>
+            })}
             <div class="dlg-foot">
                 {show_ai
                     .then(|| {
@@ -350,7 +403,7 @@ fn GitFormReady(
                             <button
                                 class="btn"
                                 disabled=move || drafting.get() || gate.with(|g| g.busy("form"))
-                                title="让本机的 Claude（Haiku）看一眼改动，替你起草"
+                                title="将本次 Git 差异交给所选 Claude 账号生成草稿"
                                 on:click=ai.clone()
                             >
                                 {move || if drafting.get() { "起草中…" } else { "AI 起草" }}

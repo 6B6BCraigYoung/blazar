@@ -1,9 +1,13 @@
 use std::io::Cursor;
 
 use anyhow::{Context, Result};
+use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, RgbImage};
+use serde_json::{Value, json};
+
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 pub const MAX_SIDE: u32 = 1568;
 
@@ -92,6 +96,19 @@ pub fn prepare(bytes: &[u8], max_side: u32, pass_bytes: usize) -> Result<Picture
         height,
         shown: scaled.dimensions(),
     })
+}
+
+pub(crate) fn mcp_content(path: &str, bytes: &[u8]) -> Result<Vec<Value>> {
+    let pic = prepare(bytes, MAX_SIDE, PASS_BYTES).with_context(|| format!("Reading {path}"))?;
+    let shown = if pic.shown == (pic.width, pic.height) {
+        String::new()
+    } else {
+        format!(", shown at {}×{}", pic.shown.0, pic.shown.1)
+    };
+    Ok(vec![
+        json!({ "type": "text", "text": format!("{path} · {}×{}{shown}", pic.width, pic.height) }),
+        json!({ "type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&pic.data), "mimeType": pic.mime }),
+    ])
 }
 
 #[cfg(test)]

@@ -28,17 +28,52 @@ pub fn data_root() -> io::Result<PathBuf> {
 }
 
 pub fn resolve(requested: &str) -> io::Result<Endpoint> {
+    resolve_hub(requested, true)
+}
+
+/// An automatic account-aware command belongs to the desktop profile. An
+/// explicit Hub address can still use its matching local session credentials.
+pub fn resolve_notebook(requested: &str) -> io::Result<Endpoint> {
+    let explicit = !matches!(requested.trim_end_matches('/'), "" | "auto");
+    resolve_hub(requested, explicit)
+}
+
+fn resolve_hub(requested: &str, allow_standalone: bool) -> io::Result<Endpoint> {
     let root = data_root()?;
-    let profile = profile_name(std::env::var("BLAZAR_PROFILE").ok().as_deref());
     let paths = match std::env::var_os("BLAZAR_HUB_SESSION") {
         Some(path) => vec![PathBuf::from(path)],
-        None => vec![
-            root.join("profiles").join(profile).join("hub.session"),
-            root.join("hub/hub.session"),
-        ],
+        None => discovery_paths(
+            &root,
+            std::env::var_os("BLAZAR_PROFILE").as_deref(),
+            allow_standalone,
+        )?,
     };
     let token = std::env::var("BLAZAR_HUB_TOKEN").ok();
     resolve_from(&paths, requested, token.as_deref())
+}
+
+fn discovery_paths(
+    root: &Path,
+    requested_profile: Option<&std::ffi::OsStr>,
+    allow_standalone: bool,
+) -> io::Result<Vec<PathBuf>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Blazar 档案名无效");
+    let requested = requested_profile
+        .map(|s| s.to_str().ok_or_else(invalid))
+        .transpose()?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let profile = profile_name(requested);
+    if requested.is_some_and(|name| name != profile) {
+        return Err(invalid());
+    }
+    let mut paths = vec![root.join("profiles").join(profile).join("hub.session")];
+    // The old standalone Hub has no profile identity. An explicit desktop
+    // profile must never pick up its credentials when that profile is offline.
+    if requested.is_none() && allow_standalone {
+        paths.push(root.join("hub/hub.session"));
+    }
+    Ok(paths)
 }
 
 pub fn resolve_from(
@@ -46,6 +81,12 @@ pub fn resolve_from(
     requested: &str,
     token: Option<&str>,
 ) -> io::Result<Endpoint> {
+    if token.is_some_and(|value| value.contains("sk-ant-oat")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "BLAZAR_HUB_TOKEN 需要 Blazar 的连接令牌。Claude setup-token 请在笔记本的账号窗口导入。",
+        ));
+    }
     let requested = requested.trim_end_matches('/');
     let explicit = requested != "auto" && !requested.is_empty();
     if explicit && !valid_url(requested) {
@@ -142,6 +183,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_unscoped_discovery_includes_the_standalone_hub() {
+        let root = Path::new("fixture-data");
+        let default = root.join("profiles/default/hub.session");
+        let legacy = root.join("hub/hub.session");
+        for name in [None, Some("  ")] {
+            assert_eq!(
+                discovery_paths(root, name.map(std::ffi::OsStr::new), true).unwrap(),
+                [default.clone(), legacy.clone()]
+            );
+        }
+        for name in ["default", "work"] {
+            assert_eq!(
+                discovery_paths(root, Some(name.as_ref()), true).unwrap(),
+                [root.join("profiles").join(name).join("hub.session")]
+            );
+        }
+        assert_eq!(discovery_paths(root, None, false).unwrap(), [default]);
+        assert!(discovery_paths(root, Some("../work".as_ref()), true).is_err());
+    }
+
+    #[test]
     fn explicit_addresses_never_receive_an_unrelated_discovered_token() {
         let dir = std::env::temp_dir().join(format!("blazar-connection-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir(&dir).unwrap();
@@ -165,6 +227,23 @@ mod tests {
         let explicit = resolve_from(&[path], "http://127.0.0.1:45678/", None).unwrap();
         assert_eq!(explicit.token, endpoint.token);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hub_connections_reject_misplaced_subscription_tokens_before_discovery() {
+        for address in [
+            "auto",
+            "http://127.0.0.1:7777",
+            "http://remote.invalid:7777",
+        ] {
+            let value = "Bearer sk-ant-oat01-synthetic-example";
+            let error = resolve_from(&[], address, Some(value)).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(!error.to_string().contains("synthetic"));
+        }
+        let hub =
+            resolve_from(&[], "http://remote.invalid:7777", Some("private-hub-token")).unwrap();
+        assert_eq!(hub.token, "private-hub-token");
     }
 
     #[test]

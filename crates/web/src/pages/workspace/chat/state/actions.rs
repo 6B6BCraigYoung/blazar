@@ -6,7 +6,6 @@ use crate::chat_model;
 use crate::components::dialog::{self, Choice};
 use crate::components::toast::{toast, toast_error_en};
 
-use super::delivery::steer_request;
 use super::{Chat, Queued};
 
 impl Chat {
@@ -75,6 +74,9 @@ impl Chat {
     }
 
     pub fn set_mode(self, v: &str) {
+        if !v.is_empty() && !untrack(|| self.mode_allowed(v)) {
+            return;
+        }
         self.perm.set(v.to_owned());
         if !v.is_empty() {
             self.live(json!({ "permission_mode": v }), "permission mode");
@@ -244,18 +246,14 @@ impl Chat {
                             toast("No running session to add to");
                             return Ok(());
                         };
-                        let Some(request) = q.request.as_ref() else {
-                            toast("This message's settings can't be sent mid-turn; it stays queued");
-                            return Ok(());
-                        };
                         if !self.context_is_current(&context) {
                             toast("Conversation changed; the message stays queued");
                             return Ok(());
                         }
                         let i = api::send::<Value>(
                             "POST",
-                            &format!("/api/sessions/{sid}/input"),
-                            &steer_request(request),
+                            &format!("{base}/steer"),
+                            &json!({"session_id":sid}),
                         )
                         .await?;
                         if i["accepted"].as_bool() != Some(true) {
@@ -269,7 +267,6 @@ impl Chat {
                             );
                             return Ok(());
                         }
-                        api::send::<Value>("DELETE", &base, &json!({"expected": request})).await?;
                         toast("Added to the current turn");
                     }
                 }

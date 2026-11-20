@@ -13,7 +13,16 @@ if [[ ! -x engine/easytier-core ]]; then
   ../../scripts/fetch-easytier.sh
 fi
 
-(cd ../../crates/web && trunk build --release)
+if [[ "$(/usr/bin/uname -m)" == arm64 ]]; then
+  sh ../../scripts/build-test-vm.sh
+fi
+
+# Trunk expects a boolean even when the caller uses the common NO_COLOR=1.
+(
+  cd ../../crates/web
+  if [[ -n "${NO_COLOR:-}" && "$NO_COLOR" != false ]]; then export NO_COLOR=true; fi
+  trunk build --release
+)
 cargo build --bins --release --features tauri/custom-protocol
 cargo tauri bundle --bundles "${BLAZAR_BUNDLES:-app,dmg}"
 ../../scripts/local-signing.sh sign ../../target/release/bundle/macos/Blazar.app

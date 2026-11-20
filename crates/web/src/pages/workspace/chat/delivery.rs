@@ -107,7 +107,15 @@ pub fn edit_request(request: &Value, text: String) -> Value {
 }
 
 pub fn steer_request(request: &Value) -> Value {
-    json!({ "text": request["text"], "images": request.get("images").cloned().unwrap_or_else(|| json!([])), "context_file": request["context_file"], "thinking": request["thinking"] })
+    json!({
+        "text": request["text"],
+        "images": request.get("images").cloned().unwrap_or_else(|| json!([])),
+        "context_file": request["context_file"],
+        "thinking": request["thinking"],
+        "agent": request["agent"],
+        "profile": request["profile"],
+        "account": request["account"],
+    })
 }
 
 #[cfg(test)]
@@ -115,7 +123,7 @@ mod tests {
     use super::*;
 
     fn request() -> Value {
-        json!({"text":"first", "images":[{"media_type":"image/png", "data":"YQ=="}], "context_file":"src/main.rs", "model":"demo-model", "thinking":false, "resume_session":"thread-a"})
+        json!({"text":"first", "agent":"claude", "profile":"reviewer", "account":"selected-account", "images":[{"media_type":"image/png", "data":"YQ=="}], "context_file":"src/main.rs", "model":"demo-model", "thinking":false, "resume_session":"thread-a"})
     }
 
     #[test]
@@ -179,6 +187,9 @@ mod tests {
         assert_eq!(input["context_file"], "src/main.rs");
         assert_eq!(input["thinking"], false);
         assert_eq!(input["text"], "first");
+        assert_eq!(input["agent"], "claude");
+        assert_eq!(input["profile"], "reviewer");
+        assert_eq!(input["account"], "selected-account");
         assert!(input.get("model").is_none());
     }
 

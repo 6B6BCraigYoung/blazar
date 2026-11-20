@@ -429,10 +429,22 @@
           "markdownDescription": "Show or hide the menu bar icon, and tell the page when launch left it out because it froze the app."
         },
         {
+          "description": "Open a bundled notebook credential window without carrying credentials.",
+          "type": "string",
+          "const": "open-account-import",
+          "markdownDescription": "Open a bundled notebook credential window without carrying credentials."
+        },
+        {
           "description": "Forward a preview port the remote hub handed out to this computer.",
           "type": "string",
           "const": "remote-forward",
           "markdownDescription": "Forward a preview port the remote hub handed out to this computer."
+        },
+        {
+          "description": "Read local account metadata and import a subscription in the embedded Hub process.",
+          "type": "string",
+          "const": "save-account-import",
+          "markdownDescription": "Read local account metadata and import a subscription in the embedded Hub process."
         },
         {
           "description": "Capture the visible webview for the UI driver of a dev instance.",

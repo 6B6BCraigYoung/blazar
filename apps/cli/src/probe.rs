@@ -56,7 +56,7 @@ pub async fn mesh(via: &str, container: Option<&str>) -> Result<()> {
 
 pub async fn health(host: &str) -> Result<()> {
     let t = transport_for(host);
-    let h = t.health().await?;
+    let h = t.health_without_claude(&Default::default()).await?;
     println!("主机     {host}");
     println!("系统     {} {}", h.os, h.arch);
     println!(
@@ -155,7 +155,7 @@ pub async fn worktree(host: &str, repo: &str, action: &str, name: &str) -> Resul
 
 pub async fn agents(host: &str) -> Result<()> {
     let t = transport_for(host);
-    let found = blazar_runtime::discover(&t).await?;
+    let found = blazar_runtime::discover::discover_without_claude_probe(&t).await?;
     println!("{host} 上的 agent CLI\n");
     println!(
         "{:<10} {:<10} {:<8} {:<40} 说明",

@@ -179,12 +179,71 @@ fn only_the_newest_round_of_an_idle_conversation_is_taken_back() {
 }
 
 #[tokio::test]
+async fn native_recovery_observes_the_notebook_log_and_stale_helpers_are_stopped() {
+    let h = hub().await;
+    let sid = SessionId::new();
+    let run = DetachedRun::launch_in(
+        blazar_transport::detached::isolated_local(),
+        h.root.path(),
+        &sid.to_string(),
+        &ExecSpec::new("/bin/cat"),
+        None,
+        RunMode::Relay,
+    )
+    .await
+    .unwrap();
+    h.insert(&sid.to_string(), "native", 5, "running", Some(&run.dir))
+        .await;
+    // Recovery always uses the notebook even if an older writer stored the execution node here.
+    sqlx::query(
+        "UPDATE sessions SET claude_execution_node='ama-0', node='fixture-invalid' WHERE id=?",
+    )
+    .bind(sid.to_string())
+    .execute(h.st.db.pool())
+    .await
+    .unwrap();
+    crate::run::reattach_all(h.st.clone()).await;
+    let live =
+        h.st.running
+            .read()
+            .await
+            .get(&sid)
+            .unwrap()
+            .live
+            .clone()
+            .unwrap();
+    assert!(!live.interactive);
+    assert!(live.run.append("u-2", "{}").await.is_err());
+    assert!(live.run.drain(0).await.is_ok());
+    assert!(h.release(&sid.to_string()).await);
+    sqlx::query("UPDATE sessions SET status='failed' WHERE id=?")
+        .bind(sid.to_string())
+        .execute(h.st.db.pool())
+        .await
+        .unwrap();
+    assert!(!super::take_back(&h.st, &h.ws, "native").await);
+    let stopped = matches!(
+        run.probe().await.unwrap(),
+        RunState::Exited { .. } | RunState::Lost { .. }
+    );
+    if !stopped {
+        run.eof().await.unwrap();
+    }
+    assert!(
+        stopped,
+        "a revoked native helper must never be adopted for more work"
+    );
+    assert_eq!(h.status(&sid.to_string()).await, "failed");
+}
+
+#[tokio::test]
 async fn a_new_round_stops_every_earlier_run_still_going_in_its_conversation() {
     let mut h = hub().await;
     let (old, old_run) = h.stale_round("thread-a", 3).await;
     let (last, last_run) = h.stale_round("thread-a", 2).await;
     let (_, other_run) = h.stale_round("thread-b", 1).await;
-    let cleared = clear(&h.st, &h.ws, "thread-a").await;
+    assert!(clear(&h.st, &h.ws, "thread-a", false).await.is_err());
+    let cleared = clear(&h.st, &h.ws, "thread-a", true).await;
     let states = [
         state(&old_run).await,
         state(&last_run).await,
@@ -208,7 +267,7 @@ async fn a_new_round_stops_every_earlier_run_still_going_in_its_conversation() {
 async fn a_conversation_without_leftovers_starts_without_probing() {
     let h = hub().await;
     h.round("thread-a", 2, "failed").await;
-    assert!(clear(&h.st, &h.ws, "thread-a").await.is_ok());
+    assert!(clear(&h.st, &h.ws, "thread-a", true).await.is_ok());
     assert!(!take_back(&h.st, &h.ws, "thread-a").await);
 }
 

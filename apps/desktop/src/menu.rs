@@ -450,7 +450,7 @@ fn fill_account_menu(
     menu.append(&CheckMenuItem::with_id(
         app,
         "acct-global",
-        "同步为全局登录",
+        "同步 Codex 终端账号",
         true,
         global,
         None::<&str>,

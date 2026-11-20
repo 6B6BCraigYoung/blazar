@@ -12,8 +12,8 @@ use crate::state::AppState;
 use crate::state::ServerEvent;
 
 pub(crate) async fn last_message(st: &AppState, sid: &str) -> String {
-    sqlx::query_scalar::<_, String>(
-        "SELECT payload FROM events WHERE session_id = ?1 AND (
+    let Some((seq, payload)) = sqlx::query_as::<_, (i64, String)>(
+        "SELECT seq, payload FROM events WHERE session_id = ?1 AND parent_tool_id IS NULL AND (
            payload LIKE '{\"type\":\"finished\"%' OR payload LIKE '{\"type\":\"error\"%')
          ORDER BY seq DESC LIMIT 1",
     )
@@ -21,10 +21,39 @@ pub(crate) async fn last_message(st: &AppState, sid: &str) -> String {
     .fetch_optional(st.db.pool())
     .await
     .ok()
-    .flatten()
-    .and_then(|p| serde_json::from_str::<Value>(&p).ok())
-    .and_then(|v| v["message"].as_str().map(str::to_owned))
-    .unwrap_or_default()
+    .flatten() else {
+        return String::new();
+    };
+    let message_of = |raw: &str| {
+        serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_owned))
+    };
+    let last = message_of(&payload).unwrap_or_default();
+    if !blazar_core_types::failure::agent_vanished(&last)
+        && !last.starts_with("agent exited unexpectedly")
+        && !last.starts_with("agent 异常退出")
+    {
+        return last;
+    }
+    // The watcher can append its own generic exit after the CLI has reported
+    // a refusal. Only consult errors in this turn, excluding subagent events.
+    let mut errors = sqlx::query_scalar::<_, String>(
+        "SELECT payload FROM events WHERE session_id=?1 AND parent_tool_id IS NULL AND seq<?2
+           AND payload LIKE '{\"type\":\"error\"%'
+           AND seq > COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1 AND parent_tool_id IS NULL
+               AND seq<?2 AND (payload LIKE '{\"type\":\"user_message\"%' OR payload LIKE '{\"type\":\"finished\"%')), 0)
+           ORDER BY seq DESC"
+    ).bind(sid).bind(seq).fetch(st.db.pool());
+    use futures::TryStreamExt;
+    while let Ok(Some(raw)) = errors.try_next().await {
+        if let Some(denial) =
+            message_of(&raw).filter(|s| blazar_core_types::failure::provider_denied(s))
+        {
+            return denial;
+        }
+    }
+    last
 }
 
 fn online(node: &str, status: &str) -> bool {
@@ -32,8 +61,16 @@ fn online(node: &str, status: &str) -> bool {
 }
 
 pub async fn record(st: &Shared, sid: blazar_core_types::SessionId) -> Option<FailureCause> {
+    record_with_link_check(st, sid, true).await
+}
+
+pub(crate) async fn record_with_link_check(
+    st: &Shared,
+    sid: blazar_core_types::SessionId,
+    check_link: bool,
+) -> Option<FailureCause> {
     let row = sqlx::query(
-        "SELECT n.name AS node, n.status FROM sessions s
+        "SELECT n.name AS node, n.status, s.claude_execution_node IS NULL AS check_workspace_link FROM sessions s
          JOIN workspaces w ON w.id = s.workspace_id JOIN nodes n ON n.id = w.node_id
          WHERE s.id = ?1",
     )
@@ -53,10 +90,16 @@ pub async fn record(st: &Shared, sid: blazar_core_types::SessionId) -> Option<Fa
         .await;
     // A reach-the-API failure: refresh the machine's link reading so the machines page shows
     // whether it was the machine, the mesh/proxy, or the egress — without waiting for the sweep.
-    if matches!(
-        cause,
-        FailureCause::Network | FailureCause::Busy | FailureCause::Login
-    ) {
+    if check_link
+        && row
+            .try_get::<bool, _>("check_workspace_link")
+            .unwrap_or(false)
+        && !blazar_core_types::failure::provider_denied(&message)
+        && matches!(
+            cause,
+            FailureCause::Network | FailureCause::Busy | FailureCause::Login
+        )
+    {
         crate::link::check_after_failure(st, &node);
     }
     Some(cause)
@@ -330,6 +373,14 @@ mod tests {
         );
     }
 
+    async fn pin_native_failure(st: &Shared, sid: SessionId) {
+        sqlx::query("UPDATE accounts SET auth_mode='token',status='unknown',egress_node='ama-0',native_config_dir='/fixture/native',native_login_email='worker@example.test' WHERE id='claude-default'").execute(st.db.pool()).await.unwrap();
+        let tag=crate::accounts::get(st,"claude-default").await.unwrap().native_binding_tag().unwrap();
+        sqlx::query("UPDATE sessions SET account_id='claude-default',claude_credential_tag=?,claude_execution_node='ama-0',
+            claude_location_grant=(SELECT claude_location_grant FROM workspaces WHERE id=sessions.workspace_id) WHERE id=?")
+            .bind(tag).bind(sid.to_string()).execute(st.db.pool()).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_machine_coming_back_resumes_only_node_failures() {
         let (st, ws, sid) = fixture("offline").await;
@@ -341,15 +392,13 @@ mod tests {
             .bind(other.to_string()).execute(st.db.pool()).await.unwrap();
         sqlx::query("INSERT INTO sessions (id, workspace_id, runtime_kind, status, failure_cause, created_at) VALUES (?1, ?2, 'claude', 'failed', 'busy', '1')")
             .bind(busy.to_string()).bind(other.to_string()).execute(st.db.pool()).await.unwrap();
-        sqlx::query("UPDATE sessions SET request = '{\"text\":\"go\"}' WHERE id = ?1")
-            .bind(sid.to_string())
-            .execute(st.db.pool())
-            .await
-            .unwrap();
+        pin_native_failure(&st,sid).await;
+        sqlx::query("UPDATE sessions SET request = ? WHERE id=?").bind(r#"{"text":"go"}"#).bind(sid.to_string()).execute(st.db.pool()).await.unwrap();
         let resumed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = resumed.clone();
-        let send = move |_: Shared, ws: String, _: crate::api::PromptRequest| {
+        let send = move |_: Shared, ws: String, req: crate::api::PromptRequest| {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(req.automatic_source_session, Some(sid));
             assert!(!ws.is_empty());
             Box::pin(async { Ok(json!({ "admitted": true })) })
                 as futures::future::BoxFuture<'static, Result<Value, String>>
@@ -364,6 +413,67 @@ mod tests {
                 .await
                 .map(|f| f.cause),
             Some(FailureCause::Busy)
+        );
+    }
+
+    #[tokio::test]
+    async fn node_reconnect_preserves_a_provider_refusal_for_manual_review() {
+        for (message, generic_exit) in [
+            ("API Error: 403 Request not allowed", false),
+            ("API Error: 403 Forbidden", false),
+            ("API Error: 403 Forbidden", true),
+        ] {
+            let (st, ws, sid) = fixture("offline").await;
+            if generic_exit {
+                sqlx::query("INSERT INTO events(session_id,seq,ts,payload) VALUES (?1,1,'0',?2),(?1,2,'1',?3)")
+                    .bind(sid.to_string())
+                    .bind(serde_json::to_string(&blazar_core_types::EntryKind::Error { message: message.into() }).unwrap())
+                    .bind(r#"{"type":"finished","status":"failed","message":"agent process is gone (machine rebooted)"}"#)
+                    .execute(st.db.pool()).await.unwrap();
+            } else {
+                fail_with(&st, sid, ws, message).await;
+            }
+            // Older Hubs also stored "node" whenever the workspace host was offline.
+            assert_eq!(
+                record_with_link_check(&st, sid, false).await,
+                Some(FailureCause::Node)
+            );
+            pin_native_failure(&st,sid).await;
+            sqlx::query("UPDATE sessions SET request = ? WHERE id=?").bind(r#"{"text":"fixture prompt"}"#).bind(sid.to_string()).execute(st.db.pool()).await.unwrap();
+            sqlx::query("UPDATE nodes SET status='online' WHERE id='n1'")
+                .execute(st.db.pool())
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                node_back_with(&st, "gpu-x", &|_, _, _| panic!("replayed {message}")).await;
+            }
+            let failure = of_workspace(&st, &ws.to_string(), true).await.unwrap();
+            assert_eq!(failure.message, message);
+            assert_eq!(activity(&st, ws).await, "errored");
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM inbox WHERE session_id=? AND kind='run_failed'
+                    AND title LIKE '%自动续跑已停止%' AND resolved_at IS NULL",
+            )
+            .bind(sid.to_string())
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap();
+            assert_eq!(count, 1, "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_previous_turn_or_subagent_refusal_does_not_hide_a_new_disconnection() {
+        let (st, _ws, sid) = fixture("offline").await;
+        sqlx::query("INSERT INTO events(session_id,seq,ts,payload,parent_tool_id) VALUES
+            (?1,1,'0',?2,NULL),(?1,2,'1',?3,NULL),(?1,3,'2',?2,'nested'),(?1,4,'3',?4,NULL)")
+            .bind(sid.to_string()).bind(r#"{"type":"error","message":"403 Forbidden"}"#)
+            .bind(r#"{"type":"user_message","text":"new request"}"#)
+            .bind(r#"{"type":"finished","status":"failed","message":"agent process is gone (machine rebooted)"}"#)
+            .execute(st.db.pool()).await.unwrap();
+        assert_eq!(
+            last_message(&st, &sid.to_string()).await,
+            "agent process is gone (machine rebooted)"
         );
     }
 

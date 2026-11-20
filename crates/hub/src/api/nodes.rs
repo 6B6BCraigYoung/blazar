@@ -192,7 +192,17 @@ pub async fn node_health(
     State(st): State<Shared>,
     Query(q): Query<HealthQuery>,
 ) -> ApiResult<Json<blazar_transport::NodeHealth>> {
-    Ok(Json(st.transport(&q.node).health().await?))
+    Ok(Json(
+        machine_health(&st, &q.node, &Default::default()).await?,
+    ))
+}
+
+pub(super) async fn machine_health(
+    st: &Shared,
+    node: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> blazar_transport::Result<blazar_transport::NodeHealth> {
+    st.transport(node).health_without_claude(env).await
 }
 
 #[cfg(test)]

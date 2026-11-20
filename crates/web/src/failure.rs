@@ -27,6 +27,11 @@ pub struct Failure {
 }
 
 impl Failure {
+    fn opens_account_manager(&self) -> bool {
+        self.cause == FailureCause::Login
+            && crate::card_link::uses_notebook_account_manager(&self.runtime)
+    }
+
     pub fn of_workspace(w: &WorkspaceView) -> Option<Self> {
         let f = w.failure.as_ref()?;
         Some(Self {
@@ -43,6 +48,14 @@ impl Failure {
     }
 
     pub fn headline(&self) -> String {
+        if self.opens_account_manager() {
+            return if self.runtime.is_empty() {
+                "账号验证失败"
+            } else {
+                "Claude 账号验证失败"
+            }
+            .into();
+        }
         let resets = self.resets_at.as_deref().map(clock);
         vocab::failure(
             self.cause,
@@ -54,6 +67,14 @@ impl Failure {
     }
 
     pub fn headline_en(&self) -> String {
+        if self.opens_account_manager() {
+            return if self.runtime.is_empty() {
+                "Account verification failed"
+            } else {
+                "Claude account verification failed"
+            }
+            .into();
+        }
         if self.interrupted() {
             return "Interrupted by a restart".into();
         }
@@ -82,7 +103,9 @@ impl Failure {
     }
 
     pub fn primary_en(&self) -> &'static str {
-        if self.node_back() {
+        if self.opens_account_manager() {
+            "View account"
+        } else if self.node_back() {
             crate::vocab_en::next_step(FailureCause::Network)
         } else {
             crate::vocab_en::next_step(self.cause)
@@ -90,6 +113,9 @@ impl Failure {
     }
 
     pub fn line(&self) -> String {
+        if self.opens_account_manager() {
+            return format!("{}，请在笔记本上核对本次对话的账号", self.headline());
+        }
         if self.interrupted() {
             return "这一轮被重启打断了，可以接着做".into();
         }
@@ -109,7 +135,9 @@ impl Failure {
     }
 
     pub fn primary(&self) -> &'static str {
-        if self.node_back() {
+        if self.opens_account_manager() {
+            "查看账号"
+        } else if self.node_back() {
             vocab::next_step(FailureCause::Network)
         } else {
             vocab::next_step(self.cause)
@@ -242,6 +270,14 @@ async fn accounts() -> Option<Accounts> {
 
 pub fn login(runtime: String, account: Option<String>, en: bool) {
     spawn_local(async move {
+        if let Some(href) =
+            crate::card_link::notebook_accounts_for_login(&runtime, account.as_deref())
+        {
+            if crate::files_js::confirm_leave().await {
+                let _ = leptos::prelude::window().location().set_href(&href);
+            }
+            return;
+        }
         let Some(list) = accounts().await else {
             toast(if en {
                 "Couldn't load accounts. Log in on the Runtimes page."
@@ -254,7 +290,7 @@ pub fn login(runtime: String, account: Option<String>, en: bool) {
         let picked = list
             .accounts
             .iter()
-            .find(|a| a.id == wanted)
+            .find(|a| a.provider == runtime && a.id == wanted)
             .or_else(|| list.accounts.iter().find(|a| a.provider == runtime))
             .cloned();
         match picked {

@@ -162,6 +162,10 @@ mod tidy;
 mod usage;
 mod view;
 mod websocket;
+#[cfg(unix)]
+pub(crate) mod workspace_test_delivery;
+#[cfg(unix)]
+pub(crate) mod workspace_tests;
 mod workspaces;
 pub use agent_config::*;
 pub use asks::{answer_ask, close_ask, create_ask, create_report};

@@ -27,6 +27,8 @@ async fn state() -> (Arc<AppState>, tempfile::TempDir) {
     let st = build_state_with_services(&cfg, Services::Isolated)
         .await
         .unwrap();
+    sqlx::query("UPDATE accounts SET auth_mode = 'token', egress_node = 'ama-0', native_config_dir='/fixture/claude',native_login_email='fixture@example.test',config_dir = ?1 WHERE id = 'claude-default'")
+        .bind(dir.path().join("claude").display().to_string()).execute(st.db.pool()).await.unwrap();
     (st, dir)
 }
 
@@ -75,6 +77,58 @@ fn ask(remote: bool) -> Ask<'static> {
         remote,
         run_node: "local",
     }
+}
+
+#[tokio::test]
+async fn continuing_a_missing_or_foreign_thread_stops_before_routing_or_restoring_the_workspace() {
+    use blazar_core_types::{SessionId, WorkspaceId};
+    let (st, _dir) = state().await;
+    let db = st.db.pool();
+    let app = common::authenticated_router(st.clone());
+    let workspace = WorkspaceId::new().to_string();
+    let other = WorkspaceId::new().to_string();
+    let foreign = SessionId::new().to_string();
+    let missing = SessionId::new().to_string();
+    sqlx::query("INSERT OR IGNORE INTO nodes(id,name,transport,created_at) VALUES('thread-node','local','local','0')")
+        .execute(db).await.unwrap();
+    for ws in [&workspace, &other] {
+        sqlx::query("INSERT INTO workspaces(id,node_id,name,path,created_at) SELECT ?,id,?,?,'0' FROM nodes WHERE name='local'")
+            .bind(ws).bind(ws).bind(format!("/fixture/{ws}")).execute(db).await.unwrap();
+    }
+    sqlx::query("INSERT INTO sessions(id,workspace_id,runtime_kind,account_id,created_at) VALUES(?,?,'claude','claude-default','0')")
+        .bind(&foreign).bind(&other).execute(db).await.unwrap();
+    for (thread, archived) in [(&foreign, None), (&missing, Some("archived"))] {
+        sqlx::query("UPDATE workspaces SET archived_at=? WHERE id=?")
+            .bind(archived)
+            .bind(&workspace)
+            .execute(db)
+            .await
+            .unwrap();
+        let (status, body) = call(
+            &app,
+            "POST",
+            &format!("/api/workspaces/{workspace}/prompt"),
+            Some(json!({
+                "agent":"auto", "resume":true, "resume_session":thread, "text":"private fixture"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "在当前工作区找不到指定的会话，请重新选择");
+        let saved: Option<String> =
+            sqlx::query_scalar("SELECT archived_at FROM workspaces WHERE id=?")
+                .bind(&workspace)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(saved.as_deref(), archived);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE workspace_id=?")
+        .bind(workspace)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]

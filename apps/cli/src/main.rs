@@ -1,24 +1,21 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use blazar_core_types::{ActivityState, EntryKind, NodeId, Outcome, SessionId, WorkspaceId};
+use blazar_core_types::{ActivityState, EntryKind, Outcome, SessionId};
 use blazar_db::Db;
-use blazar_runtime::claude::ClaudeCliRuntime;
-use blazar_runtime::{AgentRuntime, SessionSpec};
-use chrono::Utc;
 use clap::{Parser, Subcommand};
-use futures::StreamExt;
 
 mod hub;
 mod join;
 mod probe;
+mod run;
 mod transfer;
 
 #[derive(Parser)]
 #[command(name = "blazar", version, about = "分布式 AI Agent 工作区编排")]
 struct Cli {
-    #[arg(long, env = "BLAZAR_DB", default_value = "blazar.sqlite")]
-    db: PathBuf,
+    #[arg(long, env = "BLAZAR_DB", help = "读取指定的旧会话数据库（replay）")]
+    db: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -26,8 +23,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 管理笔记本当前 Blazar 档案的离线 Linux 测试环境
+    #[cfg(unix)]
+    TestEnv {
+        #[command(subcommand)]
+        action: TestEnvironment,
+    },
     Run {
-        #[arg(long, default_value = "local")]
+        #[arg(long, env = "BLAZAR_HUB", default_value = "auto")]
+        hub: String,
+        #[arg(long, help = "笔记本 Hub 中登记的 Claude 账号 ID")]
+        account: Option<String>,
+        #[arg(long, default_value = "local", help = "工作区所在的已登记机器")]
         host: String,
 
         #[arg(long, default_value = ".")]
@@ -46,6 +53,8 @@ enum Command {
     },
 
     Replay {
+        #[arg(long, env = "BLAZAR_HUB")]
+        hub: Option<String>,
         session_id: String,
         #[arg(long, default_value_t = 0)]
         after_seq: u64,
@@ -113,6 +122,8 @@ enum Command {
 
         #[arg(long)]
         agent: Option<String>,
+        #[arg(long, help = "笔记本 Hub 中登记的账号 ID")]
+        account: Option<String>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -179,6 +190,20 @@ enum Command {
     },
 }
 
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum TestEnvironment {
+    /// 从本地文件导入 arm64 Linux 内核与未压缩 newc 根文件系统
+    Import {
+        #[arg(long)]
+        kernel: PathBuf,
+        #[arg(long)]
+        initramfs: PathBuf,
+        #[arg(long)]
+        label: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -201,6 +226,7 @@ async fn main() -> Result<()> {
             text,
             hub,
             agent,
+            account,
             model,
             permission_mode,
             new,
@@ -214,6 +240,7 @@ async fn main() -> Result<()> {
                     workspace,
                     text,
                     agent: agent.as_deref(),
+                    account: account.as_deref(),
                     model: model.as_deref(),
                     permission_mode: permission_mode.as_deref(),
                     new_chat: *new,
@@ -270,11 +297,29 @@ async fn main() -> Result<()> {
         Command::MeshStatus => return join::status().await,
         _ => {}
     }
-    let db = Db::open(&cli.db)
-        .await
-        .with_context(|| format!("打开数据库 {} 失败", cli.db.display()))?;
 
     match cli.command {
+        #[cfg(unix)]
+        Command::TestEnv {
+            action:
+                TestEnvironment::Import {
+                    kernel,
+                    initramfs,
+                    label,
+                },
+        } => {
+            use blazar_core_types::connection::{data_root, profile_name};
+            let profile = profile_name(std::env::var("BLAZAR_PROFILE").ok().as_deref());
+            let registry = data_root()?
+                .join("profiles")
+                .join(profile)
+                .join("workspace-test-vms");
+            let environment = blazar_mcp::workspace::notebook_vm::store::import(
+                &registry, &kernel, &initramfs, &label,
+            )?;
+            println!("{}  {}", environment.image, environment.label);
+            Ok(())
+        }
         Command::Run {
             host,
             cwd,
@@ -282,11 +327,30 @@ async fn main() -> Result<()> {
             tools,
             deny_tools,
             envs,
-        } => run(&db, host, cwd, prompt, tools, deny_tools, envs).await,
+            hub,
+            account,
+        } => {
+            anyhow::ensure!(
+                cli.db.is_none(),
+                "--db 仅用于 replay。run 通过 --hub 或当前笔记本 Hub 创建会话"
+            );
+            run::run(
+                &hub,
+                &host,
+                &cwd,
+                &prompt,
+                account.as_deref(),
+                tools,
+                deny_tools,
+                envs,
+            )
+            .await
+        }
         Command::Replay {
             session_id,
             after_seq,
-        } => replay(&db, &session_id, after_seq).await,
+            hub,
+        } => run::replay(cli.db.as_deref(), hub.as_deref(), &session_id, after_seq).await,
         Command::Mesh { via, container } => probe::mesh(&via, container.as_deref()).await,
         Command::Join { .. }
         | Command::Leave
@@ -315,46 +379,6 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run(
-    db: &Db,
-    host: String,
-    cwd: PathBuf,
-    prompt: String,
-    tools: Vec<String>,
-    deny_tools: Vec<String>,
-    envs: Vec<String>,
-) -> Result<()> {
-    let cwd = if host == "local" {
-        cwd.canonicalize().context("解析工作目录失败")?
-    } else {
-        cwd
-    };
-    let (workspace_id, session_id) = ensure_local_session(db, &cwd).await?;
-    println!("workspace {workspace_id}\nsession   {session_id}\n");
-
-    let mut spec = SessionSpec::new(&cwd, prompt);
-    spec.allowed_tools = tools;
-    spec.disallowed_tools = deny_tools;
-    for kv in &envs {
-        let (k, v) = kv.split_once('=').unwrap_or((kv.as_str(), ""));
-        spec.env.insert(k.to_owned(), v.to_owned());
-    }
-
-    let runtime = ClaudeCliRuntime::new(probe::transport_for(&host));
-    let mut handle = runtime.start(spec).await.context("启动 claude 失败")?;
-
-    while let Some(entry) = handle.events.next().await {
-        db.append_event(session_id, workspace_id, &entry)
-            .await
-            .context("写入事件失败")?;
-        println!("{}", render(&entry.seq, &entry.kind));
-    }
-
-    let activity = db.workspace_activity(workspace_id).await?;
-    println!("\n工作区状态: {}", badge(activity));
-    Ok(())
-}
-
 async fn replay(db: &Db, session_id: &str, after_seq: u64) -> Result<()> {
     let id = SessionId(session_id.parse().context("session id 不是合法 UUID")?);
     let entries = db.events_since(id, after_seq).await?;
@@ -363,66 +387,6 @@ async fn replay(db: &Db, session_id: &str, after_seq: u64) -> Result<()> {
         println!("{}", render(&entry.seq, &entry.kind));
     }
     Ok(())
-}
-
-async fn ensure_local_session(db: &Db, cwd: &std::path::Path) -> Result<(WorkspaceId, SessionId)> {
-    let now = Utc::now().to_rfc3339();
-    let pool = db.pool();
-
-    sqlx::query(
-        "INSERT INTO nodes (id, name, transport, status, created_at)
-         VALUES (?1, 'local', 'local', 'online', ?2)
-         ON CONFLICT (name) DO NOTHING",
-    )
-    .bind(NodeId::new().to_string())
-    .bind(&now)
-    .execute(pool)
-    .await?;
-
-    let node_id: String = sqlx::query_scalar("SELECT id FROM nodes WHERE name = 'local'")
-        .fetch_one(pool)
-        .await?;
-
-    let path = cwd.display().to_string();
-    let name = cwd
-        .file_name()
-        .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-
-    sqlx::query(
-        "INSERT INTO workspaces (id, node_id, name, path, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (node_id, path) DO NOTHING",
-    )
-    .bind(WorkspaceId::new().to_string())
-    .bind(&node_id)
-    .bind(&name)
-    .bind(&path)
-    .bind(&now)
-    .execute(pool)
-    .await?;
-
-    let workspace_id: String =
-        sqlx::query_scalar("SELECT id FROM workspaces WHERE node_id = ?1 AND path = ?2")
-            .bind(&node_id)
-            .bind(&path)
-            .fetch_one(pool)
-            .await?;
-
-    let session_id = SessionId::new();
-    sqlx::query(
-        "INSERT INTO sessions (id, workspace_id, runtime_kind, created_at)
-         VALUES (?1, ?2, 'claude_cli', ?3)",
-    )
-    .bind(session_id.to_string())
-    .bind(&workspace_id)
-    .bind(&now)
-    .execute(pool)
-    .await?;
-
-    Ok((
-        WorkspaceId(workspace_id.parse().context("workspace id 非法")?),
-        session_id,
-    ))
 }
 
 fn render(seq: &u64, kind: &EntryKind) -> String {
@@ -549,10 +513,52 @@ mod connection_tests {
     use super::*;
     use clap::CommandFactory;
 
+    #[cfg(unix)]
+    #[test]
+    fn test_environment_import_takes_local_paths_and_has_no_hub_or_account_flags() {
+        let command = Cli::command();
+        let importer = command
+            .find_subcommand("test-env")
+            .unwrap()
+            .find_subcommand("import")
+            .unwrap();
+        assert!(
+            importer
+                .get_arguments()
+                .all(|arg| !matches!(arg.get_id().as_str(), "hub" | "account" | "token"))
+        );
+        let cli = Cli::try_parse_from([
+            "blazar",
+            "test-env",
+            "import",
+            "--kernel",
+            "user Image",
+            "--initramfs",
+            "base.cpio",
+            "--label",
+            "Test tools",
+        ])
+        .unwrap();
+        let Command::TestEnv {
+            action:
+                TestEnvironment::Import {
+                    kernel,
+                    initramfs,
+                    label,
+                },
+        } = cli.command
+        else {
+            panic!("the parsed command must be a local environment import");
+        };
+        assert_eq!(kernel, PathBuf::from("user Image"));
+        assert_eq!(initramfs, PathBuf::from("base.cpio"));
+        assert_eq!(label, "Test tools");
+    }
+
     #[test]
     fn hub_commands_discover_the_running_profile_by_default() {
         let command = Cli::command();
-        for name in ["prompt", "wait", "task", "autopilot"] {
+        for name in ["run", "prompt", "wait", "task", "autopilot"] {
             let subcommand = command.find_subcommand(name).unwrap();
             let hub = subcommand
                 .get_arguments()

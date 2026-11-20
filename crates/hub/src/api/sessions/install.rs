@@ -19,7 +19,7 @@ pub(super) async fn ensure_installed(st: &Shared, node: &str, agent_id: &str) ->
     if !missing(&cached) {
         return Ok(false);
     }
-    let Ok(fresh) = blazar_runtime::discover(&st.transport(node)).await else {
+    let Ok(fresh) = crate::remote_cli::inventory(&st.transport(node)).await else {
         return Ok(false);
     };
     crate::remote_cli::store_agents(st, node, &fresh).await;

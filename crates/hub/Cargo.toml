@@ -57,8 +57,12 @@ aes-gcm = "0.10.3"
 workspace = true
 
 [target.'cfg(unix)'.dependencies]
+tempfile = "3"
 nix = { version = "0.28", features = ["process", "signal"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.28", features = ["fs"] }

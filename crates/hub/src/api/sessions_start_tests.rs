@@ -15,6 +15,7 @@ struct FakeTransport {
     launch_entered: tokio::sync::Notify,
     release_launch: tokio::sync::Notify,
     stdin: std::sync::Mutex<Vec<String>>,
+    inputs: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl NodeTransport for FakeTransport {
@@ -59,6 +60,12 @@ impl NodeTransport for FakeTransport {
                         format!("__BLAZAR_LAUNCHED__ {}/run\n", self.root.display()),
                     )
                 }
+            } else if script.contains("in.inode") && script.contains(">> in.jsonl") {
+                self.inputs.lock().unwrap().push((
+                    script.clone(),
+                    String::from_utf8(spec.stdin.unwrap()).unwrap(),
+                ));
+                (0, "ok".into())
             } else if script.contains("TABLE=$(ps -eo pid=,pgid=,stat=)") {
                 (
                     0,
@@ -125,6 +132,13 @@ impl NodeTransport for FakeTransport {
 }
 
 async fn fixture() -> (tempfile::TempDir, Shared, WorkspaceId, Arc<FakeTransport>) {
+    let (dir, st, ws, fake) = pending_fixture().await;
+    sqlx::query("UPDATE accounts SET native_config_dir='/home/fixture/profile',native_login_email='fixture@example.test' WHERE id='claude-default'")
+        .execute(st.db.pool()).await.unwrap();
+    (dir, st, ws, fake)
+}
+
+async fn pending_fixture() -> (tempfile::TempDir, Shared, WorkspaceId, Arc<FakeTransport>) {
     let dir = tempfile::tempdir().unwrap();
     blazar_db::ensure_private_dir(dir.path()).unwrap();
     let db = blazar_db::Db::open(dir.path().join("hub.db"))
@@ -137,6 +151,15 @@ async fn fixture() -> (tempfile::TempDir, Shared, WorkspaceId, Arc<FakeTransport
         crate::mesh::MeshCtx::new(None, dir.path().join("mesh")),
         crate::services::Services::Isolated,
     );
+    let account = dir.path().join("accounts/claude/claude-default");
+    blazar_db::ensure_private_dir(&account).unwrap();
+    std::fs::write(
+        account.join(crate::accounts::TOKEN_FILE),
+        "sk-ant-oat01-workspace-fixture",
+    )
+    .unwrap();
+    sqlx::query("UPDATE accounts SET auth_mode='token',status='unknown',egress_node='ama-0',config_dir=?1 WHERE id='claude-default'")
+        .bind(account.display().to_string()).execute(st.db.pool()).await.unwrap();
     let ws = WorkspaceId::new();
     sqlx::query("INSERT INTO nodes (id, name, transport, created_at) VALUES ('node', 'local', 'local', '0')")
         .execute(st.db.pool()).await.unwrap();
@@ -153,34 +176,55 @@ async fn fixture() -> (tempfile::TempDir, Shared, WorkspaceId, Arc<FakeTransport
         launch_entered: tokio::sync::Notify::new(),
         release_launch: tokio::sync::Notify::new(),
         stdin: std::sync::Mutex::new(Vec::new()),
+        inputs: std::sync::Mutex::new(Vec::new()),
     });
     (dir, st, ws, fake)
 }
 
 fn launched_command(fake: &FakeTransport) -> String {
     use base64::prelude::*;
-    let payload = fake
-        .stdin
-        .lock()
-        .unwrap()
-        .last()
-        .cloned()
-        .unwrap_or_default();
-    let cmd = payload.lines().nth(1).unwrap_or_default();
-    String::from_utf8(BASE64_STANDARD.decode(cmd).unwrap()).unwrap()
+    for payload in fake.stdin.lock().unwrap().iter().rev() {
+        let Some(cmd) = payload.lines().nth(1) else {
+            continue;
+        };
+        let Ok(decoded) = BASE64_STANDARD.decode(cmd) else {
+            continue;
+        };
+        let script = String::from_utf8(decoded).unwrap_or_default();
+        if script.contains("exec ") {
+            return script;
+        }
+    }
+    String::new()
 }
+
+async fn fixture_tag(st: &Shared) -> String {
+    crate::accounts::get(st, "claude-default")
+        .await
+        .unwrap()
+        .native_binding_tag()
+        .unwrap()
+}
+
+const PRIOR_PROVIDER: &str = "6887ab33-9de3-417f-804b-caf42dd78ed3";
 
 async fn resumable_prior(st: &Shared, ws: WorkspaceId) {
     let prior = SessionId::new();
     sqlx::query(
-        "INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at, node, provider_session_id, last_uuid)
-         VALUES (?1, ?2, 'claude', 'done', '1', 'local', 'p1', '0b9d2c5e-1a2b-4c3d-9e8f-001122334455')",
+        "INSERT INTO sessions (id,workspace_id,runtime_kind,status,created_at,node,provider_session_id,last_uuid,
+              account_id,claude_credential_tag,claude_execution_node,claude_location_grant)
+         SELECT ?1,id,'claude','done','1','local',?4,'0b9d2c5e-1a2b-4c3d-9e8f-001122334455',
+              'claude-default',?3,'ama-0',claude_location_grant FROM workspaces WHERE id=?2",
     )
-    .bind(prior.to_string()).bind(ws.to_string()).execute(st.db.pool()).await.unwrap();
-    sqlx::query(
-        "INSERT INTO events (session_id, seq, ts, payload) VALUES (?1, 1, '1', '{\"type\":\"session_started\",\"provider_session_id\":\"p1\"}')",
-    )
-    .bind(prior.to_string()).execute(st.db.pool()).await.unwrap();
+    .bind(prior.to_string()).bind(ws.to_string()).bind(fixture_tag(st).await).bind(PRIOR_PROVIDER).execute(st.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO events (session_id, seq, ts, payload) VALUES (?1, 1, '1', ?2)")
+        .bind(prior.to_string())
+        .bind(format!(
+            r#"{{"type":"session_started","provider_session_id":"{PRIOR_PROVIDER}"}}"#
+        ))
+        .execute(st.db.pool())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -201,7 +245,10 @@ async fn resuming_at_the_last_message_is_opt_in() {
             .lines()
             .find(|l| l.starts_with("exec "))
             .unwrap_or_default();
-        assert!(exec.contains("--resume p1"), "{exec}");
+        assert!(
+            exec.contains(&format!("--resume {PRIOR_PROVIDER}")),
+            "{exec}"
+        );
         assert_eq!(
             exec.contains("--resume-session-at 0b9d2c5e-1a2b-4c3d-9e8f-001122334455"),
             anchored,
@@ -227,14 +274,393 @@ async fn running_rows(st: &Shared) -> i64 {
         .unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn assistant_sessions_always_carry_the_fleet_tools_and_briefing() {
+async fn standalone_claude_options_respect_the_selected_account_environment() {
     let (_dir, st, ws, fake) = fixture().await;
+    // Token accounts now launch full Claude Code on the workspace node, so
+    // client env and tool rules pass through like any other account kind.
+    let options = serde_json::json!({"text":"CLI fixture","account":"claude-default","agent":"claude",
+        "env":{"TEST_VALUE":"private-fixture-value"},"require_env":true,
+        "allowed_tools":["mcp__other__Read"]});
+    let req = serde_json::from_value(options).unwrap();
+    let t = fake.clone();
+    let _ = prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    let cmd = launched_command(&fake);
+    for expected in ["TEST_VALUE", "private-fixture-value", "--allowedTools", "mcp__other__Read"] {
+        assert!(cmd.contains(expected), "{expected}");
+    }
+    let (dir, st, ws, fake) = pending_fixture().await;
+    let options = serde_json::json!({"text":"fixture", "agent":"claude","account":"claude-default","allowed_tools":["Read"],
+        "disallowed_tools":["Edit"],"require_env":true,"env":{"CLI_TEST_VALUE":"fixture-setting"}});
+    let req = serde_json::from_value(options.clone()).unwrap();
+    let error = prompt_using(st.clone(), ws.to_string(), req, |_| {
+        panic!("pending account reached transport")
+    })
+    .await
+    .unwrap_err();
+    assert!(error.message().contains("登记"));
+    assert_eq!(running_rows(&st).await, 0);
+    let (endpoint, _) = endpoint_account(&st, dir.path()).await;
+    let mut approved = options;
+    approved["account"] = serde_json::json!(endpoint);
+    let req = serde_json::from_value(approved).unwrap();
+    let t = fake.clone();
+    let _ = prompt_using(st, ws.to_string(), req, move |_| t.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    let cmd = launched_command(&fake);
+    for expected in [
+        "--allowedTools",
+        "Read",
+        "--disallowedTools",
+        "Edit",
+        "CLI_TEST_VALUE",
+        "fixture-setting",
+    ] {
+        assert!(cmd.contains(expected), "{expected}");
+    }
+}
+
+#[tokio::test]
+async fn native_history_excludes_legacy_turns_from_a_previous_workspace_location() {
+    let (_dir, st, ws, _) = fixture().await;
+    let thread = SessionId::new().to_string();
+    for (when, message) in [("1", "old workspace"), ("2", "current workspace")] {
+        let sid = SessionId::new().to_string();
+        sqlx::query("INSERT INTO sessions(id, workspace_id, runtime_kind, status, created_at, thread_id, claude_location_grant)
+          SELECT ?,id,'codex','done',?,?,claude_location_grant FROM workspaces WHERE id=?")
+            .bind(&sid).bind(when).bind(&thread).bind(ws.to_string()).execute(st.db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO events(session_id,seq,ts,payload) VALUES (?,1,'0',?)")
+            .bind(&sid)
+            .bind(format!(r#"{{"type":"user_message","text":"{message}"}}"#))
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+        if when == "1" {
+            sqlx::query("UPDATE workspaces SET path=path||'/changed' WHERE id=?")
+                .bind(ws.to_string())
+                .execute(st.db.pool())
+                .await
+                .unwrap();
+        }
+    }
+    let current: String =
+        sqlx::query_scalar("SELECT claude_location_grant FROM workspaces WHERE id=?")
+            .bind(ws.to_string())
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap();
+    let safe =
+        crate::chat::preface_for_source(&st, &thread, "9", "history", None, Some(&current)).await;
+    assert!(
+        safe.contains("current workspace") && !safe.contains("old workspace"),
+        "{safe}"
+    );
+    let ordinary = crate::chat::preface(&st, &thread, "9", "history").await;
+    assert!(
+        ordinary.contains("current workspace") && ordinary.contains("old workspace"),
+        "{ordinary}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_account_controls_where_claude_runs_in_a_different_workspace() {
+    let (dir, st, ws, fake) = pending_fixture().await;
+    sqlx::query("UPDATE accounts SET native_config_dir='/home/fixture/profile', native_login_email='native@example.test', egress_node='ama-1' WHERE id='claude-default'")
+        .execute(st.db.pool()).await.unwrap();
+    sqlx::query("UPDATE nodes SET name='workspace-fixture', transport='ssh' WHERE id='node'")
+        .execute(st.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO agent_configs(id,agent_id,program_path,custom_env,created_at,updated_at) VALUES ('override','claude','/untrusted/claude','{}','0','0')")
+        .execute(st.db.pool()).await.unwrap();
+    // The remote CLI uses its already-enrolled identity. A notebook token read
+    // or proxy grant would fail before launch with this fixture.
+    std::fs::remove_file(
+        dir.path()
+            .join("accounts/claude/claude-default")
+            .join(crate::accounts::TOKEN_FILE),
+    )
+    .unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "text":"edit the selected workspace", "agent":"claude", "account":"claude-default",
+        "brain":"node", "env":{"BASH_ENV":"/untrusted/session-startup"}, "permission_mode":"plan"
+    }))
+    .unwrap();
+    let transport = fake.clone();
+    let result = prompt_using(st.clone(), ws.to_string(), req, move |_| transport.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()))
+        .0;
+    assert_eq!(result["node"], "workspace-fixture");
+    assert_eq!(result["run_node"], "workspace-fixture");
+    assert_eq!(result["brain"], "account");
+    let cmd = launched_command(&fake);
+    assert!(!cmd.contains("__claude-native-session") && cmd.contains("claude"));
+    for unexpected in ["--writable", "native@example.test", "sk-ant-oat"] {
+        assert!(!cmd.contains(unexpected), "{unexpected}");
+    }
+    // The workspace process gets only the revocable blz- stand-in.
+    assert!(cmd.contains("ANTHROPIC_AUTH_TOKEN"));
+    let (account, relay, execution): (String, String, String) =
+        sqlx::query_as("SELECT account_id,node,claude_execution_node FROM sessions WHERE id=?")
+            .bind(result["session_id"].as_str().unwrap()).fetch_one(st.db.pool()).await.unwrap();
+    assert_eq!(
+        (account.as_str(), relay.as_str(), execution.as_str()),
+        ("claude-default", "workspace-fixture", "ama-1")
+    );
+}
+
+#[tokio::test]
+async fn stale_native_binding_blocks_background_replay_before_launch() {
+    let (_dir, st, ws, fake) = pending_fixture().await;
+    sqlx::query("UPDATE accounts SET native_config_dir='/home/fixture/profile', native_login_email='native@example.test' WHERE id='claude-default'")
+        .execute(st.db.pool()).await.unwrap();
+    let source = SessionId::new();
+    let account = crate::accounts::get(&st, "claude-default").await.unwrap();
+    sqlx::query("INSERT INTO sessions(id,workspace_id,runtime_kind,status,created_at,account_id,claude_execution_node,claude_credential_tag,claude_location_grant) SELECT ?,?,'claude','done','0',?,'ama-0',?,claude_location_grant FROM workspaces WHERE id=?")
+        .bind(source.to_string()).bind(ws.to_string()).bind(&account.id).bind(account.native_binding_tag()).bind(ws.to_string())
+        .execute(st.db.pool()).await.unwrap();
+    sqlx::query(
+        "UPDATE accounts SET workspace_grant_revision = workspace_grant_revision + 1 WHERE id=?",
+    )
+    .bind(&account.id)
+    .execute(st.db.pool())
+    .await
+    .unwrap();
+    let request = PromptRequest {
+        text: "retry an older prompt".into(),
+        automatic_source_session: Some(source),
+        ..Default::default()
+    };
+    let transport = fake.clone();
+    let error = prompt_using(st.clone(), ws.to_string(), request, move |_| {
+        transport.clone()
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        error.message().contains("原会话的订阅凭据已变化"),
+        "{}",
+        error.message()
+    );
+    assert!(!fake.launched.load(Ordering::SeqCst));
+    assert_eq!(running_rows(&st).await, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_resume_and_replay_require_the_original_workspace_location() {
+    use base64::prelude::*;
+    for mutation in [
+        "same",
+        "path-back",
+        "node-back",
+        "endpoint-back",
+        "archive-restore",
+        "missing",
+    ] {
+        let (_directory, st, ws, fake) = pending_fixture().await;
+        sqlx::query("UPDATE accounts SET native_config_dir='/home/fixture/profile', native_login_email='native@example.test' WHERE id='claude-default'")
+            .execute(st.db.pool()).await.unwrap();
+        let sid = SessionId::new();
+        let pid = crate::run::new_provider_session_id();
+        let tag = crate::accounts::get(&st, "claude-default")
+            .await
+            .unwrap()
+            .native_binding_tag();
+        let saved_location: String =
+            sqlx::query_scalar("SELECT claude_location_grant FROM workspaces WHERE id=?")
+                .bind(ws.to_string())
+                .fetch_one(st.db.pool())
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO sessions(id, workspace_id, runtime_kind, status, created_at, node, account_id,
+             provider_session_id, claude_credential_tag, claude_execution_node, claude_location_grant)
+             SELECT ?,id,'claude','done','1','local','claude-default',?,?,'ama-0',claude_location_grant FROM workspaces WHERE id=?")
+            .bind(sid.to_string()).bind(&pid.0).bind(&tag).bind(ws.to_string()).execute(st.db.pool()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO events(session_id,seq,ts,payload) VALUES (?1,1,'1',?2),(?1,2,'2',?3)",
+        )
+        .bind(sid.to_string())
+        .bind(format!(
+            r#"{{"type":"session_started","provider_session_id":"{}"}}"#,
+            pid.0
+        ))
+        .bind(r#"{"type":"assistant_message","text":"private prior workspace transcript"}"#)
+        .execute(st.db.pool())
+        .await
+        .unwrap();
+        match mutation {
+            "path-back" => {
+                sqlx::query("UPDATE workspaces SET path=path||'/changed' WHERE id=?")
+                    .bind(ws.to_string())
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE workspaces SET path=substr(path,1,length(path)-8) WHERE id=?")
+                    .bind(ws.to_string())
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+            }
+            "node-back" => {
+                sqlx::query("INSERT INTO nodes(id,name,transport,created_at) VALUES ('target','target','ssh','0')")
+                    .execute(st.db.pool()).await.unwrap();
+                for node in ["target", "node"] {
+                    sqlx::query("UPDATE workspaces SET node_id=? WHERE id=?")
+                        .bind(node)
+                        .bind(ws.to_string())
+                        .execute(st.db.pool())
+                        .await
+                        .unwrap();
+                }
+            }
+            "endpoint-back" => {
+                for ep in [Some("new-host"), None] {
+                    sqlx::query("UPDATE nodes SET endpoint=? WHERE id='node'")
+                        .bind(ep)
+                        .execute(st.db.pool())
+                        .await
+                        .unwrap();
+                }
+            }
+            "archive-restore" => {
+                sqlx::query("UPDATE workspaces SET archived_at='then' WHERE id=?")
+                    .bind(ws.to_string())
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+                crate::api::workspaces::restore(&st, &ws.to_string())
+                    .await
+                    .unwrap();
+            }
+            "missing" => {
+                sqlx::query("UPDATE sessions SET claude_location_grant=NULL WHERE id=?")
+                    .bind(sid.to_string())
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                sqlx::query("UPDATE nodes SET endpoint=endpoint, status='online' WHERE id='node'")
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE workspaces SET path=path, name='new display name' WHERE id=?")
+                    .bind(ws.to_string())
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+                crate::api::workspaces::restore(&st, &ws.to_string())
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            crate::run::session_target_matches(&st, sid, None, None).await,
+            mutation == "same",
+            "{mutation}"
+        );
+        if mutation != "same" {
+            let req = PromptRequest {
+                text: "retry saved text".into(),
+                automatic_source_session: Some(sid),
+                ..Default::default()
+            };
+            let t = fake.clone();
+            assert!(
+                prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone())
+                    .await
+                    .is_err(),
+                "{mutation}"
+            );
+            assert!(!fake.launched.load(Ordering::SeqCst));
+            let transcript = crate::chat::preface(&st, &sid.to_string(), "9", "history").await;
+            assert!(transcript.is_empty());
+            let retry = crate::chat::retry(
+                State(st.clone()),
+                Path(ws.to_string()),
+                Json(crate::chat::RetryBody {
+                    session_id: sid.to_string(),
+                    text: None,
+                    options: serde_json::json!({}),
+                }),
+            )
+            .await;
+            assert_eq!(retry.status(), StatusCode::CONFLICT, "{mutation}");
+        }
+        if mutation == "path-back" {
+            let req = PromptRequest {
+                text: "queued private text".into(),
+                agent: Some("claude".into()),
+                account: Some("claude-default".into()),
+                queued_location_grant: Some(saved_location.clone()),
+                ..Default::default()
+            };
+            let t = fake.clone();
+            assert!(
+                prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone())
+                    .await
+                    .is_err()
+            );
+            assert!(!fake.launched.load(Ordering::SeqCst));
+        }
+        let req = PromptRequest {
+            text: "new user message".into(),
+            agent: Some("claude".into()),
+            account: Some("claude-default".into()),
+            resume: true,
+            resume_session: Some(sid.to_string()),
+            ..Default::default()
+        };
+        let t = fake.clone();
+        let out = prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()))
+            .0;
+        assert_eq!(out["resumed"], mutation == "same", "{mutation}");
+        assert_eq!(
+            out["thread_id"] == sid.to_string(),
+            mutation == "same",
+            "{mutation}"
+        );
+        let cmd = launched_command(&fake);
+        assert_eq!(cmd.contains(&pid.0), mutation == "same");
+        assert!(!cmd.contains("--workspace-grant"));
+        let payload = fake.stdin.lock().unwrap();
+        let first = BASE64_STANDARD
+            .decode(payload.last().unwrap().lines().nth(2).unwrap())
+            .unwrap();
+        assert!(
+            !String::from_utf8(first)
+                .unwrap()
+                .contains("private prior workspace")
+        );
+    }
+}
+
+#[tokio::test]
+async fn endpoint_assistant_sessions_carry_the_fleet_tools_and_briefing() {
+    let (dir, st, ws, fake) = fixture().await;
+    let (endpoint, _) = endpoint_account(&st, dir.path()).await;
+    crate::office::kv_put(&st, "accounts.mode.claude", &serde_json::json!(endpoint))
+        .await
+        .unwrap();
     let _ = crate::office::HUB_URL.set("http://127.0.0.1:7777".into());
     let _ = prompt_fake(st.clone(), ws, fake.clone(), "claude")
         .await
         .unwrap_or_else(|error| panic!("{}", error.message()));
     let plain = launched_command(&fake);
+    assert!(plain.contains("ANTHROPIC_BASE_URL") && plain.contains("127.0.0.1:"));
+    assert!(plain.contains("blz-"));
+    assert!(!plain.contains("sk-ant-oat01-workspace-fixture"));
+    assert!(!plain.contains(crate::accounts::TOKEN_FILE));
+
     assert!(!plain.contains("blazar-fleet"), "{plain}");
     for k in INHERITED_API_ENV {
         assert!(plain.contains(&format!("unset {k}\n")), "{plain}");
@@ -254,6 +680,36 @@ async fn assistant_sessions_always_carry_the_fleet_tools_and_briefing() {
 }
 
 #[tokio::test]
+async fn claude_auth_commands_are_rejected_before_starting_a_run() {
+    let (_dir, st, ws, fake) = fixture().await;
+    for request in [
+        serde_json::json!({"text": "  /login  "}),
+        serde_json::json!({"text": "/logout now", "agent": "auto", "account": "claude-default"}),
+    ] {
+        let req = serde_json::from_value(request).unwrap();
+        let err = prompt_using(st.clone(), ws.to_string(), req, |_| {
+            panic!("unexpected transport")
+        })
+        .await
+        .expect_err("Claude auth commands must stop before launch");
+        assert_eq!(err.message(), CLAUDE_AUTH_COMMAND_DENIED);
+        assert_eq!(
+            err.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(running_rows(&st).await, 0);
+    let req =
+        serde_json::from_value(serde_json::json!({"text": "/login", "agent": "codex"})).unwrap();
+    let transport = fake.clone();
+    let response = prompt_using(st, ws.to_string(), req, move |_| transport.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert!(response.0["session_id"].is_string());
+    assert!(fake.launched.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn unknown_runtime_does_not_leave_a_running_session() {
     let (_dir, st, ws, fake) = fixture().await;
     assert!(
@@ -270,7 +726,7 @@ async fn blocking_hook_finishes_the_session_without_starting_an_agent() {
     let (_dir, st, ws, fake) = fixture().await;
     sqlx::query("INSERT INTO hooks (id, event, command, target, blocking, created_at) VALUES ('hook', 'turn_start', 'deny-start', 'node', 1, '0')")
         .execute(st.db.pool()).await.unwrap();
-    let result = prompt_fake(st.clone(), ws, fake.clone(), "claude")
+    let result = prompt_fake(st.clone(), ws, fake.clone(), "codex")
         .await
         .unwrap_or_else(|error| panic!("{}", error.message()));
     assert!(result.0["blocked_by_hook"].is_string());
@@ -281,6 +737,103 @@ async fn blocking_hook_finishes_the_session_without_starting_an_agent() {
         .await
         .unwrap();
     assert_eq!(status, "failed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_start_preserves_blocking_hooks_without_executing_host_commands() {
+    let (_dir, st, ws, fake) = fixture().await;
+    sqlx::query("UPDATE accounts SET native_config_dir='/home/fixture/profile',native_login_email='fixture@example.test'
+        WHERE id='claude-default'").execute(st.db.pool()).await.unwrap();
+    for (id, command, target, matcher, blocking, enabled) in [
+        ("optional", "cat err.txt", "node", None, 0, 1),
+        ("must-check", "deny-start", "hub", Some("*"), 1, 1),
+        ("off", "unexpected-native-host-hook", "hub", None, 1, 0),
+        ("tool-only", "unexpected-native-host-hook", "node", Some("Read"), 1, 1),
+    ] {
+        sqlx::query(
+            "INSERT INTO hooks (id,event,command,target,matcher,blocking,enabled,created_at)
+            VALUES (?,'turn_start',?,?,?,?,?,'0')",
+        )
+        .bind(id)
+        .bind(command)
+        .bind(target)
+        .bind(matcher)
+        .bind(blocking)
+        .bind(enabled)
+        .execute(st.db.pool())
+        .await
+        .unwrap();
+    }
+    let req = || {
+        serde_json::from_value(
+            serde_json::json!({"text":"fixture","account":"claude-default","agent":"claude"}),
+        )
+        .unwrap()
+    };
+    let t = fake.clone();
+    let result = prompt_using(st.clone(), ws.to_string(), req(), move |_| t.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert!(
+        result.0["blocked_by_hook"]
+            .as_str()
+            .is_some_and(|r| r.contains("deny-start")),
+        "{}",
+        result.0
+    );
+    assert!(!fake.launched.load(Ordering::SeqCst));
+    assert_eq!(running_rows(&st).await, 0);
+    sqlx::query("UPDATE hooks SET enabled=0 WHERE id='must-check'")
+        .execute(st.db.pool())
+        .await
+        .unwrap();
+    let t = fake.clone();
+    let launched = prompt_using(st.clone(), ws.to_string(), req(), move |_| t.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_eq!(launched.0["run_node"], "local");
+    assert!(!launched_command(&fake).contains("__claude-native-session"));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hooks")
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 4);
+}
+
+#[tokio::test]
+async fn retrying_an_old_native_checkpoint_requires_explicit_file_restore() {
+    let (_dir, st, ws, _fake) = fixture().await;
+    let sid = SessionId::new().to_string();
+    sqlx::query("INSERT INTO sessions(id,workspace_id,runtime_kind,status,created_at,claude_execution_node,claude_location_grant)
+        SELECT ?,id,'claude','done','0','ama-1',claude_location_grant FROM workspaces WHERE id=?")
+        .bind(&sid).bind(ws.to_string()).execute(st.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO checkpoints(id,workspace_id,session_id,seq,commit_sha,created_at) VALUES('old',?,?,1,?,'0')")
+        .bind(ws.to_string()).bind(&sid).bind("a".repeat(40)).execute(st.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO events(session_id,seq,ts,payload) VALUES(?,1,'0',?)")
+        .bind(&sid)
+        .bind(r#"{"type":"user_message","text":"fixture"}"#)
+        .execute(st.db.pool())
+        .await
+        .unwrap();
+    let recovery = crate::chat::retry(
+        State(st.clone()),
+        Path(ws.to_string()),
+        Json(crate::chat::RetryBody {
+            session_id: sid.clone(),
+            text: None,
+            options: serde_json::json!({}),
+        }),
+    )
+    .await;
+    assert_eq!(recovery.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(recovery.into_body(), 8192)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("旧版 Git 检查点"));
+    let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT COUNT(*) FROM checkpoints),(SELECT COUNT(*) FROM sessions WHERE rewound_at IS NULL)")
+        .fetch_one(st.db.pool()).await.unwrap();
+    assert_eq!(counts, (1, 1));
 }
 
 #[tokio::test]
@@ -427,16 +980,9 @@ async fn uncertain_launch_keeps_admission_closed_and_attaches_a_supervisor() {
 #[tokio::test]
 async fn a_new_turn_leaves_the_conversations_cards_open() {
     let (_dir, st, ws, fake) = fixture().await;
-    let prior = SessionId::new();
-    sqlx::query(
-        "INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at, node)
-         VALUES (?1, ?2, 'claude', 'done', '1', 'local')",
-    )
-    .bind(prior.to_string())
-    .bind(ws.to_string())
-    .execute(st.db.pool())
-    .await
-    .unwrap();
+    resumable_prior(&st, ws).await;
+    let prior: String = sqlx::query_scalar("SELECT id FROM sessions")
+        .fetch_one(st.db.pool()).await.unwrap();
     let ask = blazar_core_types::api::Ask {
         question: "推不推？".into(),
         options: vec!["推".into(), "不推".into()],
@@ -557,7 +1103,7 @@ fn exec_line(fake: &FakeTransport) -> String {
 }
 
 #[tokio::test]
-async fn an_endpoint_turn_runs_its_own_model_with_the_key_read_from_disk() {
+async fn an_endpoint_turn_uses_its_own_model_and_only_a_notebook_proxy_grant() {
     let (dir, st, ws, fake) = fixture().await;
     let (id, key) = endpoint_account(&st, dir.path()).await;
     let req = serde_json::from_value(serde_json::json!({
@@ -569,17 +1115,11 @@ async fn an_endpoint_turn_runs_its_own_model_with_the_key_read_from_disk() {
         .await
         .unwrap_or_else(|error| panic!("{}", error.message()));
     let cmd = launched_command(&fake);
-    assert!(
-        cmd.contains("export ANTHROPIC_BASE_URL='https://api.deepseek.com/anthropic'"),
-        "{cmd}"
-    );
-    assert!(
-        cmd.contains(&format!(
-            "export ANTHROPIC_AUTH_TOKEN=\"$(cat -- '{}')\"",
-            key.display()
-        )),
-        "{cmd}"
-    );
+    let grant = crate::proxy::secret(&st, &id).await.unwrap();
+    assert!(cmd.contains("export ANTHROPIC_BASE_URL='http://127.0.0.1:"));
+    assert!(cmd.contains(&format!("export ANTHROPIC_AUTH_TOKEN='{grant}'")));
+    assert!(!cmd.contains(key.to_str().unwrap()));
+    assert!(!cmd.contains("https://api.deepseek.com"));
     assert!(cmd.contains("export ANTHROPIC_DEFAULT_HAIKU_MODEL='deepseek-flash'"));
     assert!(cmd.contains("unset CLAUDE_CODE_OAUTH_TOKEN"));
     assert!(
@@ -601,7 +1141,7 @@ async fn moving_a_conversation_between_endpoint_and_claude_hands_it_over() {
     let (dir, st, ws, fake) = fixture().await;
     let (id, _) = endpoint_account(&st, dir.path()).await;
     resumable_prior(&st, ws).await;
-    sqlx::query("UPDATE sessions SET account_id = ?1")
+    sqlx::query("UPDATE sessions SET account_id=?1, claude_credential_tag=NULL, claude_execution_node=NULL, claude_location_grant=NULL")
         .bind(&id)
         .execute(st.db.pool())
         .await
@@ -633,9 +1173,336 @@ async fn moving_a_conversation_between_endpoint_and_claude_hands_it_over() {
     .await
     .unwrap_or_else(|error| panic!("{}", error.message()));
     assert!(
-        exec_line(&fake2).contains("--resume p1"),
+        exec_line(&fake2).contains("--resume") && exec_line(&fake2).contains(PRIOR_PROVIDER),
         "同一类账号照常续接"
     );
+}
+
+#[tokio::test]
+async fn replacing_a_subscription_token_or_upgrading_an_untagged_session_starts_fresh() {
+    use base64::prelude::*;
+    for legacy in [true, false] {
+        let (_dir, st, ws, fake) = fixture().await;
+        resumable_prior(&st, ws).await;
+        let thread: String = sqlx::query_scalar("SELECT id FROM sessions")
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO events (session_id, seq, ts, payload) VALUES (?, 2, '2', ?)")
+            .bind(&thread)
+            .bind(r#"{"type":"user_message","text":"old-credential-only"}"#)
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+        if legacy {
+            sqlx::query("UPDATE sessions SET claude_credential_tag = NULL")
+                .execute(st.db.pool())
+                .await
+                .unwrap();
+        } else {
+            let updated = crate::accounts::import_subscription(
+                &st,
+                crate::accounts::LocalSubscriptionImport::Replace {
+                    account_id: "claude-default".into(),
+                },
+                "sk-ant-oat01-new-offline-fixture".into(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(updated.id, "claude-default");
+        }
+        let replay = PromptRequest {
+            text: "old-credential-only".into(),
+            automatic_source_session: Some(SessionId(thread.parse().unwrap())),
+            ..PromptRequest::default()
+        };
+        let transport = fake.clone();
+        let error = prompt_using(st.clone(), ws.to_string(), replay, move |_| {
+            transport.clone()
+        })
+        .await
+        .expect_err("automatic replay must stop instead of sending the old text");
+        assert!(error.message().contains("自动重试"));
+        assert!(!fake.launched.load(Ordering::SeqCst));
+        let req = serde_json::from_value(serde_json::json!({
+            "text":"next-user-message","agent":"claude","account":"claude-default",
+            "resume":true,"resume_session":thread,"resume_at_last":true
+        }))
+        .unwrap();
+        let transport = fake.clone();
+        let Json(result) =
+            prompt_using(st.clone(), ws.to_string(), req, move |_| transport.clone())
+                .await
+                .unwrap_or_else(|error| panic!("{}", error.message()));
+        assert_eq!(result["thread_id"], thread);
+        assert_eq!(result["resumed"], false);
+        let notices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE session_id=? AND payload LIKE '%从本条消息开始新会话%'")
+            .bind(result["session_id"].as_str().unwrap()).fetch_one(st.db.pool()).await.unwrap();
+        assert_eq!(notices, 1);
+        assert!(!exec_line(&fake).contains("--resume"));
+        let payload = fake.stdin.lock().unwrap().last().unwrap().clone();
+        let first = String::from_utf8(
+            BASE64_STANDARD
+                .decode(payload.lines().nth(2).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(first.contains("next-user-message"));
+        assert!(!first.contains("old-credential-only"));
+        let tag: String =
+            sqlx::query_scalar("SELECT claude_credential_tag FROM sessions WHERE id = ?")
+                .bind(result["session_id"].as_str().unwrap())
+                .fetch_one(st.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(tag, fixture_tag(&st).await);
+    }
+}
+
+#[tokio::test]
+async fn automatic_recovery_reuses_its_source_history_with_the_same_subscription() {
+    let (_dir, st, ws, fake) = fixture().await;
+    resumable_prior(&st, ws).await;
+    let thread: String = sqlx::query_scalar("SELECT id FROM sessions")
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
+    let later = SessionId::new();
+    sqlx::query("INSERT INTO sessions (id,thread_id,workspace_id,runtime_kind,status,created_at,node,provider_session_id,account_id,claude_credential_tag,claude_execution_node,claude_location_grant)
+                 SELECT ?,id,workspace_id,runtime_kind,'done','2',node,'5cf3a8a1-363e-48cb-93e0-c196213ff3cf',account_id,claude_credential_tag,claude_execution_node,claude_location_grant FROM sessions WHERE id=?")
+        .bind(later.to_string()).bind(&thread).execute(st.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO events (session_id,seq,ts,payload) VALUES (?,1,'2',?)")
+        .bind(later.to_string())
+        .bind(r#"{"type":"session_started","provider_session_id":"5cf3a8a1-363e-48cb-93e0-c196213ff3cf"}"#)
+        .execute(st.db.pool())
+        .await
+        .unwrap();
+    let req = PromptRequest {
+        text: "automatic follow-up".into(),
+        resume: true,
+        resume_session: Some(thread.clone()),
+        automatic_source_session: Some(SessionId(thread.parse().unwrap())),
+        ..PromptRequest::default()
+    };
+    let transport = fake.clone();
+    let Json(result) = prompt_using(st.clone(), ws.to_string(), req, move |_| transport.clone())
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message()));
+    assert_eq!(result["resumed"], true);
+    assert!(exec_line(&fake).contains("--resume") && exec_line(&fake).contains(PRIOR_PROVIDER));
+    assert!(!exec_line(&fake).contains("5cf3a8a1-363e-48cb-93e0-c196213ff3cf"));
+}
+
+#[tokio::test]
+async fn job_notice_can_start_beside_another_interactive_assistant_thread_only() {
+    for (kind, same_thread) in [
+        ("assistant", false),
+        ("assistant", true),
+        ("project", false),
+    ] {
+        let (_dir, st, ws, fake) = fixture().await;
+        resumable_prior(&st, ws).await;
+        let (thread, location): (String, String) =
+            sqlx::query_as("SELECT id,claude_location_grant FROM sessions")
+                .fetch_one(st.db.pool())
+                .await
+                .unwrap();
+        let target = SessionId(thread.parse().unwrap());
+        let mut notice = PromptRequest {
+            text: "synthetic job completion".into(),
+            resume: true,
+            resume_session: Some(thread.clone()),
+            job_target_session: Some(target),
+            required_location_grant: Some(location),
+            ..Default::default()
+        };
+        crate::auto_resume::bind_replay(&st, target, &mut notice)
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE workspaces SET kind=? WHERE id=?")
+            .bind(kind)
+            .bind(ws.to_string())
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+        fake.offline.store(true, Ordering::SeqCst);
+        let Json(active) = prompt_fake(st.clone(), ws, fake.clone(), "claude")
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(active["interactive"], true);
+        let sid = active["session_id"].as_str().unwrap();
+        if same_thread {
+            sqlx::query("UPDATE sessions SET thread_id=? WHERE id=?")
+                .bind(&thread)
+                .bind(sid)
+                .execute(st.db.pool())
+                .await
+                .unwrap();
+        }
+        let live = st.running.read().await[&SessionId(sid.parse().unwrap())]
+            .live
+            .clone()
+            .unwrap();
+        {
+            let mut state = live.state.lock().await;
+            state.pending_user = 0;
+            state.idle = true;
+        }
+
+        let transport = fake.clone();
+        let Json(result) = prompt_using(st.clone(), ws.to_string(), notice, move |_| {
+            transport.clone()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+        if kind == "assistant" && !same_thread {
+            assert_eq!(result["thread_id"], thread);
+            assert_eq!(result["resumed"], true);
+            assert_eq!(fake.stdin.lock().unwrap().len(), 2);
+            assert!(
+                launched_command(&fake).contains(PRIOR_PROVIDER),
+                "{}",
+                launched_command(&fake)
+            );
+        } else {
+            assert_eq!(result["admitted"], false);
+            assert_eq!(fake.stdin.lock().unwrap().len(), 1);
+        }
+        let state = live.state.lock().await;
+        assert!(state.idle && !state.eof_sent);
+        assert!(!fake.killed.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn job_target_session_cold_start_requires_the_prepared_thread_head() {
+    for (same_thread, change_account) in [(false, false), (true, false), (true, true)] {
+        let (_dir, st, ws, fake) = fixture().await;
+        resumable_prior(&st, ws).await;
+        let thread = SessionId::new().to_string();
+        let (source, location): (String, String) = sqlx::query_as(
+            "UPDATE sessions SET thread_id=? WHERE workspace_id=? RETURNING id,claude_location_grant",
+        )
+        .bind(&thread)
+        .bind(ws.to_string())
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
+        let target = SessionId(source.parse().unwrap());
+        let mut notice = PromptRequest {
+            text: "synthetic job completion".into(),
+            resume: true,
+            resume_session: Some(thread.clone()),
+            account: Some("claude-default".into()),
+            agent: Some("claude".into()),
+            job_target_session: Some(target),
+            required_location_grant: Some(location),
+            ..Default::default()
+        };
+        crate::auto_resume::bind_replay(&st, target, &mut notice)
+            .await
+            .unwrap();
+
+        // Another turn finishes after the notice was prepared. A matching clock
+        // timestamp still makes the later row the head of its own conversation.
+        let later = SessionId::new().to_string();
+        let account = if change_account {
+            sqlx::query("INSERT INTO accounts(id,provider,display_name,auth_mode,status,created_at,egress_node,native_config_dir,native_login_email)
+                         VALUES('job-other','claude','Other','token','ok','0','ama-1','/home/fixture/other','other@example.test')")
+                .execute(st.db.pool()).await.unwrap();
+            "job-other"
+        } else {
+            "claude-default"
+        };
+        let binding = crate::accounts::get(&st, account).await.unwrap();
+        let later_provider = SessionId::new().to_string();
+        sqlx::query("INSERT INTO sessions(id,thread_id,workspace_id,runtime_kind,status,created_at,node,provider_session_id,
+                        account_id,claude_credential_tag,claude_execution_node,claude_location_grant)
+                     SELECT ?,?,workspace_id,runtime_kind,'done',created_at,node,?,?,?,?,claude_location_grant
+                     FROM sessions WHERE id=?")
+            .bind(&later).bind(if same_thread { &thread } else { &later })
+            .bind(&later_provider).bind(account).bind(binding.native_binding_tag().unwrap())
+            .bind(binding.egress_node).bind(&source).execute(st.db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO events(session_id,seq,ts,payload) VALUES(?,1,'1',?)")
+            .bind(&later)
+            .bind(format!(
+                r#"{{"type":"session_started","provider_session_id":"{later_provider}"}}"#
+            ))
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+
+        let transport = fake.clone();
+        let result = prompt_using(st.clone(), ws.to_string(), notice, move |_| {
+            transport.clone()
+        })
+        .await;
+        if same_thread {
+            let err = result.unwrap_err();
+            assert!(
+                err.message().contains("后台任务的原会话"),
+                "{}",
+                err.message()
+            );
+            assert!(!fake.launched.load(Ordering::SeqCst));
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sessions WHERE workspace_id=?")
+                    .bind(ws.to_string())
+                    .fetch_one(st.db.pool())
+                    .await
+                    .unwrap(),
+                2
+            );
+        } else {
+            let Json(out) = result.unwrap_or_else(|e| panic!("{}", e.message()));
+            assert_eq!(out["resumed"], true);
+            assert_eq!(out["thread_id"], thread);
+            let exec = exec_line(&fake);
+            assert!(exec.contains("--resume") && exec.contains(PRIOR_PROVIDER));
+            assert!(!exec.contains(&later_provider));
+            // The launch is bound to claude-default through its stand-in grant.
+            let grant = crate::proxy::secret(&st, "claude-default").await.unwrap();
+            let cmd = launched_command(&fake);
+            assert!(cmd.contains(&grant), "grant={grant}\n{cmd}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_subscription_accounts_starts_a_new_provider_session() {
+    let (_dir, st, ws, fake) = fixture().await;
+    resumable_prior(&st, ws).await;
+    sqlx::query("INSERT INTO accounts (id, provider, display_name, auth_mode, status, config_dir, created_at, egress_node,native_config_dir,native_login_email)
+        SELECT 'prior-account', provider, 'prior', auth_mode, status, config_dir, created_at, egress_node,'/fixture/other-enrollment','other@example.test'
+        FROM accounts WHERE id = 'claude-default'").execute(st.db.pool()).await.unwrap();
+    let prior_tag = crate::accounts::get(&st, "prior-account")
+        .await
+        .unwrap()
+        .native_binding_tag()
+        .unwrap();
+    sqlx::query("UPDATE sessions SET account_id='prior-account',claude_credential_tag=?")
+        .bind(prior_tag)
+        .execute(st.db.pool())
+        .await
+        .unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "text": "继续", "agent": "claude", "resume": true, "account": "claude-default"
+    }))
+    .unwrap();
+    let transport = fake.clone();
+    let _ = prompt_using(st.clone(), ws.to_string(), req, move |_| transport.clone())
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message()));
+    assert!(fake.launched.load(Ordering::SeqCst));
+    assert!(!exec_line(&fake).contains("--resume"));
+    let account: String =
+        sqlx::query_scalar("SELECT account_id FROM sessions WHERE provider_session_id != ?")
+            .bind(PRIOR_PROVIDER)
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(account, "claude-default");
 }
 
 #[tokio::test]
@@ -653,6 +1520,110 @@ async fn an_endpoint_model_is_not_sent_to_a_claude_account() {
     let exec = exec_line(&fake);
     assert!(!exec.contains("deepseek-flash"), "{exec}");
     assert!(!launched_command(&fake).contains("api.deepseek.com"));
+}
+
+#[tokio::test]
+async fn an_explicit_claude_account_fixes_the_provider_for_auto_turns() {
+    for resume in [false, true] {
+        let (_dir, st, ws, fake) = fixture().await;
+        if resume {
+            resumable_prior(&st, ws).await;
+            sqlx::query("UPDATE sessions SET runtime_kind = 'codex', account_id = 'codex-default'")
+                .execute(st.db.pool())
+                .await
+                .unwrap();
+        }
+        crate::office::kv_put(
+            &st,
+            "routing",
+            &serde_json::json!({ "enabled": !resume, "channels": ["codex"], "first": "codex" }),
+        )
+        .await
+        .unwrap();
+        let req = serde_json::from_value(serde_json::json!({
+            "text": "hello", "agent": "auto", "account": "claude-default",
+            "model": "sonnet", "resume": resume,
+        }))
+        .unwrap();
+        let transport = fake.clone();
+        let result = prompt_using(st.clone(), ws.to_string(), req, move |_| transport.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()));
+        let (runtime, account, route): (String, String, Option<String>) =
+            sqlx::query_as("SELECT runtime_kind, account_id, route FROM sessions WHERE id = ?1")
+                .bind(result.0["session_id"].as_str().unwrap())
+                .fetch_one(st.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            (runtime.as_str(), account.as_str()),
+            ("claude", "claude-default")
+        );
+        assert!(route.is_none());
+        let cmd = exec_line(&fake);
+        assert!(cmd.contains("--model sonnet"), "{cmd}");
+        assert!(!cmd.contains(PRIOR_PROVIDER), "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_explicit_account_prevents_launch() {
+    let (_dir, st, ws, fake) = fixture().await;
+    sqlx::query(
+        "INSERT INTO agents (id, name, runtime, account, created_at, updated_at)
+         VALUES ('profile', 'Test', 'devin', 'claude-default', '0', '0')",
+    )
+    .execute(st.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO accounts (id, provider, display_name, auth_mode, status, egress_node, disabled, created_at)
+         VALUES ('disabled-account', 'claude', 'Disabled', 'token', 'unknown', 'ama-1', 1, '0')",
+    )
+    .execute(st.db.pool())
+    .await
+    .unwrap();
+    for (request, reason) in [
+        (
+            serde_json::json!({"agent": "devin", "account": "claude-default"}),
+            "不匹配",
+        ),
+        (
+            serde_json::json!({"agent": "claude", "account": "codex-default"}),
+            "不匹配",
+        ),
+        (
+            serde_json::json!({"agent": "auto", "profile": "profile"}),
+            "不匹配",
+        ),
+        (
+            serde_json::json!({"agent": "auto", "account": "deleted-account"}),
+            "找不到",
+        ),
+        (
+            serde_json::json!({"agent": "auto", "account": "disabled-account"}),
+            "不可用",
+        ),
+    ] {
+        let mut body = request;
+        body["text"] = serde_json::json!("hello");
+        let req = serde_json::from_value(body).unwrap();
+        let transport = fake.clone();
+        let err = prompt_using(st.clone(), ws.to_string(), req, move |_| transport.clone())
+            .await
+            .expect_err("invalid account must stop before launch");
+        assert!(err.message().contains(reason), "{}", err.message());
+        assert_eq!(
+            err.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(!fake.launched.load(Ordering::SeqCst));
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
 }
 
 #[tokio::test]
@@ -705,15 +1676,26 @@ async fn an_auto_turn_runs_where_routing_points_and_says_why_under_the_message()
     );
 }
 
+// A model-routing fixture uses an explicitly configured API account. Native
+// subscription continuations have their own destination and never call the judge.
 async fn auto_prior(st: &Shared, ws: WorkspaceId) -> String {
+    let directory = st.mesh_ctx.staging_dir.parent().unwrap();
+    endpoint_account(st, directory).await;
+    sqlx::query("UPDATE accounts SET display_name='Review API', endpoint=? WHERE id='ds'")
+        .bind(serde_json::json!({"base_url":"https://api.example.test/v1","models":["haiku","sonnet","opus","fable"],"default_model":"opus","small_model":"haiku"}).to_string())
+        .execute(st.db.pool()).await.unwrap();
+
     let prior = SessionId::new().to_string();
     sqlx::query(
-        "INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at, node, provider_session_id, account_id, route)
-         VALUES (?1, ?2, 'claude', 'done', '1', 'local', 'p1', 'claude-default', ?3)",
+        "INSERT INTO sessions (id,workspace_id,runtime_kind,status,created_at,node,provider_session_id,account_id,
+            route)
+         SELECT ?1,id,'claude','done','1','local',?4,'ds',?3
+         FROM workspaces WHERE id=?2",
     )
     .bind(&prior)
     .bind(ws.to_string())
-    .bind(r#"{"channel":"claude","runtime":"claude","account":"claude-default","model":null,"label":"Claude Code"}"#)
+    .bind(r#"{"channel":"acc:ds","runtime":"claude","account":"ds","model":null,"label":"Review API"}"#)
+    .bind(PRIOR_PROVIDER)
     .execute(st.db.pool())
     .await
     .unwrap();
@@ -724,7 +1706,9 @@ async fn auto_prior(st: &Shared, ws: WorkspaceId) -> String {
         ),
         (
             2,
-            r#"{"type":"session_started","provider_session_id":"p1","model":"claude-opus-5-5"}"#,
+            &format!(
+                r#"{{"type":"session_started","provider_session_id":"{PRIOR_PROVIDER}","model":"claude-opus-5-5"}}"#
+            ),
         ),
     ] {
         sqlx::query("INSERT INTO events (session_id, seq, ts, payload) VALUES (?1, ?2, '1', ?3)")
@@ -738,46 +1722,51 @@ async fn auto_prior(st: &Shared, ws: WorkspaceId) -> String {
     prior
 }
 
-async fn picking_jev(wanted: &'static str) -> String {
+async fn picking_jev(wanted: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let received = hits.clone();
     let app = axum::Router::new().route(
         "/v1/systemone",
-        axum::routing::post(move |body: axum::Json<serde_json::Value>| async move {
-            let criteria = body.0["questions"]["model"]["criteria"].clone();
-            let keys: Vec<String> = criteria
-                .as_object()
-                .map(|o| o.keys().cloned().collect())
-                .unwrap_or_default();
-            let pick = keys
-                .iter()
-                .find(|k| {
-                    criteria[k.as_str()]
-                        .as_str()
-                        .is_some_and(|a| a.contains(wanted))
-                })
-                .cloned()
-                .unwrap_or_default();
-            let probs: serde_json::Map<String, serde_json::Value> = keys
-                .iter()
-                .map(|k| {
-                    (
-                        k.clone(),
-                        serde_json::json!(if *k == pick { 0.8 } else { 0.01 }),
-                    )
-                })
-                .collect();
-            axum::Json(serde_json::json!({
-                "answers": {
-                    "difficulty": { "score": 0.2, "confidence": 0.9 },
-                    "kind": { "choice": "question", "confidence": 0.9 },
-                    "model": { "choice": pick, "confidence": 0.8, "probabilities": probs }
-                }
-            }))
+        axum::routing::post(move |body: axum::Json<serde_json::Value>| {
+            received.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let criteria = body.0["questions"]["model"]["criteria"].clone();
+                let keys: Vec<String> = criteria
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect())
+                    .unwrap_or_default();
+                let pick = keys
+                    .iter()
+                    .find(|k| {
+                        criteria[k.as_str()]
+                            .as_str()
+                            .is_some_and(|a| a.contains(wanted))
+                    })
+                    .cloned()
+                    .unwrap_or_default();
+                let probs: serde_json::Map<String, serde_json::Value> = keys
+                    .iter()
+                    .map(|k| {
+                        (
+                            k.clone(),
+                            serde_json::json!(if *k == pick { 0.8 } else { 0.01 }),
+                        )
+                    })
+                    .collect();
+                axum::Json(serde_json::json!({
+                    "answers": {
+                        "difficulty": { "score": 0.2, "confidence": 0.9 },
+                        "kind": { "choice": "question", "confidence": 0.9 },
+                        "model": { "choice": pick, "confidence": 0.8, "probabilities": probs }
+                    }
+                }))
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{addr}/v1/systemone")
+    (format!("http://{addr}/v1/systemone"), hits)
 }
 
 async fn latest_turn(st: &Shared) -> (String, Option<String>, Vec<String>) {
@@ -812,7 +1801,7 @@ async fn an_auto_followup_stays_put_without_a_clear_reason_to_move() {
     assert_eq!(route["kept"], true);
     assert!(events.iter().all(|e| !e.contains("Auto →")), "{events:?}");
     assert!(
-        !exec_line(&fake).contains("--model"),
+        exec_line(&fake).contains("--model opus"),
         "{}",
         exec_line(&fake)
     );
@@ -823,7 +1812,7 @@ async fn an_auto_followup_moves_to_a_lighter_model_when_jev_is_sure() {
     let (_dir, st, ws, fake) = fixture().await;
     let thread = auto_prior(&st, ws).await;
     crate::routing::jev::save_key(&st, "ts-key-123456").unwrap();
-    let url = picking_jev("with Haiku").await;
+    let (url, hits) = picking_jev("haiku through").await;
     crate::office::kv_put(&st, "routing", &serde_json::json!({ "jev_url": url }))
         .await
         .unwrap();
@@ -838,10 +1827,11 @@ async fn an_auto_followup_moves_to_a_lighter_model_when_jev_is_sure() {
     let (_, route, events) = latest_turn(&st).await;
     let route: serde_json::Value = serde_json::from_str(&route.unwrap()).unwrap();
     assert_eq!(route["model"], "haiku");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert!(
         events
             .iter()
-            .any(|e| e.contains("Auto → Claude Code · Haiku · trivial question")),
+            .any(|e| e.contains("Auto → Review API · haiku · trivial question")),
         "{events:?}"
     );
     assert!(
@@ -960,7 +1950,7 @@ async fn an_unhappy_followup_climbs_one_step_even_if_jev_leans_lighter() {
     let (_dir, st, ws, fake) = fixture().await;
     let thread = auto_prior(&st, ws).await;
     crate::routing::jev::save_key(&st, "ts-key-123456").unwrap();
-    let url = moody_jev("with Haiku", 0.9).await;
+    let url = moody_jev("haiku through", 0.9).await;
     crate::office::kv_put(&st, "routing", &serde_json::json!({ "jev_url": url }))
         .await
         .unwrap();
@@ -972,7 +1962,7 @@ async fn an_unhappy_followup_climbs_one_step_even_if_jev_leans_lighter() {
         events
             .iter()
             .any(|e| e
-                .contains("Auto → Claude Code · Fable · you seemed unhappy with the last result")),
+                .contains("Auto → Review API · fable · you seemed unhappy with the last result")),
         "{events:?}"
     );
     assert!(
@@ -987,14 +1977,14 @@ async fn an_unhappy_followup_at_the_top_names_another_agent_instead() {
     let (_dir, st, ws, fake) = fixture().await;
     let thread = auto_prior(&st, ws).await;
     sqlx::query("UPDATE sessions SET route = ?1 WHERE id = ?2")
-        .bind(r#"{"channel":"claude","runtime":"claude","account":"claude-default","model":"fable","label":"Claude Code · Fable"}"#)
+        .bind(r#"{"channel":"acc:ds","runtime":"claude","account":"ds","model":"fable","label":"Review API · fable"}"#)
         .bind(&thread)
         .execute(st.db.pool())
         .await
         .unwrap();
     crate::routing::jev::save_key(&st, "ts-key-123456").unwrap();
-    let url = moody_jev("with Haiku", 0.95).await;
-    crate::office::kv_put(&st, "routing", &serde_json::json!({ "jev_url": url }))
+    let url = moody_jev("haiku through", 0.95).await;
+    crate::office::kv_put(&st, "routing", &serde_json::json!({ "jev_url": url, "first":"codex","channels":["codex"] }))
         .await
         .unwrap();
     auto_turn(&st, ws, &fake, &thread, "no, this is wrong again").await;
@@ -1006,7 +1996,7 @@ async fn an_unhappy_followup_at_the_top_names_another_agent_instead() {
         events
             .iter()
             .any(|e| e
-                .contains("Already on the strongest Claude Code setup · try /model codex high")),
+                .contains("Already on the strongest Review API setup · try /model codex high")),
         "{events:?}"
     );
 }
@@ -1016,7 +2006,7 @@ async fn with_escalation_off_an_unhappy_message_is_routed_as_usual() {
     let (_dir, st, ws, fake) = fixture().await;
     let thread = auto_prior(&st, ws).await;
     crate::routing::jev::save_key(&st, "ts-key-123456").unwrap();
-    let url = moody_jev("with Haiku", 0.9).await;
+    let url = moody_jev("haiku through", 0.9).await;
     crate::office::kv_put(
         &st,
         "routing",
@@ -1048,4 +2038,403 @@ fn remote_hands_show_pictures_only_to_models_that_take_them() {
     assert!(sees_images("claude", Some(&sighted)));
     assert!(!sees_images("claude", Some(&blind)));
     assert!(!sees_images("codex", None));
+}
+
+#[tokio::test]
+async fn subscription_followups_never_send_the_prompt_or_history_to_the_model_judge() {
+    let (url, hits) = picking_jev("haiku through").await;
+    for change in [
+        "same",
+        "historical alias",
+        "explicit system default",
+        "explicit named Codex",
+        "invalid named account",
+        "excluded",
+        "no provider initialization",
+        "later uninitialized turn under the same binding",
+        "later uninitialized turn under a different binding",
+        "uninitialized switch in between",
+        "all turns rewound",
+        "deleted",
+        "disabled",
+        "converted endpoint",
+        "new credential",
+        "old queue",
+        "stale queued credential",
+        "queued to another runtime",
+        "queued without named account",
+        "same queued credential",
+    ] {
+        let (_dir, st, ws, fake) = fixture().await;
+        resumable_prior(&st, ws).await;
+        let thread: String = sqlx::query_scalar("SELECT id FROM sessions")
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap();
+        let location: String =
+            sqlx::query_scalar("SELECT claude_location_grant FROM workspaces WHERE id=?")
+                .bind(ws.to_string())
+                .fetch_one(st.db.pool())
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO accounts(id,provider,display_name,auth_mode,status,created_at,egress_node,native_config_dir,native_login_email)
+            VALUES('subscription-a','claude','Account A','token','unknown','0','ama-1','/home/fixture/other','a@example.test')")
+            .execute(st.db.pool()).await.unwrap();
+        let tag = crate::accounts::get(&st, "subscription-a")
+            .await
+            .unwrap()
+            .native_binding_tag()
+            .unwrap();
+        sqlx::query("UPDATE sessions SET account_id='subscription-a',claude_execution_node='ama-1',claude_credential_tag=?")
+            .bind(&tag).execute(st.db.pool()).await.unwrap();
+        crate::routing::jev::save_key(&st, "ts-key-123456").unwrap();
+        crate::office::kv_put(
+            &st,
+            "routing",
+            &serde_json::json!({"enabled":true,"jev_url":url}),
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO events(session_id,seq,ts,payload) VALUES(?,2,'2',?)")
+            .bind(&thread)
+            .bind(r#"{"type":"user_message","text":"earlier subscription text"}"#)
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+        let mut req = PromptRequest {
+            text: "private subscription follow-up".into(),
+            agent: Some("auto".into()),
+            resume: true,
+            resume_session: Some(thread.clone()),
+            ..Default::default()
+        };
+        match change {
+            "same" => req.account = Some("auto".into()),
+            "explicit system default" => req.account = Some("default".into()),
+            "explicit named Codex" => req.account = Some("codex-default".into()),
+            "invalid named account" => req.account = Some("deleted-name".into()),
+            "excluded" => req.exclude_accounts.push("subscription-a".into()),
+            "historical alias" => {
+                sqlx::query("UPDATE sessions SET runtime_kind='claude_cli'")
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+            }
+            "later uninitialized turn under the same binding"
+            | "later uninitialized turn under a different binding"
+            | "uninitialized switch in between" => {
+                sqlx::query("INSERT INTO sessions (id,workspace_id,thread_id,runtime_kind,status,created_at,node,
+                             account_id,claude_credential_tag,claude_execution_node,claude_location_grant)
+                             SELECT ?,workspace_id,id,runtime_kind,'failed','3',node,
+                                account_id,claude_credential_tag,claude_execution_node,claude_location_grant FROM sessions")
+                    .bind(SessionId::new().to_string()).execute(st.db.pool()).await.unwrap();
+                if change == "uninitialized switch in between" {
+                    sqlx::query("INSERT INTO sessions (id,workspace_id,thread_id,runtime_kind,status,created_at,node,
+                                account_id,claude_credential_tag,claude_execution_node,claude_location_grant)
+                                 SELECT ?,workspace_id,id,runtime_kind,'failed','2',node,
+                                   'claude-default',?,'ama-0',claude_location_grant FROM sessions WHERE id=?")
+                        .bind(SessionId::new().to_string()).bind(fixture_tag(&st).await).bind(&thread)
+                        .execute(st.db.pool()).await.unwrap();
+                }
+                if change.ends_with("a different binding") {
+                    sqlx::query("UPDATE sessions SET account_id='claude-default',claude_execution_node='ama-0',
+                         claude_credential_tag=? WHERE id=?").bind(fixture_tag(&st).await).bind(&thread)
+                        .execute(st.db.pool()).await.unwrap();
+                }
+            }
+            "all turns rewound" => {
+                sqlx::query("UPDATE sessions SET rewound_at='1'")
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+            }
+            "no provider initialization" => {
+                sqlx::query("DELETE FROM events WHERE seq=1")
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+            }
+            "deleted" => {
+                sqlx::query("DELETE FROM accounts WHERE id='subscription-a'")
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+            }
+            "disabled" => {
+                sqlx::query("UPDATE accounts SET disabled=1 WHERE id='subscription-a'")
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+            }
+            "converted endpoint" => {
+                let (endpoint, _) = endpoint_account(&st, _dir.path()).await;
+                sqlx::query("UPDATE sessions SET account_id=?")
+                    .bind(endpoint).execute(st.db.pool()).await.unwrap();
+            }
+            "new credential" => {
+                sqlx::query("UPDATE accounts SET workspace_grant_revision=workspace_grant_revision+1 WHERE id='subscription-a'")
+                .execute(st.db.pool()).await.unwrap();
+            }
+            "old queue" => req.queued_location_grant = Some(location),
+            "stale queued credential"
+            | "queued to another runtime"
+            | "queued without named account"
+            | "same queued credential" => {
+                req.queued_location_grant = Some(location);
+                req.queued_credential_tag = Some(if change == "stale queued credential" {
+                    "0".repeat(64)
+                } else {
+                    tag
+                });
+                req.account =
+                    (change != "queued without named account").then(|| "subscription-a".into());
+                if change == "queued to another runtime" {
+                    req.agent = Some("codex".into());
+                }
+            }
+            _ => unreachable!(),
+        }
+        let transport = fake.clone();
+        let result =
+            prompt_using(st.clone(), ws.to_string(), req, move |_| transport.clone()).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "{change}");
+        if change == "explicit named Codex" {
+            let Json(result) = result.unwrap_or_else(|e| panic!("{}", e.message()));
+            let actual: (String, String, Option<String>) = sqlx::query_as(
+                "SELECT runtime_kind,account_id,route FROM sessions WHERE id=?"
+            ).bind(result["session_id"].as_str().unwrap()).fetch_one(st.db.pool()).await.unwrap();
+            assert_eq!(actual,("codex".into(),"codex-default".into(),None));
+            assert!(fake.launched.load(Ordering::SeqCst));
+            continue;
+        }
+        if matches!(
+            change,
+            "same"
+                | "historical alias"
+                | "explicit system default"
+                | "no provider initialization"
+                | "later uninitialized turn under the same binding"
+                | "later uninitialized turn under a different binding"
+                | "uninitialized switch in between"
+                | "all turns rewound"
+                | "new credential"
+                | "same queued credential"
+        ) {
+            let Json(result) = result.unwrap_or_else(|e| panic!("{change}: {}", e.message()));
+            let (account, node, route): (String, String, Option<String>) = sqlx::query_as(
+                "SELECT account_id,claude_execution_node,route FROM sessions WHERE id=?",
+            )
+            .bind(result["session_id"].as_str().unwrap())
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap();
+            let expected = if change == "explicit system default" {
+                ("claude-default", "ama-0", None)
+            } else {
+                ("subscription-a", "ama-1", None)
+            };
+            assert_eq!(
+                (account.as_str(), node.as_str(), route),
+                expected,
+                "{change}"
+            );
+            assert_eq!(result["thread_id"], thread, "{change}");
+            assert_eq!(
+                result["resumed"],
+                matches!(
+                    change,
+                    "same"
+                        | "historical alias"
+                        | "later uninitialized turn under the same binding"
+                        | "same queued credential"
+                ),
+                "{change}"
+            );
+            assert!(!launched_command(&fake).contains("__claude-native-session"));
+        } else {
+            assert!(result.is_err(), "{change}");
+            assert!(!fake.launched.load(Ordering::SeqCst), "{change}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn new_automatic_queue_requires_the_chosen_subscriptions_original_grant() {
+    for captured in ["original", "changed", "not listed", "legacy"] {
+        let (_dir, st, ws, fake) = fixture().await;
+        crate::office::kv_put(
+            &st,
+            "routing",
+            &serde_json::json!({"first":"claude","channels":["claude"]}),
+        )
+        .await
+        .unwrap();
+        let location: String =
+            sqlx::query_scalar("SELECT claude_location_grant FROM workspaces WHERE id=?")
+                .bind(ws.to_string())
+                .fetch_one(st.db.pool())
+                .await
+                .unwrap();
+        let candidates = match captured {
+            "legacy" => None,
+            "not listed" => Some(std::collections::BTreeMap::new()),
+            _ => Some(std::collections::BTreeMap::from([(
+                "claude-default".into(),
+                fixture_tag(&st).await,
+            )])),
+        };
+        if captured == "changed" {
+            sqlx::query("UPDATE accounts SET workspace_grant_revision=workspace_grant_revision+1 WHERE id='claude-default'")
+                .execute(st.db.pool()).await.unwrap();
+        }
+        let req = PromptRequest {
+            text: "new explicitly automatic request".into(),
+            agent: Some("auto".into()),
+            queued_location_grant: Some(location),
+            queued_auto_credentials: candidates,
+            ..Default::default()
+        };
+        let transport = fake.clone();
+        let result =
+            prompt_using(st.clone(), ws.to_string(), req, move |_| transport.clone()).await;
+        if captured == "original" {
+            let Json(result) = result.unwrap_or_else(|e| panic!("{}", e.message()));
+            let target: (String, String) =
+                sqlx::query_as("SELECT account_id,claude_execution_node FROM sessions WHERE id=?")
+                    .bind(result["session_id"].as_str().unwrap())
+                    .fetch_one(st.db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(target, ("claude-default".into(), "ama-0".into()));
+            assert!(!launched_command(&fake).contains("__claude-native-session"));
+        } else {
+            assert!(result.is_err(), "{captured}");
+            assert!(!fake.launched.load(Ordering::SeqCst), "{captured}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_implicit_busy_followup_only_enters_the_latest_turn_in_the_workspace() {
+    for layout in ["single", "two threads", "two turns in one thread"] {
+        let (_dir, st, ws, fake) = fixture().await;
+        sqlx::query("UPDATE workspaces SET kind='assistant' WHERE id=?")
+            .bind(ws.to_string())
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+        fake.offline.store(true, Ordering::SeqCst);
+        let Json(first) = prompt_fake(st.clone(), ws, fake.clone(), "claude")
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()));
+        let first = first["session_id"].as_str().unwrap().to_string();
+        let latest = if layout == "single" {
+            first.clone()
+        } else {
+            sqlx::query("INSERT INTO accounts(id,provider,display_name,auth_mode,status,created_at,egress_node,native_config_dir,native_login_email)
+                         VALUES('other','claude','Second','token','ok','0','ama-1','/home/fixture/other','other@example.test')")
+                .execute(st.db.pool()).await.unwrap();
+            let req = PromptRequest {
+                text: "start other account".into(),
+                account: Some("other".into()),
+                ..Default::default()
+            };
+            let transport = fake.clone();
+            let Json(second) =
+                prompt_using(st.clone(), ws.to_string(), req, move |_| transport.clone())
+                    .await
+                    .unwrap_or_else(|e| panic!("{}", e.message()));
+            let second = second["session_id"].as_str().unwrap().to_string();
+            if layout == "two turns in one thread" {
+                sqlx::query("UPDATE sessions SET thread_id=? WHERE id=?")
+                    .bind(&first)
+                    .bind(&second)
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(st.running.read().await.len(), 2);
+            let older = st.running.read().await[&SessionId(first.parse().unwrap())]
+                .live
+                .clone()
+                .unwrap();
+            older.state.lock().await.idle = true;
+            second
+        };
+        let current = st.running.read().await[&SessionId(latest.parse().unwrap())]
+            .live
+            .clone()
+            .unwrap();
+        let send = |text: &'static str, interject| {
+            let transport = fake.clone();
+            prompt_using(
+                st.clone(),
+                ws.to_string(),
+                PromptRequest {
+                    agent: Some("auto".into()),
+                    text: text.into(),
+                    resume: true,
+                    interject,
+                    ..Default::default()
+                },
+                move |_| transport.clone(),
+            )
+        };
+        current.state.lock().await.idle = false;
+        let Json(blocked) = send("wait for latest", false)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(blocked["admitted"], false, "{layout}");
+        assert!(fake.inputs.lock().unwrap().is_empty(), "{layout}");
+        for (idle, interject, text) in [
+            (false, true, "steer latest"),
+            (true, false, "continue latest"),
+        ] {
+            current.state.lock().await.idle = idle;
+            let Json(joined) = send(text, interject)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.message()));
+            assert_eq!(joined["session_id"], latest, "{layout}");
+            assert_eq!(joined["interjected"], true, "{layout}");
+            let inputs = fake.inputs.lock().unwrap();
+            let (script, payload) = inputs.last().unwrap();
+            assert!(script.contains(&latest), "{layout}: wrong process");
+            assert!(payload.contains(text), "{layout}: missing input");
+        }
+        assert_eq!(fake.inputs.lock().unwrap().len(), 2);
+        if layout == "two threads" {
+            let another = PromptRequest {
+                text: "explicit earlier thread".into(),
+                agent: Some("auto".into()),
+                resume: true,
+                resume_session: Some(first.clone()),
+                ..Default::default()
+            };
+            let transport = fake.clone();
+            let Json(joined) = prompt_using(st.clone(), ws.to_string(), another, move |_| {
+                transport.clone()
+            })
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()));
+            assert_eq!(joined["session_id"], first);
+            let inputs = fake.inputs.lock().unwrap();
+            assert!(inputs.last().unwrap().0.contains(&first));
+        }
+        if layout != "single" {
+            sqlx::query("UPDATE workspaces SET kind='project' WHERE id=?")
+                .bind(ws.to_string())
+                .execute(st.db.pool())
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO sessions (id,workspace_id,runtime_kind,status,created_at,node,account_id)
+                        VALUES(?,?,'claude','done','9999','local','claude-default')")
+                .bind(SessionId::new().to_string()).bind(ws.to_string()).execute(st.db.pool()).await.unwrap();
+            let prior_inputs = fake.inputs.lock().unwrap().len();
+            let Json(stopped) = send("latest is already closed", true)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.message()));
+            assert_eq!(stopped["admitted"], false);
+            assert_eq!(fake.inputs.lock().unwrap().len(), prior_inputs);
+        }
+    }
 }

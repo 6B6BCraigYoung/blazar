@@ -11,6 +11,7 @@ mod media;
 mod mini;
 mod preview_panel;
 mod term_panel;
+mod test_task;
 mod tree;
 
 use std::collections::HashSet;
@@ -102,6 +103,7 @@ fn Workspace(id: String) -> impl IntoView {
         });
     }
     let props = RwSignal::new(false);
+    let test_open = RwSignal::new(false);
     let kids_open = children_open(&id);
     provide_context(ChildrenOpen(kids_open));
 
@@ -330,6 +332,8 @@ fn Workspace(id: String) -> impl IntoView {
     });
     let chat_id = id.clone();
     let chat_slot = RwSignal::new_local(None::<chat::Chat>);
+    provide_context(chat_slot);
+    let test_target = Memo::new(move |_| test_task::TestTarget::selected(chat_slot.get()));
     let thread_menu = RwSignal::new(false);
     let chat_view = move || {
         detail
@@ -435,11 +439,18 @@ fn Workspace(id: String) -> impl IntoView {
                 git
                 diff
                 props
+                test_open
                 kids_open
                 gone
                 chat=chat_slot
                 thread_menu
             />
+            {
+                let ws=id.clone();
+                move || (test_open.get() && !gone.get()).then(||view!{
+                    <test_task::TestDialog workspace=ws.clone() target=test_target files close=Callback::new(move|()|test_open.set(false))/>
+                })
+            }
             {
                 let id = id.clone();
                 move || {

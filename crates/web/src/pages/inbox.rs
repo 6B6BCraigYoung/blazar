@@ -248,7 +248,7 @@ fn answer_ask(ctx: Ctx, it: &Item, text: String) {
         return;
     }
     let key = format!("ask:{}", it.id);
-    if !ctx.gate.write().begin(&key) {
+    if !ctx.gate.try_write().is_some_and(|mut g| g.begin(&key)) {
         return;
     }
     let id = it.id.clone();
@@ -475,7 +475,7 @@ fn pick_approval(ctx: Ctx, key: &str, a: &Value, workspace: String) {
 
 fn decide_denial(ctx: Ctx, it: &Item, allow: bool) {
     let key = format!("{}:{}", it.session, it.ref_id);
-    if !ctx.gate.write().begin(&key) {
+    if !ctx.gate.try_write().is_some_and(|mut g| g.begin(&key)) {
         return;
     }
     let (sid, tid, ws, thread) = (

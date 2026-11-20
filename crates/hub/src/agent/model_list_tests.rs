@@ -99,144 +99,66 @@ fn secrets_travel_on_stdin_and_never_in_the_command() {
     assert_eq!(init["request_id"], REQUEST_ID);
 }
 
-struct Fake {
-    dir: tempfile::TempDir,
-}
-
-impl Fake {
-    fn new(version: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = Self { dir };
-        fake.set_version(version);
-        let body = r#"#!/bin/sh
-if [ "$1" = "--version" ]; then cat "$(dirname "$0")/version"; exit 0; fi
-echo run >> "$(dirname "$0")/runs"
-IFS= read -r line
-case "$CLAUDE_CODE_OAUTH_TOKEN" in sekret) tok=yes ;; *) tok=no ;; esac
-printf '{"type":"control_response","response":{"request_id":"blazar-models","response":{"models":[{"value":"default","displayName":"Default","description":"dir=%s token=%s"},{"value":"preview","displayName":"Preview","description":"Preview %s"}]}}}\n' "$CLAUDE_CONFIG_DIR" "$tok" "$(cat "$(dirname "$0")/version")"
-"#;
-        let path = fake.program();
-        std::fs::write(&path, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        fake
-    }
-
-    fn program(&self) -> String {
-        self.dir.path().join("claude").display().to_string()
-    }
-
-    fn set_version(&self, v: &str) {
-        std::fs::write(
-            self.dir.path().join("version"),
-            format!("{v} (Claude Code)\n"),
-        )
-        .unwrap();
-    }
-
-    fn runs(&self) -> usize {
-        std::fs::read_to_string(self.dir.path().join("runs"))
-            .map(|t| t.lines().count())
-            .unwrap_or(0)
-    }
-}
-
-async fn hub() -> Shared {
+async fn hub() -> (Shared, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
     let db = blazar_db::Db::open_in_memory().await.unwrap();
-    crate::state::AppState::with_services(
+    let st = crate::state::AppState::with_services(
         db,
         "local".into(),
         None,
-        crate::mesh::MeshCtx::new(None, std::env::temp_dir().join("blazar-model-list-tests")),
+        crate::mesh::MeshCtx::new(None, root.path().join("mesh")),
         crate::services::Services::Isolated,
+    );
+    (st, root)
+}
+
+#[tokio::test]
+async fn native_model_picker_uses_bound_node_and_builtin_models() {
+    let (st, root) = hub().await;
+    sqlx::query("UPDATE accounts SET auth_mode='token',egress_node='ama-1',status='unknown',config_dir=?,
+                native_config_dir='/native',native_login_email='fixture@example.test' WHERE id='claude-default'")
+        .bind(root.path().to_str().unwrap()).execute(st.db.pool()).await.unwrap();
+    let list = claude_for(
+        &st,
+        "workspace",
+        "local",
+        None,
+        Some("claude-default"),
+        true,
     )
+    .await;
+    assert_eq!(list["source"], "builtin");
+    assert_eq!(list["node"], "ama-1");
+    assert_eq!(list["account"], "claude-default");
+    assert_eq!(list["models"], crate::api::fixed_models("claude")["models"]);
 }
 
 #[tokio::test]
-async fn the_cli_runs_in_the_account_environment_without_the_token_leaking() {
-    let st = hub().await;
-    let fake = Fake::new("2.1.321");
-    let token = fake.dir.path().join("token");
-    std::fs::write(&token, "sekret").unwrap();
-    let mut env = RunEnv::default();
-    env.vars
-        .insert("CLAUDE_CONFIG_DIR".into(), "/accounts/max".into());
-    env.files.insert(
-        "CLAUDE_CODE_OAUTH_TOKEN".into(),
-        token.display().to_string(),
-    );
-    let (probe, models) = fetch(&st, "local", &fake.program(), &env).await.unwrap();
-    assert_eq!(probe.version.as_deref(), Some("2.1.321"));
-    assert!(probe.installed.is_some(), "读得到命令行装上的时间");
-    let list = rows(&models);
-    assert_eq!(
-        list[0]["desc"], "dir=/accounts/max token=yes",
-        "要用下一轮真正会用的账号环境去问命令行"
-    );
-    assert!(!serde_json::to_string(&list).unwrap().contains("sekret"));
-}
-
-#[tokio::test]
-async fn a_missing_cli_is_said_plainly() {
-    let st = hub().await;
-    let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("no-claude-here").display().to_string();
-    let err = fetch(&st, "local", &missing, &RunEnv::default())
-        .await
-        .unwrap_err();
-    assert_eq!(err.0, "Claude Code isn't installed on this computer");
-}
-
-#[tokio::test]
-async fn the_list_is_reused_until_the_cli_version_changes() {
-    let st = hub().await;
-    let fake = Fake::new("2.1.319");
+async fn registered_workspace_subscription_models_are_passive_even_when_the_picker_refreshes() {
+    let (st, root) = hub().await;
+    let db = st.db.pool();
     sqlx::query(
-        "INSERT INTO nodes (id, name, transport, status, created_at) VALUES ('n-local', 'local', 'local', 'online', '0')",
+        "INSERT INTO nodes (id,name,transport,created_at) VALUES ('n','local','local','0')",
     )
-    .execute(st.db.pool())
+    .execute(db)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO agent_configs (id, agent_id, program_path, created_at, updated_at) VALUES ('c1', 'claude', ?1, '0', '0')",
-    )
-    .bind(fake.program())
-    .execute(st.db.pool())
-    .await
-    .unwrap();
-    let ws = "w1";
-    let first = claude_for(&st, ws, "local", None, None, false).await;
-    assert_eq!(first["cli_version"], "2.1.319");
-    assert_eq!(first["models"][1]["desc"], "Preview 2.1.319 (Claude Code)");
-    assert_eq!(first["error"], Value::Null);
-    let again = claude_for(&st, ws, "local", None, None, false).await;
-    assert_eq!(again["models"], first["models"]);
-    let reopened = claude_for(&st, ws, "local", None, None, true).await;
-    assert_eq!(reopened["models"], first["models"]);
-    assert_eq!(
-        fake.runs(),
-        1,
-        "版本没变，打开菜单只核对版本，不重新起命令行"
-    );
-    fake.set_version("2.1.321");
-    let updated = claude_for(&st, ws, "local", None, None, true).await;
-    assert_eq!(updated["cli_version"], "2.1.321");
-    assert_eq!(
-        updated["models"][1]["desc"],
-        "Preview 2.1.321 (Claude Code)"
-    );
-    assert_eq!(fake.runs(), 2, "版本一变就作废缓存，重取列表");
-    std::fs::remove_file(fake.program()).unwrap();
-    let broken = claude_for(&st, ws, "local", None, None, true).await;
-    assert_eq!(
-        broken["models"], updated["models"],
-        "取不到时退回上一次的结果"
-    );
-    assert_eq!(broken["stale"], true);
-    assert!(
-        broken["error"].as_str().unwrap().contains("this computer"),
-        "{broken}"
-    );
+    sqlx::query("INSERT INTO workspaces (id,node_id,name,path,created_at) VALUES ('w','n','fixture','.','0')").execute(db).await.unwrap();
+    sqlx::query("UPDATE accounts SET auth_mode='token',egress_node='ama-1',status='unknown',config_dir=? WHERE id='claude-default'").bind(root.path().join("missing-token").to_str().unwrap()).execute(db).await.unwrap();
+    for refresh in [false, true] {
+        let query = ListQuery {
+            account: Some("claude-default".into()),
+            refresh,
+            ..Default::default()
+        };
+        let value = workspace_models(State(st.clone()), Path("w".into()), Query(query))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()))
+            .0;
+        assert_eq!(value["error"], crate::accounts::NATIVE_ENROLLMENT_REQUIRED);
+        assert_eq!(value["models"], json!([]));
+        assert!(!root.path().join("proxy.key").exists());
+    }
 }
 
 #[test]
@@ -291,7 +213,7 @@ fn family_rows_use_the_alias_and_say_what_it_last_ran() {
 
 #[tokio::test]
 async fn the_last_run_of_each_alias_is_read_per_machine() {
-    let st = hub().await;
+    let (st, _root) = hub().await;
     for q in [
         "INSERT INTO nodes (id, name, transport, status, created_at) VALUES ('n1', 'gpu', 'ssh', 'online', '0')",
         "INSERT INTO workspaces (id, node_id, name, path, created_at) VALUES ('w1', 'n1', 'w', '/tmp/w', '0')",
@@ -398,7 +320,7 @@ async fn endpoint_account(st: &Shared, dir: &std::path::Path) -> String {
 
 #[tokio::test]
 async fn an_endpoint_account_lists_its_own_models_without_asking_the_cli() {
-    let st = hub().await;
+    let (st, _root) = hub().await;
     let dir = tempfile::tempdir().unwrap();
     let id = endpoint_account(&st, dir.path()).await;
     let v = claude_for(&st, "ws", "local", None, Some(&id), false).await;
@@ -425,27 +347,26 @@ async fn an_endpoint_account_lists_its_own_models_without_asking_the_cli() {
 
 #[tokio::test]
 async fn an_endpoint_account_is_never_picked_by_auto_balance() {
-    let st = hub().await;
+    let (st, _root) = hub().await;
     let dir = tempfile::tempdir().unwrap();
     let id = endpoint_account(&st, dir.path()).await;
-    let auto = crate::accounts::resolve(&st, "claude", "local", Some("auto"), None, None, &[])
-        .await
-        .unwrap();
-    assert_ne!(auto.map(|c| c.id), Some(id.clone()));
+    let auto =
+        crate::accounts::resolve(&st, "claude", "local", Some("auto"), None, None, &[]).await;
+    assert!(auto.is_err(), "自动选择时没有可用的订阅账号");
     let picked = crate::accounts::resolve(&st, "claude", "local", Some(&id), None, None, &[])
         .await
         .unwrap()
         .unwrap();
+    assert!(picked.token_file.is_none());
+    assert!(picked.proxy);
     assert_eq!(
-        picked.token_file.as_ref().map(|(k, _)| k.as_str()),
-        Some("ANTHROPIC_AUTH_TOKEN")
-    );
-    assert_eq!(
-        picked.token_file.map(|(_, p)| p),
-        Some(dir.path().join(crate::accounts::KEY_FILE))
+        picked.env,
+        Some((
+            "CLAUDE_CONFIG_DIR".into(),
+            dir.path().to_str().unwrap().into()
+        ))
     );
     assert!(picked.endpoint.is_some());
-    assert!(!picked.proxy);
     let remote = crate::accounts::resolve(&st, "claude", "gpu-box", Some(&id), None, None, &[])
         .await
         .unwrap()

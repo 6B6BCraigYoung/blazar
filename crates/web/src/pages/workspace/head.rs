@@ -248,6 +248,7 @@ pub fn WsHead(
     git: Git,
     diff: DiffState,
     props: RwSignal<bool>,
+    test_open: RwSignal<bool>,
     kids_open: RwSignal<bool>,
     gone: Memo<bool>,
     chat: RwSignal<Option<super::chat::Chat>, LocalStorage>,
@@ -304,6 +305,7 @@ pub fn WsHead(
         vec![
             item("终端", Some("panel"), move || state.toggle_term()),
             item("预览", Some("preview"), move || state.open(Tab::Preview)),
+            item("隔离测试…", None, move || test_open.set(true)),
         ],
         vec![item("历史对话…", None, move || thread_menu.set(true))],
         vec![

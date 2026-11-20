@@ -16,7 +16,7 @@ pub struct TermLogin {
     pub detail: Option<String>,
     pub path: String,
     pub verify_node: Option<String>,
-    pub after: Callback<bool>,
+    pub after: Rc<dyn Fn(bool)>,
 }
 
 thread_local! {
@@ -49,11 +49,15 @@ fn Dialog(t: TermLogin, on_close: Callback<()>) -> impl IntoView {
     let state = RwSignal::new("登录中…");
     let verified = RwSignal::new(false);
     let path = t.path.clone();
-    let after = t.after;
+    let after = StoredValue::new_local(Some(t.after));
     let finish = move || {
+        let Some(after) = after.try_update_value(Option::take).flatten() else {
+            return;
+        };
+        let ok = verified.get_untracked();
         live.set_value(None);
         on_close.run(());
-        after.run(verified.get_untracked());
+        after(ok);
     };
     let verify_node = t.verify_node.clone();
     let on_end = move || {

@@ -82,21 +82,63 @@ impl Db {
         event: &NormalizedEntry,
     ) -> Result<bool> {
         let mut tx = self.begin_write().await?;
-        let updated = sqlx::query(
-            "UPDATE approvals SET delivered_at = ?1 WHERE id = ?2 AND session_id = ?3
-             AND decision IN ('allow','deny') AND delivered_at IS NULL",
-        )
-        .bind(Utc::now().to_rfc3339())
-        .bind(id.to_string())
-        .bind(session.to_string())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        let fresh = Self::settle_approval_on(&mut tx, id, session, workspace, event).await?;
+        tx.commit().await?;
+        Ok(fresh)
+    }
+
+    /// Store the outcome and its timeline entry under the caller's authorization lock.
+    /// Cancelled decisions stay local and are removed from the pending delivery queue.
+    pub async fn settle_approval_on(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: ApprovalId,
+        session: SessionId,
+        workspace: WorkspaceId,
+        event: &NormalizedEntry,
+    ) -> Result<bool> {
+        let cancelled = matches!(
+            &event.kind,
+            EntryKind::ApprovalResolved {
+                decision: blazar_core_types::ApprovalDecision::Cancelled,
+                ..
+            }
+        );
+        let sql = if cancelled {
+            "UPDATE approvals SET decision='cancelled', decided_at=?1, decided_by=NULL,
+             request=json_remove(request,'$._blazar_response') WHERE id=?2 AND session_id=?3
+             AND delivered_at IS NULL AND (decision IS NULL OR decision IN ('allow','deny'))"
+        } else {
+            "UPDATE approvals SET delivered_at=?1 WHERE id=?2 AND session_id=?3
+             AND decision IN ('allow','deny') AND delivered_at IS NULL"
+        };
+        let updated = sqlx::query(sql)
+            .bind(Utc::now().to_rfc3339())
+            .bind(id.to_string())
+            .bind(session.to_string())
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
         if updated == 0 {
             return Ok(false);
         }
-        write_event(&mut tx, session, workspace, event).await?;
-        tx.commit().await?;
+        // An old decision can also be cancelled from the inbox after its run
+        // ended. Its historical event must not turn today's workspace “running”.
+        let activity: Option<(String, Option<String>)> = if cancelled {
+            sqlx::query_as("SELECT w.activity,w.last_active_at FROM workspaces w JOIN sessions s ON w.id=s.workspace_id
+                WHERE s.id=? AND w.id=? AND s.status!='running'")
+                .bind(session.to_string()).bind(workspace.to_string()).fetch_optional(&mut **tx).await?
+        } else {
+            None
+        };
+        write_event(tx, session, workspace, event).await?;
+        if let Some((activity, last_active)) = activity {
+            sqlx::query("UPDATE workspaces SET activity=?,last_active_at=? WHERE id=?")
+                .bind(activity)
+                .bind(last_active)
+                .bind(workspace.to_string())
+                .execute(&mut **tx)
+                .await?;
+        }
         Ok(true)
     }
 }

@@ -10,7 +10,10 @@ use super::{
 };
 
 pub fn build_router(st: Arc<AppState>) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(unix)]
+    let router = router.merge(api::workspace_tests::routes());
+    router
         .route("/", get(web))
         .route(
             "/v2",
@@ -305,8 +308,9 @@ pub fn build_router(st: Arc<AppState>) -> Router {
             "/api/snippets/{id}",
             put(snippets::update).delete(snippets::delete),
         )
-        .route("/api/workspaces/{id}/queue", get(chat::list).put(chat::put))
+        .route("/api/workspaces/{id}/queue", get(chat::list).put(chat::put_bound))
         .route("/api/workspaces/{id}/queue/{qid}", delete(chat::remove))
+        .route("/api/workspaces/{id}/queue/{qid}/steer", post(chat::steer))
         .route(
             "/api/workspaces/{id}/queue/{qid}/send",
             post(chat::send_now),
@@ -326,6 +330,7 @@ pub fn build_router(st: Arc<AppState>) -> Router {
         .route("/api/workspaces/{id}/history", get(api::workspace_history))
         .route("/api/workspaces/{id}/glance", get(api::workspace_glance))
         .route("/api/workspaces/{id}/prompt", post(api::prompt))
+        .route("/api/workspaces/{id}/account-prompt", post(api::prompt))
         .route(
             "/api/workspaces/{id}/models",
             get(api::get_model_choices).put(api::put_model_choice),
@@ -389,6 +394,10 @@ pub fn build_router(st: Arc<AppState>) -> Router {
         )
         .route("/api/accounts/{id}/check", post(accounts::check_one))
         .route("/api/accounts/{id}/token", put(accounts::set_token))
+        .route(
+            "/api/accounts/{id}/native-recovery",
+            post(accounts::recover_native),
+        )
         .route("/api/accounts/{id}/quota", post(accounts::quota))
         .route(
             "/api/accounts/{id}/models/{model}",

@@ -1,5 +1,7 @@
 pub mod accounts;
 pub mod agents;
+#[cfg(unix)]
+pub(crate) mod ama_egress;
 pub mod auto_resume;
 pub mod brief;
 pub mod catalog;
@@ -11,6 +13,7 @@ pub mod droid_models;
 pub mod global_login;
 pub mod leftover;
 pub mod model_list;
+pub(crate) mod native_chat;
 pub mod proxy;
 pub mod remote_cli;
 pub mod resume;

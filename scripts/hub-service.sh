@@ -21,6 +21,12 @@ environment:
   HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY
                    copied into the service when set, so the hub and the agent
                    CLIs it starts reach the model APIs the same way your shell does
+  BLAZAR_AMA_VIA   SSH jump host for AMA egress channels ("direct" when this
+                   machine reaches the AMAs itself; default: ali)
+  BLAZAR_PROXY_PORT
+                   pin the credential proxy to a fixed loopback port instead of
+                   a random one, so workspace nodes can reach it through a
+                   pre-arranged ssh -R tunnel (default: random)
 
 The hub keeps its access token in hub.token next to the database, so it
 survives restarts; delete that file and restart the service to rotate it.
@@ -54,7 +60,7 @@ need_bin() {
 }
 
 proxy_vars() {
-  for v in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY; do
+  for v in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY BLAZAR_AMA_VIA BLAZAR_PROXY_PORT; do
     val=${!v:-}
     [ -n "$val" ] && printf '%s\t%s\n' "$v" "$val"
   done
@@ -99,7 +105,8 @@ case "$(uname -s)" in
     <key>BLAZAR_BIND</key><string>$bind</string>
     <key>BLAZAR_HUB_TOKEN_FILE</key><string>$token</string>
     <key>PATH</key><string>$HOME/.blazar/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-$(plist_env)  </dict>
+$(plist_env)
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>5</integer>
@@ -142,7 +149,8 @@ Environment=BLAZAR_DB=$db
 Environment=BLAZAR_BIND=$bind
 Environment=BLAZAR_HUB_TOKEN_FILE=$token
 Environment=PATH=$HOME/.blazar/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
-$(unit_env)Restart=always
+$(unit_env)
+Restart=always
 RestartSec=5
 StandardOutput=append:$log
 StandardError=append:$log

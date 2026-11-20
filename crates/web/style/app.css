@@ -65,7 +65,7 @@ button { font: inherit; color: inherit; }
 .acc-row.on .name b { font-weight: var(--font-weight-semibold); }
 .acc-row .last { color: var(--fg-2); }
 .acc-row .acc-sub { margin-top: var(--space-2xs); color: var(--fg-3); font-size: var(--font-size-caption-readable); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.acc-state { display: flex; align-items: center; gap: var(--space-md); min-width: 0; }
+.acc-state { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-xs); min-width: 0; overflow-wrap: anywhere; }
 .acc-row .act { display: flex; justify-content: flex-end; align-items: center; gap: var(--space-md); }
 .quota { display: flex; flex-direction: column; gap: var(--space-sm); padding-right: var(--space-2xl); }
 .qbar { display: grid; grid-template-columns: 50px minmax(0, 1fr) 40px 96px; align-items: center; gap: var(--space-control); font-size: var(--font-size-label); }

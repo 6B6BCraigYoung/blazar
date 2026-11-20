@@ -2,32 +2,56 @@ use axum::Json;
 use axum::extract::{Path, State};
 use chrono::Utc;
 use serde_json::{Value, json};
+use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 
 use crate::api::Shared;
 use crate::state::ServerEvent;
 
 use super::quota::refresh_quota;
-use super::selection::{resolve, windows_of};
+use super::selection::resolve;
 use super::{QUOTA_ONLY, default_id, get};
 
-async fn account_of_session(st: &Shared, sid: blazar_core_types::SessionId) -> Option<String> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT account_id FROM sessions WHERE id = ?1")
-        .bind(sid.to_string())
-        .fetch_optional(st.db.pool())
-        .await
-        .ok()
-        .flatten()
-        .flatten()
+// Hold the same DB write lock as token replacement through the feedback write.
+async fn feedback_account(
+    st: &Shared,
+    sid: blazar_core_types::SessionId,
+) -> Option<(Transaction<'static, Sqlite>, String)> {
+    let mut tx = st.db.pool().begin_with("BEGIN IMMEDIATE").await.ok()?;
+    let row = sqlx::query(
+        "SELECT a.*, s.runtime_kind, s.claude_credential_tag, s.claude_execution_node
+         FROM sessions_at_current_location s JOIN accounts a ON a.id = s.account_id WHERE s.id = ?1",
+    )
+    .bind(sid.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .ok()??;
+    let a = super::from_row(&row);
+    let tag: Option<String> = row.get("claude_credential_tag");
+    let execution_node: Option<String> = row.get("claude_execution_node");
+    if tag.is_some() || execution_node.is_some() || (a.provider == "claude" && a.kind != "endpoint") {
+        let expected = tag?;
+        if !matches!(row.get::<&str, _>("runtime_kind"), "claude" | "claude_cli")
+            || a.provider != "claude"
+            || a.kind != "token"
+        {
+            return None;
+        }
+        if a.disabled || execution_node.is_none() || execution_node != a.egress_node
+            || a.native_binding_tag().as_ref() != Some(&expected) {
+            return None;
+        }
+    }
+    Some((tx, a.id))
 }
 
-pub(super) async fn upsert_window(
-    st: &Shared,
+pub(super) async fn upsert_window<'a>(
+    db: impl sqlx::Executor<'a, Database = Sqlite>,
     account: &str,
     name: &str,
     util: f64,
     resets_at: Option<String>,
-) {
-    let _ = sqlx::query(
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
         "INSERT INTO rate_limit_snapshots (account_id, window_name, utilization, resets_at, observed_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (account_id, window_name) DO UPDATE SET
@@ -39,8 +63,9 @@ pub(super) async fn upsert_window(
     .bind(util.clamp(0.0, 1.0))
     .bind(resets_at)
     .bind(Utc::now().to_rfc3339())
-    .execute(st.db.pool())
-    .await;
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 pub async fn note_rate_limit(
@@ -48,30 +73,36 @@ pub async fn note_rate_limit(
     sid: blazar_core_types::SessionId,
     rl: &blazar_core_types::RateLimit,
 ) {
-    let Some(account) = account_of_session(st, sid).await else {
+    let Some((mut tx, account)) = feedback_account(st, sid).await else {
         return;
     };
-    for w in &rl.windows {
-        upsert_window(
-            st,
-            &account,
-            &w.name,
-            w.utilization,
-            w.resets_at.map(|t| t.to_rfc3339()),
-        )
-        .await;
-    }
-    if rl.allowed {
-        let _ = sqlx::query(
+    let write = async {
+        for w in &rl.windows {
+            upsert_window(
+                &mut *tx,
+                &account,
+                &w.name,
+                w.utilization,
+                w.resets_at.map(|t| t.to_rfc3339()),
+            )
+            .await?;
+        }
+        if rl.allowed {
+            sqlx::query(
             "DELETE FROM rate_limit_snapshots WHERE account_id = ?1 AND window_name = 'blocked'",
         )
         .bind(&account)
-        .execute(st.db.pool())
-        .await;
-    } else if !rl.windows.is_empty() && rl.windows.iter().all(|w| w.utilization < 1.0) {
-        upsert_window(st, &account, "blocked", 1.0, None).await;
+        .execute(&mut *tx)
+            .await?;
+        } else if !rl.windows.is_empty() && rl.windows.iter().all(|w| w.utilization < 1.0) {
+            upsert_window(&mut *tx, &account, "blocked", 1.0, None).await?;
+        }
+        tx.commit().await
     }
-    st.emit(ServerEvent::AccountsChanged);
+    .await;
+    if write.is_ok() {
+        st.emit(ServerEvent::AccountsChanged);
+    }
 }
 
 async fn session_model(st: &Shared, sid: blazar_core_types::SessionId) -> Option<String> {
@@ -101,21 +132,18 @@ async fn session_model(st: &Shared, sid: blazar_core_types::SessionId) -> Option
 }
 
 async fn note_model_block(
-    st: &Shared,
-    sid: blazar_core_types::SessionId,
+    conn: &mut SqliteConnection,
+    model: &str,
     account: &str,
     why: &str,
-) {
-    let Some(model) = session_model(st, sid).await else {
-        return;
-    };
+) -> Result<(), sqlx::Error> {
     let model = model
         .split('[')
         .next()
         .unwrap_or_default()
         .trim()
         .to_owned();
-    let _ = sqlx::query(
+    sqlx::query(
         "INSERT INTO account_model_blocks (account_id, model, reason, observed_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (account_id, model) DO UPDATE SET reason = excluded.reason, observed_at = excluded.observed_at",
     )
@@ -123,9 +151,9 @@ async fn note_model_block(
     .bind(&model)
     .bind(why.chars().take(300).collect::<String>())
     .bind(Utc::now().to_rfc3339())
-    .execute(st.db.pool())
-    .await;
-    st.emit(ServerEvent::AccountsChanged);
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 pub async fn on_run_finished(st: Shared, sid: blazar_core_types::SessionId, status: &'static str) {
@@ -195,6 +223,10 @@ pub async fn on_run_finished(st: Shared, sid: blazar_core_types::SessionId, stat
     let Some((ws, Some(account), 1, Some(raw), thread, runtime, node)) = row else {
         return;
     };
+    // Older rows may still have account_auto set from before accounts were pinned.
+    if matches!(runtime.as_str(), "claude" | "claude_cli") {
+        return;
+    }
     let worked: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND (
            payload LIKE '{\"type\":\"assistant_message\"%' OR payload LIKE '{\"type\":\"tool_use\"%'
@@ -346,40 +378,47 @@ pub fn model_only_limit(message: &str) -> bool {
 
 pub async fn note_failure(st: &Shared, sid: blazar_core_types::SessionId, message: &str) {
     use blazar_core_types::FailureClass;
-    if model_only_limit(message) {
-        if let Some(account) = account_of_session(st, sid).await {
-            note_model_block(st, sid, &account, message).await;
-        }
-        return;
-    }
     let class = FailureClass::classify(message);
-    if !class.should_switch_account() {
-        return;
-    }
-    let Some(account) = account_of_session(st, sid).await else {
-        return;
-    };
-    if class == FailureClass::QuotaLimit {
-        let now = Utc::now();
-        let full = windows_of(st).await.get(&account).is_some_and(|ws| {
-            ws.iter()
-                .any(|w| w.live(now) && w.resets_at.is_some() && w.utilization >= 1.0)
-        });
-        if !full {
-            upsert_window(st, &account, "blocked", 1.0, None).await;
-        }
-        st.emit(ServerEvent::AccountsChanged);
-        return;
-    }
-    let Some(a) = get(st, &account).await else {
+    let model = if model_only_limit(message) {
+        let Some(model) = session_model(st, sid).await else {
+            return;
+        };
+        Some(model)
+    } else if class.should_switch_account() {
+        None
+    } else {
         return;
     };
-    let _ = sqlx::query("UPDATE accounts SET status = 'logged_out', checked_at = ?2 WHERE id = ?1")
-        .bind(&a.id)
-        .bind(Utc::now().to_rfc3339())
-        .execute(st.db.pool())
+    let Some((mut tx, account)) = feedback_account(st, sid).await else {
+        return;
+    };
+    let result = if let Some(model) = model {
+        note_model_block(&mut tx, &model, &account, message).await
+    } else if class == FailureClass::QuotaLimit {
+        let full = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+            SELECT 1 FROM rate_limit_snapshots WHERE account_id = ? AND utilization >= 1
+            AND julianday(resets_at) > julianday('now'))",
+        )
+        .bind(&account)
+        .fetch_one(&mut *tx)
         .await;
-    st.emit(ServerEvent::AccountsChanged);
+        match full {
+            Ok(false) => upsert_window(&mut *tx, &account, "blocked", 1.0, None).await,
+            Ok(true) => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else {
+        sqlx::query("UPDATE accounts SET status = 'logged_out', checked_at = ?2 WHERE id = ?1")
+            .bind(&account)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&mut *tx)
+            .await
+            .map(|_| ())
+    };
+    if result.is_ok() && tx.commit().await.is_ok() {
+        st.emit(ServerEvent::AccountsChanged);
+    }
 }
 
 #[cfg(test)]

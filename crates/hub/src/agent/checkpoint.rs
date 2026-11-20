@@ -74,6 +74,33 @@ pub async fn snapshot(st: &Shared, node: &str, root: &str) -> Option<(String, St
     (sha.len() >= 40 && sha.chars().all(|c| c.is_ascii_hexdigit())).then_some((id, sha))
 }
 
+async fn automatic_location(
+    st: &Shared,
+    sid: blazar_core_types::SessionId,
+) -> Option<(String, String, String)> {
+    // git add can execute repository filters. Native Claude must never trigger this host command.
+    sqlx::query_as(
+        "SELECT w.id,n.name,w.path FROM sessions s JOIN workspaces w ON w.id=s.workspace_id
+         JOIN nodes n ON n.id=w.node_id WHERE s.id=? AND s.claude_execution_node IS NULL",
+    )
+    .bind(sid.to_string())
+    .fetch_optional(st.db.pool())
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(crate) async fn automatic_snapshot(
+    st: &Shared,
+    sid: blazar_core_types::SessionId,
+) -> Option<(String, (String, String))> {
+    if st.services != crate::services::Services::Interactive {
+        return None;
+    }
+    let (ws, node, root) = automatic_location(st, sid).await?;
+    Some((ws, snapshot(st, &node, &root).await?))
+}
+
 pub async fn record(
     st: &Shared,
     workspace: &str,
@@ -222,6 +249,39 @@ pub async fn restore_to(st: &Shared, id: &str) -> Result<Option<String>, (Status
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_ordinary_sessions_resolve_a_host_for_automatic_git_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::AppState::with_services(
+            blazar_db::Db::open_in_memory().await.unwrap(),
+            "local".into(),
+            None,
+            crate::mesh::MeshCtx::new(None, dir.path().join("mesh")),
+            crate::services::Services::Isolated,
+        );
+        sqlx::query(
+            "INSERT INTO nodes(id,name,transport,created_at) VALUES('n','ws-host','ssh','0')",
+        )
+        .execute(st.db.pool())
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO workspaces(id,node_id,name,path,created_at) VALUES('w','n','fixture','/fixture','0')")
+            .execute(st.db.pool()).await.unwrap();
+        let sid = blazar_core_types::SessionId::new();
+        sqlx::query("INSERT INTO sessions(id,workspace_id,runtime_kind,created_at) VALUES(?,'w','claude','0')")
+            .bind(sid.to_string()).execute(st.db.pool()).await.unwrap();
+        assert_eq!(
+            automatic_location(&st, sid).await,
+            Some(("w".into(), "ws-host".into(), "/fixture".into()))
+        );
+        sqlx::query("UPDATE sessions SET claude_execution_node='ama-1' WHERE id=?")
+            .bind(sid.to_string())
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+        assert!(automatic_location(&st, sid).await.is_none());
+    }
 
     async fn restore_fixture() -> (tempfile::TempDir, Shared, String) {
         let dir = tempfile::tempdir().unwrap();

@@ -237,7 +237,11 @@ fn summary_line(t: &Value, days: u32) -> String {
 /// 页顶的各账号额度条，和「账号与额度」页同一个组件；没有账号查到过额度就不出这一块。
 #[component]
 fn QuotaBlock() -> impl IntoView {
-    let res = LocalResource::new(|| api::get::<api::Accounts>("/api/accounts"));
+    let bus = crate::realtime::use_bus();
+    let res = LocalResource::new(move || {
+        bus.accounts.track();
+        api::get::<api::Accounts>("/api/accounts")
+    });
     move || {
         let all = res.get()?.ok()?;
         let mut list = all

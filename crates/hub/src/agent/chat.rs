@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use blazar_core_types::{SessionId, WorkspaceId};
@@ -11,11 +11,18 @@ use sqlx::Row;
 use crate::api::{PromptRequest, Shared};
 use crate::state::ServerEvent;
 
+mod binding;
+#[cfg(test)]
+mod binding_tests;
 mod queue_payload;
+pub(crate) mod steer;
+pub use steer::steer;
 
 const MAX_QUEUED_BYTES: usize = 12 * 1024 * 1024;
 
 const PREFACE_CHARS: usize = 8000;
+type AutoAccounts = sqlx::types::Json<std::collections::BTreeMap<String, String>>;
+const CLAIMED: &str = "这条消息已开始投递。若未收到确认，请先检查原会话，再决定是否重新输入。";
 
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
@@ -25,24 +32,40 @@ fn changed(st: &Shared, ws: WorkspaceId) {
     st.emit(ServerEvent::QueueChanged { workspace_id: ws });
 }
 
-fn view(r: &sqlx::sqlite::SqliteRow) -> Value {
+fn view(r: &sqlx::sqlite::SqliteRow, bound: bool) -> Value {
     let req: Value = r
         .try_get::<String, _>("request")
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
+    // A pre-upgrade client steers by resubmitting text and checking its chosen runtime.
+    // It can still edit and insert entries whose explicit runtime cannot match Claude.
+    let legacy_safe = queue_payload::option(&req, "profile").is_none()
+        && queue_payload::option(&req, "agent").is_some_and(|a| {
+            !matches!(a, "claude" | "claude_cli" | "auto")
+                && blazar_runtime::spec::find(a).is_some()
+        });
     json!({
         "id": r.try_get::<String, _>("id").unwrap_or_default(),
         "thread_id": r.try_get::<Option<String>, _>("thread_id").ok().flatten(),
         "text": req["text"].as_str().unwrap_or_default(),
         "images": req["images"].as_array().map_or(0, Vec::len),
-        "request": queue_payload::editable_request(&req),
+        "request": (bound || legacy_safe).then(|| queue_payload::editable_request(&req)).flatten(),
         "held": r.try_get::<Option<String>, _>("held").ok().flatten(),
         "created_at": r.try_get::<String, _>("created_at").unwrap_or_default(),
     })
 }
 
-pub async fn list(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+#[derive(Default, Deserialize)]
+pub struct QueueQuery {
+    pub bound: Option<u8>,
+}
+
+pub async fn list(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Query(query): Query<QueueQuery>,
+) -> Response {
     let rows = sqlx::query(
         "SELECT id, thread_id, request, held, created_at FROM queued_messages
          WHERE workspace_id = ?1 ORDER BY created_at",
@@ -51,7 +74,12 @@ pub async fn list(State(st): State<Shared>, Path(id): Path<String>) -> Response 
     .fetch_all(st.db.pool())
     .await
     .unwrap_or_default();
-    Json(rows.iter().map(view).collect::<Vec<_>>()).into_response()
+    Json(
+        rows.iter()
+            .map(|row| view(row, query.bound == Some(1)))
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -68,9 +96,14 @@ pub struct QueueBody {
     pub expected: Option<Value>,
 }
 
-pub async fn put(
+pub async fn put(st: State<Shared>, id: Path<String>, b: Json<QueueBody>) -> Response {
+    put_bound(st, id, Query(QueueQuery::default()), b).await
+}
+
+pub async fn put_bound(
     State(st): State<Shared>,
     Path(id): Path<String>,
+    query: Query<QueueQuery>,
     Json(b): Json<QueueBody>,
 ) -> Response {
     let Ok(ws) = id.parse().map(WorkspaceId) else {
@@ -95,10 +128,16 @@ pub async fn put(
         Ok(tx) => tx,
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    let mut binding =
+        match binding::capture(&mut tx, &id, &mut request, thread.as_deref(), None).await {
+            Ok(binding) => binding,
+            Err(e) => return fail(StatusCode::CONFLICT, e.to_string()),
+        };
 
     let old = if b.append || b.expected.is_some() {
-        match sqlx::query_scalar::<_, String>(
-            "SELECT request FROM queued_messages WHERE workspace_id = ?1 AND COALESCE(thread_id, '') = ?2",
+        match sqlx::query_as::<_, (String, Option<String>, bool, Option<AutoAccounts>, Option<String>, String)>(
+            "SELECT q.request, q.claude_credential_tag, q.claude_location_grant IS w.claude_location_grant, q.claude_auto_credentials, q.held, q.id
+             FROM queued_messages q JOIN workspaces w ON q.workspace_id=w.id WHERE q.workspace_id = ?1 AND COALESCE(q.thread_id, '') = ?2",
         )
         .bind(&id)
         .bind(thread.as_deref().unwrap_or(""))
@@ -113,8 +152,8 @@ pub async fn put(
     };
     if let Some(expected) = b.expected {
         let stored = old
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            .as_ref()
+            .and_then(|(raw, ..)| serde_json::from_str::<Value>(raw).ok());
         if stored.as_ref() != Some(&expected) {
             return fail(
                 StatusCode::CONFLICT,
@@ -122,8 +161,11 @@ pub async fn put(
             );
         }
     }
-    if let Some(old) = old.filter(|_| b.append) {
-        let old = match serde_json::from_str::<Value>(&old) {
+    if let Some((old, tag, current_location, approved, held, old_id)) = old.filter(|_| b.append) {
+        if held.as_deref() == Some(CLAIMED) {
+            return fail(StatusCode::CONFLICT, CLAIMED);
+        }
+        let mut old = match serde_json::from_str::<Value>(&old) {
             Ok(old) => old,
             Err(e) => {
                 return fail(
@@ -132,6 +174,45 @@ pub async fn put(
                 );
             }
         };
+        // A pre-upgrade continuation can identify a subscription through its thread or profile
+        // without carrying proof of its original revision. Appending cannot grant it one.
+        if tag.is_none() && approved.is_none() {
+            if binding::legacy_subscription(&mut tx, &old_id)
+                .await
+                .unwrap_or(true)
+            {
+                return fail(
+                    StatusCode::CONFLICT,
+                    "旧队列缺少可验证的订阅账号授权，请先核对原消息。",
+                );
+            }
+            match binding::capture(&mut tx, &id, &mut old, thread.as_deref(), None).await {
+                Ok(intent) if intent.tag.is_none() => {}
+                _ => {
+                    return fail(
+                        StatusCode::CONFLICT,
+                        "旧队列缺少可验证的订阅账号授权，请先核对原消息。",
+                    );
+                }
+            }
+        }
+        if !queue_payload::same_account(&old, &request)
+            || tag != binding.tag
+            || ((tag.is_some() || approved.is_some()) && !current_location)
+        {
+            return fail(
+                StatusCode::CONFLICT,
+                "已排队消息的账号或工作区授权与当前选择不同。请先处理原消息，再发送。",
+            );
+        }
+        // Both messages must have approved any subscription selected at dispatch.
+        binding.candidates = binding
+            .candidates
+            .zip(approved)
+            .map(|(mut current, approved)| {
+                current.retain(|id, tag| approved.get(id) == Some(tag));
+                current
+            });
         let joined = format!(
             "{}\n\n{}",
             old["text"].as_str().unwrap_or_default().trim_end(),
@@ -153,16 +234,22 @@ pub async fn put(
     }
     let qid = uuid::Uuid::now_v7().to_string();
     let r = sqlx::query(
-        "INSERT INTO queued_messages (id, workspace_id, thread_id, request, held, created_at)
-         VALUES (?1, ?2, ?3, ?4, NULL, ?5)
+        "INSERT INTO queued_messages (id, workspace_id, thread_id, request, held, created_at, claude_location_grant, claude_credential_tag, claude_auto_credentials)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, (SELECT claude_location_grant FROM workspaces WHERE id=?2), ?7, ?8)
          ON CONFLICT (workspace_id, COALESCE(thread_id, ''))
-         DO UPDATE SET request = excluded.request, held = NULL",
+         DO UPDATE SET id = excluded.id,
+            request = excluded.request, held = NULL, claude_credential_tag = excluded.claude_credential_tag,
+            claude_auto_credentials=excluded.claude_auto_credentials, claude_location_grant =
+            CASE WHEN ?6 THEN queued_messages.claude_location_grant ELSE excluded.claude_location_grant END",
     )
     .bind(&qid)
     .bind(&id)
     .bind(thread.as_deref())
     .bind(&raw)
     .bind(Utc::now().to_rfc3339())
+    .bind(b.append)
+    .bind(binding.tag)
+    .bind(binding.candidates.map(sqlx::types::Json))
     .execute(&mut *tx)
     .await;
     if let Err(e) = r {
@@ -176,7 +263,7 @@ pub async fn put(
     if !busy(&st, ws).await {
         tokio::spawn(dispatch(st.clone(), ws, None));
     }
-    list(State(st), Path(id)).await
+    list(State(st), Path(id), query).await
 }
 
 pub async fn remove(
@@ -268,16 +355,34 @@ where
     F: FnOnce(PromptRequest) -> Fut,
     Fut: Future<Output = crate::api::ApiResult<Json<Value>>>,
 {
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT request, thread_id FROM queued_messages WHERE id = ?1 AND workspace_id = ?2",
+    let row: Option<(String, Option<String>, String, Option<String>, Option<AutoAccounts>, Option<String>)> = sqlx::query_as(
+        "SELECT request, thread_id, COALESCE(claude_location_grant, ''), claude_credential_tag, claude_auto_credentials, held FROM queued_messages WHERE id = ?1 AND workspace_id = ?2",
     )
     .bind(qid)
     .bind(ws.to_string())
     .fetch_optional(st.db.pool())
     .await
     .map_err(|e| e.to_string())?;
-    let (raw, queued_thread) = row.ok_or("This queued message no longer exists")?;
-    let req: PromptRequest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let (raw, queued_thread, grant, tag, approved, previous_hold) =
+        row.ok_or("This queued message no longer exists")?;
+    let mut req: PromptRequest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    claim(st, ws, qid).await?;
+    if tag.is_none() && approved.is_none() {
+        let blocked = {
+            let mut conn = st.db.pool().acquire().await.map_err(|e| e.to_string())?;
+            binding::legacy_subscription(&mut conn, qid)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if blocked {
+            let why = "旧队列缺少原订阅账号的凭据绑定，请重新确认消息";
+            hold(st, ws, qid, &raw, why).await;
+            return Err(why.to_owned());
+        }
+    }
+    req.queued_location_grant = Some(grant);
+    req.queued_credential_tag = tag;
+    req.queued_auto_credentials = approved.map(|a| a.0);
     let sent = send(req).await;
     let v = match sent {
         Ok(Json(v)) => v,
@@ -287,6 +392,15 @@ where
         }
     };
     if v["admitted"] == json!(false) {
+        let _ = sqlx::query(
+            "UPDATE queued_messages SET held=? WHERE id=? AND workspace_id=? AND held=?",
+        )
+        .bind(previous_hold)
+        .bind(qid)
+        .bind(ws.to_string())
+        .bind(CLAIMED)
+        .execute(st.db.pool())
+        .await;
         return Err(v["reason"]
             .as_str()
             .unwrap_or("Workspace is busy")
@@ -310,6 +424,24 @@ where
         });
     }
     Ok(v)
+}
+
+async fn claim(st: &Shared, ws: WorkspaceId, qid: &str) -> Result<(), String> {
+    let result = sqlx::query(
+        "UPDATE queued_messages SET held=? WHERE id=? AND workspace_id=? AND held IS NOT ?",
+    )
+    .bind(CLAIMED)
+    .bind(qid)
+    .bind(ws.to_string())
+    .bind(CLAIMED)
+    .execute(st.db.pool())
+    .await
+    .map_err(|e| e.to_string())?;
+    if result.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err("这条消息已变化或已开始投递，请刷新队列".into())
+    }
 }
 
 async fn hold(st: &Shared, ws: WorkspaceId, qid: &str, raw: &str, why: &str) {
@@ -509,16 +641,37 @@ pub struct RetryBody {
     pub options: Value,
 }
 
+#[cfg(test)]
 pub(crate) async fn preface(st: &Shared, thread: &str, before: &str, note: &str) -> String {
+    preface_for_source(st, thread, before, note, None, None).await
+}
+
+pub(crate) async fn preface_for_source(
+    st: &Shared,
+    thread: &str,
+    before: &str,
+    note: &str,
+    source: Option<SessionId>,
+    native_location: Option<&str>,
+) -> String {
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT e.payload FROM events e JOIN sessions s ON s.id = e.session_id
+        "SELECT e.payload FROM events e JOIN sessions_at_current_location s ON s.id = e.session_id
          WHERE COALESCE(s.thread_id, s.id) = ?1 AND s.rewound_at IS NULL AND s.created_at < ?2
+           AND (?3 IS NULL OR EXISTS (
+               SELECT 1 FROM sessions src WHERE src.id = ?3 AND src.workspace_id = s.workspace_id
+               AND s.runtime_kind IN ('claude', 'claude_cli') AND src.account_id = s.account_id
+               AND src.claude_credential_tag = s.claude_credential_tag
+               AND src.claude_execution_node = s.claude_execution_node
+               AND src.claude_location_grant = s.claude_location_grant))
+           AND (?4 IS NULL OR s.claude_location_grant = ?4)
            AND e.parent_tool_id IS NULL
            AND (e.payload LIKE '{\"type\":\"user_message\"%' OR e.payload LIKE '{\"type\":\"assistant_message\"%')
          ORDER BY s.created_at, e.seq",
     )
     .bind(thread)
     .bind(before)
+    .bind(source.map(|sid| sid.to_string()))
+    .bind(native_location)
     .fetch_all(st.db.pool())
     .await
     .unwrap_or_default();
@@ -561,26 +714,48 @@ pub async fn retry(
     Path(id): Path<String>,
     Json(b): Json<RetryBody>,
 ) -> Response {
+    retry_using(&st, &id, b, |req| {
+        crate::api::prompt(State(st.clone()), Path(id.clone()), Json(req))
+    })
+    .await
+}
+
+async fn retry_using<Fut>(
+    st: &Shared,
+    id: &str,
+    b: RetryBody,
+    send: impl FnOnce(PromptRequest) -> Fut,
+) -> Response
+where
+    Fut: Future<Output = crate::api::ApiResult<Json<Value>>>,
+{
     let Ok(ws) = id.parse().map(WorkspaceId) else {
         return fail(StatusCode::BAD_REQUEST, "Invalid workspace id");
     };
-    if busy(&st, ws).await {
+    if busy(st, ws).await {
         return fail(
             StatusCode::CONFLICT,
             "Agent is still running; interrupt it before retrying",
         );
     }
     let row = sqlx::query(
-        "SELECT COALESCE(thread_id, id) AS thread, created_at, runtime_kind, rewound_at, status
+        "SELECT COALESCE(thread_id, id) AS thread, created_at, runtime_kind, rewound_at, status,
+             CASE WHEN claude_execution_node IS NOT NULL THEN claude_location_grant END AS claude_location_grant,
+             EXISTS (SELECT 1 FROM sessions_at_current_location v WHERE v.id = sessions.id) AS current_location
          FROM sessions WHERE id = ?1 AND workspace_id = ?2",
     )
     .bind(&b.session_id)
-    .bind(&id)
+    .bind(id)
     .fetch_optional(st.db.pool())
     .await;
     let Ok(Some(row)) = row else {
         return fail(StatusCode::NOT_FOUND, "No such session");
     };
+    if !row.try_get::<bool, _>("current_location").unwrap_or(false) {
+        return fail(StatusCode::CONFLICT, "原工作区的位置已变化，请开始新会话");
+    }
+    let required_location_grant: Option<String> =
+        row.try_get("claude_location_grant").unwrap_or(None);
     if row
         .try_get::<Option<String>, _>("rewound_at")
         .ok()
@@ -596,8 +771,49 @@ pub async fn retry(
     let created: String = row.try_get("created_at").unwrap_or_default();
     let runtime: String = row.try_get("runtime_kind").unwrap_or_default();
     let status: String = row.try_get("status").unwrap_or_default();
-    if b.text.is_none() && status == "failed" && did_work(&st, &b.session_id).await {
-        return continue_failed(&st, &id, b.options, &thread, &created, &runtime).await;
+    let continuing = b.text.is_none() && status == "failed" && did_work(st, &b.session_id).await;
+    let cp: Option<String> = if continuing {
+        None
+    } else {
+        match sqlx::query_scalar("SELECT id FROM checkpoints WHERE workspace_id=? AND session_id=? ORDER BY seq,created_at LIMIT 1")
+            .bind(id).bind(&b.session_id).fetch_optional(st.db.pool()).await {
+            Ok(cp) => cp,
+            Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    };
+    if cp.is_some() && required_location_grant.is_some() {
+        return fail(
+            StatusCode::CONFLICT,
+            "这条原生 Claude 会话有旧版 Git 检查点。需要恢复文件时，请先使用原消息的回退操作，再开始新会话。",
+        );
+    }
+    let mut req = if b.options.is_object() {
+        b.options
+    } else {
+        json!({})
+    };
+    let binding = {
+        let mut db = match st.db.pool().acquire().await {
+            Ok(db) => db,
+            Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        match binding::capture(&mut db, id, &mut req, Some(&thread), Some(&b.session_id)).await {
+            Ok(binding) => binding,
+            Err(e) => return fail(StatusCode::CONFLICT, e.to_string()),
+        }
+    };
+    if continuing {
+        return continue_failed(
+            st,
+            req,
+            &thread,
+            &created,
+            &runtime,
+            required_location_grant,
+            binding.source,
+            send,
+        )
+        .await;
     }
 
     let original: Option<String> = sqlx::query_scalar(
@@ -625,18 +841,9 @@ pub async fn retry(
         );
     };
 
-    let cp: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM checkpoints WHERE workspace_id = ?1 AND session_id = ?2 ORDER BY seq, created_at LIMIT 1",
-    )
-    .bind(&id)
-    .bind(&b.session_id)
-    .fetch_optional(st.db.pool())
-    .await
-    .ok()
-    .flatten();
     let mut undo = None;
     if let Some(cp) = &cp {
-        match crate::checkpoint::restore_to(&st, cp).await {
+        match crate::checkpoint::restore_to(st, cp).await {
             Ok(u) => undo = u,
             Err((status, msg)) => return fail(status, msg),
         }
@@ -653,13 +860,8 @@ pub async fn retry(
     .execute(st.db.pool())
     .await;
 
-    let mut req = if b.options.is_object() {
-        b.options
-    } else {
-        json!({})
-    };
     let target_runtime = match req["profile"].as_str().filter(|p| !p.is_empty()) {
-        Some(pid) => crate::agents::get(&st, pid)
+        Some(pid) => crate::agents::get(st, pid)
             .await
             .map(|p| p.runtime)
             .unwrap_or_default(),
@@ -697,28 +899,32 @@ pub async fn retry(
         req["resume"] = json!(false);
         req["text"] = json!(format!(
             "{}{text}",
-            preface(
-                &st,
+            preface_for_source(
+                st,
                 &thread,
                 &created,
-                "Files have been restored to how they were at that point."
+                "Files have been restored to how they were at that point.",
+                binding.source,
+                required_location_grant.as_deref(),
             )
             .await
         ));
     }
-    let parsed: PromptRequest = match serde_json::from_value(req) {
+    let mut parsed: PromptRequest = match serde_json::from_value(req) {
         Ok(p) => p,
         Err(e) => {
-            take_back(&st, &thread, &stamp, undo.as_deref()).await;
+            take_back(st, &thread, &stamp, undo.as_deref()).await;
             return fail(
                 StatusCode::BAD_REQUEST,
                 format!("Invalid send options: {e}"),
             );
         }
     };
-    match crate::api::prompt(State(st.clone()), Path(id), Json(parsed)).await {
+    parsed.required_location_grant = required_location_grant;
+    parsed.automatic_source_session = binding.source;
+    match send(parsed).await {
         Ok(Json(mut v)) if v["admitted"] == json!(false) => {
-            take_back(&st, &thread, &stamp, undo.as_deref()).await;
+            take_back(st, &thread, &stamp, undo.as_deref()).await;
             v["files_restored"] = json!(false);
             Json(v).into_response()
         }
@@ -727,12 +933,12 @@ pub async fn retry(
             v["undo"] = json!(undo);
             Json(v).into_response()
         }
-        Err(e) if started_in(&st, &thread, &created).await => {
+        Err(e) if started_in(st, &thread, &created).await => {
             st.emit(ServerEvent::WorkspacesChanged);
             fail(StatusCode::BAD_GATEWAY, e.message())
         }
         Err(e) => {
-            take_back(&st, &thread, &stamp, undo.as_deref()).await;
+            take_back(st, &thread, &stamp, undo.as_deref()).await;
             fail(
                 StatusCode::BAD_GATEWAY,
                 format!("{}. Nothing was changed", e.message().trim_end_matches('.')),
@@ -767,14 +973,19 @@ pub async fn superseded(st: &Shared, thread: &str, created: &str) -> bool {
 }
 
 /// 失败的这一轮已经干过活：不还原文件、不回卷，就在这段会话上接着做。
-async fn continue_failed(
+async fn continue_failed<Fut>(
     st: &Shared,
-    id: &str,
     options: Value,
     thread: &str,
     created: &str,
     runtime: &str,
-) -> Response {
+    required_location_grant: Option<String>,
+    source: Option<SessionId>,
+    send: impl FnOnce(PromptRequest) -> Fut,
+) -> Response
+where
+    Fut: Future<Output = crate::api::ApiResult<Json<Value>>>,
+{
     if superseded(st, thread, created).await {
         return fail(
             StatusCode::CONFLICT,
@@ -795,7 +1006,7 @@ async fn continue_failed(
     req["resume_at_last"] = json!(false);
     req["resume_session"] = json!(thread);
     req["retry_thread"] = json!(thread);
-    let parsed: PromptRequest = match serde_json::from_value(req) {
+    let mut parsed: PromptRequest = match serde_json::from_value(req) {
         Ok(p) => p,
         Err(e) => {
             return fail(
@@ -804,7 +1015,9 @@ async fn continue_failed(
             );
         }
     };
-    match crate::api::prompt(State(st.clone()), Path(id.to_owned()), Json(parsed)).await {
+    parsed.required_location_grant = required_location_grant;
+    parsed.automatic_source_session = source;
+    match send(parsed).await {
         Ok(Json(mut v)) => {
             v["files_restored"] = json!(false);
             v["continued"] = json!(true);
@@ -846,7 +1059,7 @@ async fn take_back(st: &Shared, thread: &str, stamp: &str, undo: Option<&str>) {
 mod queue_tests {
     use super::*;
 
-    async fn queued() -> (Shared, WorkspaceId) {
+    pub(super) async fn queued() -> (Shared, WorkspaceId) {
         let db = blazar_db::Db::open_in_memory().await.unwrap();
         let st = crate::state::AppState::with_services(
             db,

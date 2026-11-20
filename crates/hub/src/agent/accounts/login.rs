@@ -35,7 +35,7 @@ pub async fn node_login_ws(
     if runtime != "codex" {
         return fail(
             StatusCode::BAD_REQUEST,
-            "远端只需要登录 Codex；Claude 用长期 token，经凭据代理转过去",
+            "此入口用于 Codex。Claude 订阅账号请在笔记本桌面导入 setup-token，并登记原 AMA 的已有登录。",
         );
     }
     let known: Option<String> = sqlx::query_scalar("SELECT name FROM nodes WHERE name = ?1")
@@ -177,10 +177,10 @@ pub async fn login_ws(
     let Some(a) = get(&st, &id).await else {
         return fail(StatusCode::NOT_FOUND, "没有这个账号");
     };
-    if a.kind == "token" {
+    if a.provider == "claude" && a.kind != "endpoint" {
         return fail(
             StatusCode::CONFLICT,
-            "这个账号用的是长期 token，需要时更换 token 即可",
+            "请在原账号的 AMA 环境生成 setup-token，再从笔记本导入",
         );
     }
     if a.kind == "endpoint" {
@@ -189,10 +189,7 @@ pub async fn login_ws(
             "这个账号用的是自定义接口的密钥，需要时更换密钥即可",
         );
     }
-    let cmd = match a.provider.as_str() {
-        "claude" => "auth login",
-        _ => "login",
-    };
+    let cmd = "login";
     let home = directories::BaseDirs::new()
         .map_or_else(std::env::temp_dir, |b| b.home_dir().to_path_buf());
     let target = blazar_terminal::TerminalTarget::Command {

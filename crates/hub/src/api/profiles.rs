@@ -39,17 +39,18 @@ pub async fn probe_node(
     State(st): State<Shared>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let env: std::collections::BTreeMap<String, String> = if name == "local" {
-        Default::default()
-    } else {
-        crate::proxy::node_net_env(&st, &name)
-            .await
-            .into_iter()
-            .collect()
-    };
-    let h = st.transport(&name).health_with(&env).await?;
+    let env: std::collections::BTreeMap<String, String> =
+        if matches!(name.as_str(), "local" | "ama-0" | "ama-1") {
+            Default::default()
+        } else {
+            crate::proxy::node_net_env(&st, &name)
+                .await
+                .into_iter()
+                .collect()
+        };
+    let h = super::nodes::machine_health(&st, &name, &env).await?;
     if name != "local"
-        && let Ok(found) = blazar_runtime::discover(&st.transport(&name)).await
+        && let Ok(found) = crate::remote_cli::inventory(&st.transport(&name)).await
     {
         crate::remote_cli::store_agents(&st, &name, &found).await;
     }

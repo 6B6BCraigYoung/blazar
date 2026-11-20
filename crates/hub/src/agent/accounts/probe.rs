@@ -9,7 +9,7 @@ use crate::api::Shared;
 use crate::state::ServerEvent;
 
 use super::quota::{can_query_quota, refresh_quota};
-use super::{Account, QUOTA_ONLY, TOKEN_ENV, default_home, get};
+use super::{Account, QUOTA_ONLY, default_home, get};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Probe {
@@ -66,19 +66,17 @@ pub(super) fn shell(provider: &str, cmd: &str) -> String {
 }
 
 pub async fn probe(a: &Account) -> Probe {
-    let cmd = match a.provider.as_str() {
-        "claude" => "auth status --json 2>&1",
-        _ => "login status 2>&1",
-    };
+    if a.provider != "codex" {
+        return Probe::default();
+    }
+    let cmd = "login status 2>&1";
     let mut spec = ExecSpec::new("bash")
         .arg("-lc")
         .arg(shell(&a.provider, cmd));
     if let Some((k, v)) = a.env() {
         spec = spec.env(k, v);
     }
-    if let Some(p) = a.token_file() {
-        spec = spec.env_file(TOKEN_ENV, p);
-    }
+
     let fut = LocalTransport.exec(spec);
     let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(20), fut).await else {
         return Probe::default();
@@ -86,10 +84,7 @@ pub async fn probe(a: &Account) -> Probe {
     if out.code == 127 {
         return Probe::default();
     }
-    match a.provider.as_str() {
-        "claude" => parse_claude_status(&out.stdout),
-        _ => parse_codex_status(&out.stdout),
-    }
+    parse_codex_status(&out.stdout)
 }
 
 pub const FRESH_HOURS: i64 = 1;
@@ -228,7 +223,8 @@ async fn check_as(st: &Shared, a: &Account, just_signed_in: bool) -> Option<Acco
     if st.services == crate::services::Services::Isolated {
         return None;
     }
-    if QUOTA_ONLY.contains(&a.provider.as_str()) {
+    if a.provider == "claude" || QUOTA_ONLY.contains(&a.provider.as_str())
+    {
         return get(st, &a.id).await;
     }
     if a.kind == "endpoint" {
@@ -322,6 +318,10 @@ attributes:
     async fn a_rewritten_token_file_counts_as_signing_in_again() {
         let dir = tempfile::tempdir().unwrap();
         let a = Account {
+            native_config_dir: None,
+            native_login_email: None,
+            workspace_grant_revision: 0,
+            egress_node: None,
             id: "t".into(),
             provider: "claude".into(),
             label: "t".into(),

@@ -14,7 +14,9 @@ pub fn decide_approval(
     answers: Option<Value>,
     done: impl Fn() + 'static,
 ) {
-    send_decision(gate, id, allow, answers, true, done);
+    if gate.try_write().is_some_and(|mut g| g.begin(&id)) {
+        send_decision(gate, id, allow, answers, true, done);
+    }
 }
 
 fn send_decision(
@@ -25,9 +27,6 @@ fn send_decision(
     announce: bool,
     done: impl Fn() + 'static,
 ) {
-    if !gate.write().begin(&id) {
-        return;
-    }
     spawn_local(async move {
         let mut body = json!({ "allow": allow, "message": "" });
         if let Some(a) = answers {
@@ -56,6 +55,9 @@ pub fn allow_always(
     workspace: String,
     done: impl Fn() + 'static,
 ) {
+    if !gate.try_write().is_some_and(|mut g| g.begin(&id)) {
+        return;
+    }
     spawn_local(async move {
         let (tool, pattern) = crate::chat_model::always_rule(&request);
         let what = if pattern.is_empty() {
@@ -75,6 +77,7 @@ pub fn allow_always(
         )
         .await;
         if ok != Some(1) {
+            gate.try_update(|g| g.complete(&id, false));
             return;
         }
         match api::send::<Value>(
@@ -91,7 +94,10 @@ pub fn allow_always(
                     done();
                 });
             }
-            Err(e) => toast_error("没能加上这条规则", &e),
+            Err(e) => {
+                gate.try_update(|g| g.complete(&id, false));
+                toast_error("没能加上这条规则", &e);
+            }
         }
     });
 }

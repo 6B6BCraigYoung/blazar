@@ -61,11 +61,20 @@ struct Stale {
     agent: String,
     offset: i64,
     created: String,
+    native: bool,
 }
 
 impl Stale {
+    fn transport(&self, st: &Shared) -> std::sync::Arc<dyn blazar_transport::NodeTransport> {
+        if self.native {
+            blazar_transport::detached::isolated_local()
+        } else {
+            st.transport(&self.node)
+        }
+    }
+
     fn run(&self, st: &Shared) -> DetachedRun {
-        DetachedRun::attach(st.transport(&self.node), self.dir.clone(), self.sid.clone())
+        DetachedRun::attach(self.transport(st), self.dir.clone(), self.sid.clone())
     }
 }
 
@@ -75,14 +84,24 @@ struct Settled {
     failed: Option<String>,
 }
 
-type Row = (String, String, String, String, String, String, i64, String);
+type Row = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    bool,
+);
 
 async fn stale(st: &Shared, thread: Option<(&str, &str)>) -> Vec<Stale> {
     let since = (Utc::now() - chrono::Duration::days(LOOKBACK_DAYS)).to_rfc3339();
     let (ws, thread) = thread.unzip();
     sqlx::query_as::<_, Row>(
         "SELECT id, workspace_id, COALESCE(thread_id, id), COALESCE(node, 'local'), run_dir,
-                runtime_kind, out_offset, created_at
+                runtime_kind, out_offset, created_at, claude_execution_node IS NOT NULL
          FROM sessions
          WHERE status <> 'running' AND exit_code IS NULL AND run_dir IS NOT NULL
            AND created_at > ?1
@@ -97,27 +116,31 @@ async fn stale(st: &Shared, thread: Option<(&str, &str)>) -> Vec<Stale> {
     .unwrap_or_default()
     .into_iter()
     .map(
-        |(sid, ws, thread, node, dir, agent, offset, created)| Stale {
+        |(sid, ws, thread, node, dir, agent, offset, created, native)| Stale {
             sid,
             ws,
             thread,
-            node,
+            node: if native { "local".into() } else { node },
             dir,
             agent,
             offset,
             created,
+            native,
         },
     )
     .collect()
 }
 
 async fn still_running(st: &Shared, rows: Vec<Stale>) -> Vec<Stale> {
-    let mut by_node: BTreeMap<String, Vec<Stale>> = BTreeMap::new();
+    let mut by_node: BTreeMap<(String, bool), Vec<Stale>> = BTreeMap::new();
     for r in rows {
-        by_node.entry(r.node.clone()).or_default().push(r);
+        by_node
+            .entry((r.node.clone(), r.native))
+            .or_default()
+            .push(r);
     }
     let mut live = Vec::new();
-    for (node, rows) in by_node {
+    for ((node, _), rows) in by_node {
         let items: Vec<ProbeItem> = rows
             .iter()
             .map(|r| ProbeItem {
@@ -125,7 +148,7 @@ async fn still_running(st: &Shared, rows: Vec<Stale>) -> Vec<Stale> {
                 ..ProbeItem::default()
             })
             .collect();
-        let transport = st.transport(&node);
+        let transport = rows[0].transport(st);
         match tokio::time::timeout(PROBE_TIMEOUT, probe_many(&transport, &items)).await {
             Ok(Ok(probed)) => live.extend(
                 rows.into_iter()
@@ -219,6 +242,7 @@ async fn take_back_one(st: &Shared, r: &Stale) -> bool {
             dir: r.dir.clone(),
             offset: u64::try_from(r.offset).unwrap_or(0),
             agent: r.agent.clone(),
+            native: r.native,
         },
     )
     .await;
@@ -264,7 +288,8 @@ async fn settle(
         if !alive_now(st, r).await {
             continue;
         }
-        let followable = CliRuntime::by_id(st.transport(&r.node), &r.agent).is_some();
+        // A recovered native helper's original Hub lease cannot be renewed.
+        let followable = !r.native && CliRuntime::by_id(r.transport(st), &r.agent).is_some();
         let wanted = verdict(
             &r.sid,
             newest.as_deref(),
@@ -323,10 +348,13 @@ pub async fn take_back(st: &Shared, ws: &str, thread: &str) -> bool {
     !live.is_empty() && settle(st, ws, thread, live, true, true).await.took_back
 }
 
-pub async fn clear(st: &Shared, ws: &str, thread: &str) -> Result<(), String> {
+pub async fn clear(st: &Shared, ws: &str, thread: &str, allow_stop: bool) -> Result<(), String> {
     let rows = stale(st, Some((ws, thread))).await;
     if rows.is_empty() {
         return Ok(());
+    }
+    if !allow_stop {
+        return Err("A prior process in this conversation has no confirmed exit".into());
     }
     let live = still_running(st, rows).await;
     if live.is_empty() {

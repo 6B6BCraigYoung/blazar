@@ -18,10 +18,14 @@ pub struct Session {
 
 impl Session {
     pub fn new(db: &Path, dev_origin: Option<String>) -> anyhow::Result<Self> {
-        let token_file = std::env::var_os("BLAZAR_HUB_TOKEN_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        let token_file = Self::configured_token_file();
         Self::with_token_file(db, dev_origin, token_file.as_deref())
+    }
+
+    pub(crate) fn configured_token_file() -> Option<PathBuf> {
+        std::env::var_os("BLAZAR_HUB_TOKEN_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
     }
 
     pub fn with_token_file(
@@ -95,16 +99,18 @@ impl Session {
     }
 
     fn authorized(&self, request: &Request) -> bool {
-        if let Some(token) = request
-            .headers()
+        self.authorized_headers(request.headers())
+    }
+
+    pub(crate) fn authorized_headers(&self, headers: &axum::http::HeaderMap) -> bool {
+        if let Some(token) = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
         {
             return self.matches(token);
         }
-        request
-            .headers()
+        headers
             .get_all(header::COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok())
@@ -183,7 +189,7 @@ fn restrict(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn loopback_peer(request: &Request) -> bool {
+pub(crate) fn loopback_peer(request: &Request) -> bool {
     request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -235,21 +241,6 @@ pub async fn guard(State(st): State<Shared>, request: Request, next: Next) -> Re
             .into_response();
     }
     let path = request.uri().path().to_owned();
-    if path == crate::fleet::PATH {
-        let fleet_token = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|token| st.fleet.grant(token).is_some());
-        if !fleet_token && !session.authorized(&request) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                axum::Json(serde_json::json!({"error":"调度令牌无效或已过期"})),
-            )
-                .into_response();
-        }
-    }
     let webhook = request.method() == Method::POST
         && path
             .strip_prefix("/api/webhooks/")

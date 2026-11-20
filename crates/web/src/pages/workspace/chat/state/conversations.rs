@@ -33,6 +33,12 @@ impl Chat {
         let before = view.as_deref().and_then(|v| self.status_of(v));
         if let Ok(mut t) = api::get::<Vec<Thread>>(&format!("/api/workspaces/{ws}/sessions")).await
         {
+            if let Some(id) = view.as_deref()
+                && !t.iter().any(|r| r.id == id)
+                && let Some(row) = self.fetch_thread(id).await
+            {
+                t.push(row);
+            }
             if let Some(v) = view.as_deref()
                 && let Some(now) = self.status_of(v)
                 && before.as_ref() != Some(&now)
@@ -41,6 +47,49 @@ impl Chat {
                 x.status = Some(now);
             }
             let _ = self.threads.try_set(t);
+        }
+    }
+
+    async fn fetch_thread(self, id: &str) -> Option<Thread> {
+        let url = format!(
+            "/api/workspaces/{}/sessions?thread={}",
+            api::enc(&self.ws_id()),
+            api::enc(id)
+        );
+        // Older hubs ignore the query. Always verify the row's identity.
+        api::get::<Vec<Thread>>(&url)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|row| row.id == id)
+    }
+
+    fn confirm_view(self, id: Option<&str>) {
+        if let Some(id) = id
+            && !self
+                .threads
+                .with_untracked(|ts| ts.iter().any(|t| t.id == id))
+        {
+            self.view_confirmed.set(None);
+            let id = id.to_owned();
+            self.spawn(async move {
+                let row = self.fetch_thread(&id).await;
+                if self.view.try_get_untracked().flatten().as_ref() != Some(&id) {
+                    return;
+                }
+                if let Some(row) = row {
+                    self.threads.update(|ts| {
+                        if !ts.iter().any(|t| t.id == id) {
+                            ts.push(row);
+                        }
+                    });
+                    self.view_confirmed.set(Some(true));
+                } else {
+                    self.view_confirmed.set(Some(false));
+                }
+            });
+        } else {
+            self.view_confirmed.set(Some(true));
         }
     }
 
@@ -67,6 +116,7 @@ impl Chat {
                 .and_then(|x| match x.profile.as_deref() {
                     Some(p) if !p.is_empty() => Some(format!("p:{p}")),
                     _ if x.auto => Some(AUTO_AGENT.to_owned()),
+                    _ if x.runtime == "claude_cli" => Some("r:claude".into()),
                     _ => (!x.runtime.is_empty()).then(|| format!("r:{}", x.runtime)),
                 })
         })
@@ -144,7 +194,7 @@ impl Chat {
                         .with_untracked(|t| t.first().map(|x| x.id.clone())),
                 );
             }
-            let target = requested.get_untracked().filter(|id| known.contains(id));
+            let target = requested.get_untracked().or_else(|| saved.active.clone());
             if let Some(id) = &target
                 && !ids.contains(&Some(id.clone()))
             {
@@ -159,7 +209,8 @@ impl Chat {
             };
             let _ = self.tabs.try_set(ids);
             let _ = self.fresh.try_set(active.is_none());
-            let _ = self.view.try_set(active);
+            let _ = self.view.try_set(active.clone());
+            self.confirm_view(active.as_deref());
             self.load_history();
             let _ = ready.try_set(true);
         });
@@ -167,7 +218,10 @@ impl Chat {
     }
 
     pub fn activate(self, id: Option<String>) {
-        if id.is_none()
+        if let Some(agent) = untrack(|| self.pinned_agent(id.as_deref())) {
+            self.agent.set(agent);
+            self.perm.set(String::new());
+        } else if id.is_none()
             && self.routing.get_untracked() == Some(true)
             && self.agent.get_untracked() != AUTO_AGENT
         {
@@ -182,7 +236,8 @@ impl Chat {
             }
         });
         self.fresh.set(id.is_none());
-        self.view.set(id);
+        self.view.set(id.clone());
+        self.confirm_view(id.as_deref());
         self.save_tabs();
         self.load_history();
     }
@@ -393,7 +448,9 @@ impl Chat {
     pub fn load_queue(self) {
         let ws = self.ws_id();
         self.spawn(async move {
-            if let Ok(q) = api::get::<Vec<Queued>>(&format!("/api/workspaces/{ws}/queue")).await {
+            if let Ok(q) =
+                api::get::<Vec<Queued>>(&format!("/api/workspaces/{ws}/queue?bound=1")).await
+            {
                 let _ = self.queue.try_set(q);
             }
         });
@@ -550,27 +607,26 @@ impl Chat {
         Effect::new(move |_| {
             let Some(id) = self.view.get() else {
                 synced.set_value(None);
+                if let Some(agent) = self.pinned_agent(None)
+                    && agent != self.agent.get_untracked()
+                {
+                    self.agent.set(agent);
+                }
                 return;
             };
-            if self.fresh.get() || synced.with_value(|s| s.as_deref() == Some(id.as_str())) {
+            self.acc_rev.track();
+            let pinned = self.pinned_agent(Some(&id));
+            if self.fresh.get()
+                || (pinned.is_none() && synced.with_value(|s| s.as_deref() == Some(id.as_str())))
+            {
                 return;
             }
-            if let Some(agent) = self.thread_agent(&id) {
+            if let Some(agent) = pinned.or_else(|| self.thread_agent(&id)) {
                 synced.set_value(Some(id));
                 if agent != self.agent.get_untracked() {
                     self.agent.set(agent);
                     self.perm.set(String::new());
                 }
-            }
-        });
-        Effect::new(move |_| {
-            let rt = self.runtime();
-            let acc = self.acc_sel();
-            if acc.is_empty() || acc == "auto" {
-                return;
-            }
-            if self.account(&acc).is_some_and(|a| a.provider != rt) {
-                self.set_acc_sel("", self.view.get_untracked().as_deref());
             }
         });
     }

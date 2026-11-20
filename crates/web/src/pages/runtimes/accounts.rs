@@ -100,17 +100,20 @@ pub(crate) fn quota(a: &Account) -> AnyView {
             .into_any(),
         };
     }
+    let from_sessions = a.provider == "claude" && a.kind == "token";
     if a.windows.is_empty() {
         let hint = if super::CLI_QUOTA.contains(&a.provider.as_str()) {
             "还没查到 —— 点右边的「刷新额度」"
-        } else if a.kind == "token" || a.provider == "codex" {
+        } else if from_sessions {
+            "Claude 会话上报额度后会在这里显示。"
+        } else if a.provider == "codex" {
             "还没查过 —— 「⋯」里点「刷新额度」"
         } else {
             "还没有数据 —— 用它跑一次对话就有了"
         };
         return view! {
             <span class="muted small" title=hint>
-                "暂无数据"
+                {if from_sessions { "待会话上报" } else { "暂无数据" }}
             </span>
         }
         .into_any();
@@ -127,8 +130,13 @@ pub(crate) fn quota(a: &Account) -> AnyView {
             } else {
                 "ok"
             };
+            let recorded = w
+                .observed_at
+                .as_deref()
+                .filter(|_| from_sessions)
+                .map(|at| format!("{}记录（{at}）", fmt::ago(at)));
             view! {
-                <div class="qbar" data-lvl=lvl>
+                <div class="qbar" data-lvl=lvl title=recorded>
                     <span class="l">{fmt::window_label(&w.name)}</span>
                     <span class="t">
                         <i style=format!("width:{pct}%")></i>
@@ -139,7 +147,12 @@ pub(crate) fn quota(a: &Account) -> AnyView {
             }
         })
         .collect_view();
-    view! { <div class="runtime-quota-bars">{bars}</div> }.into_any()
+    view! {
+        <div class="runtime-quota-bars">
+            {from_sessions.then(|| view! { <span class="muted small" style="grid-column: 1 / -1">"上次记录 · 随会话更新"</span> })}
+            {bars}
+        </div>
+    }.into_any()
 }
 
 #[component]
@@ -161,6 +174,14 @@ pub(super) fn AccountRow(
     let usable = a.usable();
     let tok = a.kind == "token";
     let ep = a.kind == "endpoint";
+    let pending = a.registration_needed();
+    let route = a.claude_ama().map(|node| {
+        if a.native_claude() {
+            format!("原生 CLI · {node}")
+        } else {
+            format!("签发环境 · {node}")
+        }
+    });
     let title = [
         a.email.clone().unwrap_or_else(|| {
             if a.builtin {
@@ -181,6 +202,8 @@ pub(super) fn AccountRow(
             "自定义接口".into()
         } else if a.linked.is_some() {
             "引用别处的长期 token".into()
+        } else if a.native_claude() {
+            "AMA 上的原生 CLI 登录".into()
         } else if tok {
             "长期 token".into()
         } else {
@@ -209,7 +232,7 @@ pub(super) fn AccountRow(
                         .0
                     }
                     (Some(true), _) => format!(
-                        "{} 现在用「{}」，终端和 Cursor 也换过去了",
+                        "{} 现在用「{}」，终端里的 Codex 已同步",
                         provider_label(&a.provider),
                         a.label
                     ),
@@ -328,7 +351,7 @@ pub(super) fn AccountRow(
                                 }
                                     .await;
                                 if let Err(e) = r {
-                                    toast_error("删除失败", &e);
+                                    toast_error("账号操作失败", &e);
                                 }
                                 let _ = busy.try_set(false);
                             });
@@ -347,14 +370,43 @@ pub(super) fn AccountRow(
         .as_ref()
         .map(|e| format!("{} · {}", e.host(), e.default_model))
         .or_else(|| a.email.clone().filter(|e| !e.is_empty()));
-    let signed_out = !a.disabled && a.status == "logged_out";
+    let signed_out = !a.disabled && pending.is_none() && a.status == "logged_out";
     let expired = signed_out && a.checked_at.is_some();
+    let enroll_account = a.clone();
     let a_login = a.clone();
     let sign_in = move |_| {
         if busy.get_untracked() {
             return;
         }
-        if a_login.kind == "token" || a_login.kind == "endpoint" {
+        if a_login.native_claude() {
+            let a = a_login.clone();
+            busy.set(true);
+            spawn_local(async move {
+                let message = format!(
+                    "请先在 {} 确认 CLI 使用 {}。恢复后，这个账号可以接收新任务，启动时会再次核对身份。此前的待发消息需手动处理。",
+                    a.egress_node.as_deref().unwrap_or_default(),
+                    a.native_login_email.as_deref().unwrap_or_default()
+                );
+                if dialog::ask(
+                    &format!("恢复使用「{}」？", a.label),
+                    &message,
+                    vec![Choice::plain("取消"), Choice::plain("已核实，恢复使用")],
+                )
+                .await
+                    == Some(1)
+                {
+                    match api::send::<Value>(
+                        "POST",
+                        &format!("/api/accounts/{}/native-recovery", api::enc(&a.id)),
+                        &json!({"workspace_grant_revision": a.workspace_grant_revision, "checked_at": a.checked_at}),
+                    ).await {
+                        Ok(_) => toast("已恢复使用，新会话将核对此账号"),
+                        Err(e) => toast_error("未能恢复使用", &e),
+                    }
+                }
+                let _ = busy.try_set(false);
+            });
+        } else if a_login.provider == "claude" {
             form.set(Some(Form::Token(a_login.clone())));
         } else {
             login(&a_login);
@@ -375,6 +427,13 @@ pub(super) fn AccountRow(
             <span class="name">
                 <b title=title>{a.label.clone()}</b>
                 {email.map(|e| view! { <div class="acc-sub">{e}</div> })}
+                {a.native_config_dir.clone().map(|path| {
+                    let label = format!("CLI 配置目录 · {path}");
+                    view! { <div class="acc-sub" title=label.clone()>{label.clone()}</div> }
+                })}
+                {a.native_login_email.clone().map(|email| view! {
+                    <div class="acc-sub">{format!("原生 CLI 登录邮箱 · {email}")}</div>
+                })}
                 {(!blocks.is_empty())
                     .then(|| {
                         view! {
@@ -431,13 +490,23 @@ pub(super) fn AccountRow(
             </span>
             <span class="acc-state">
                 {status(&a)}
+                {route.map(|text| view! { <span class="muted small">{text}</span> })}
+                {pending.map(|hint| view! {
+                    <span class="muted small">{hint}</span>
+                    <button type="button" class="btn small" aria-haspopup="dialog"
+                        disabled=move || busy.get() on:click=move |_| form.set(Some(Form::NativeEnrollment(enroll_account.clone())))>
+                        "登记原 AMA 账号…"
+                    </button>
+                })}
                 {signed_out
                     .then(|| {
                         view! {
                             <button class="btn small" disabled=move || busy.get() on:click=sign_in>
                                 {if ep {
                                     "更换密钥"
-                                } else if expired {
+                                } else if a.native_claude() {
+                                    "恢复使用…"
+                                } else if a.provider == "claude" { "导入 token" } else if expired {
                                     "重新登录"
                                 } else {
                                     "登录…"
@@ -458,7 +527,7 @@ pub(super) fn AccountRow(
                                 class="btn small"
                                 on:click=on_use
                                 disabled=move || busy.get() || !usable
-                                title=(!usable).then_some("请先登录或更新账号凭据")
+                                title=(!usable).then_some(pending.unwrap_or("请先核对账号状态"))
                             >
                                 {move || if busy.get() { "切换中…" } else { "使用" }}
                             </button>
@@ -487,22 +556,14 @@ pub(super) fn AccountRow(
                                 }
                             }
                         >
-                            {(!tok && !ep)
+                            {(a.provider != "claude" && !tok && !ep)
                                 .then(|| item(
                                     if a.status == "ok" { "重新登录" } else { "登录" },
                                     false,
                                     "login",
                                 ))}
-                            {(tok || a.provider == "codex")
+                            {(a.provider == "codex")
                                 .then(|| item("刷新额度", false, "quota"))}
-                            {ep.then(|| item("检查连接", false, "check"))}
-                            {ep.then(|| item("更换密钥", false, "key"))}
-                            {(a.provider == "claude" && !ep)
-                                .then(|| item(
-                                    if tok { "更换 token" } else { "改用长期 token" },
-                                    false,
-                                    "token",
-                                ))}
                             {tok.then(|| item("订阅类型", false, "plan"))}
                             {item("重命名", false, "rename")}
                             {item(if a.disabled { "启用" } else { "停用" }, false, "toggle")}

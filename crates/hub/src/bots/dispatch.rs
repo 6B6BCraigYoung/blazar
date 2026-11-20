@@ -182,13 +182,14 @@ pub async fn dispatch_one(st: &Shared, bot: &Bot) {
             return;
         };
         let delivered = if live.idle {
-            crate::run::send_to_idle(st, ws, None, None, &text, &text, &[])
+            crate::run::send_to_idle(st, ws, None, None, None, &text, &text, &[])
                 .await
-                .is_some()
+                .is_ok_and(|turn| turn.is_some())
         } else {
-            crate::run::interject(st, sid, &text, &text, &[])
-                .await
-                .is_ok()
+            crate::run::session_target_matches(st, sid, None, None).await
+                && crate::run::interject(st, sid, &text, &text, &[])
+                    .await
+                    .is_ok()
         };
         if delivered {
             let ids: Vec<String> = deliverable.iter().map(|m| m.id.clone()).collect();

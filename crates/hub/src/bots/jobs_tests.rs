@@ -518,6 +518,7 @@ async fn session_jobs_resume_an_idle_thread_and_interject_into_a_running_one() {
                 interrupted_at: None,
                 bg: Default::default(),
                 idle: false,
+                test_review_until: None,
                 app: Default::default(),
             }),
         })
@@ -552,6 +553,7 @@ async fn session_jobs_that_ask_for_the_inbox_land_there_with_their_thread() {
         owner,
         Owner::Session {
             thread: "thread-a".into(),
+            source: Some(sid.clone()),
             workspace: h.ws.clone()
         }
     );
@@ -571,6 +573,7 @@ async fn session_jobs_that_ask_for_the_inbox_land_there_with_their_thread() {
     let done = h.settle(&job.id).await;
     assert_eq!((done.status.as_str(), done.exit_code), ("done", Some(0)));
     assert_eq!(done.owner_label(), "scratch");
+    assert_eq!(done.source_session_id.as_deref(), Some(sid.as_str()));
     let thread: Option<String> =
         sqlx::query_scalar("SELECT thread_id FROM inbox WHERE kind = 'job'")
             .fetch_one(h.st.db.pool())
@@ -588,6 +591,7 @@ async fn wake_falls_back_to_the_inbox_when_the_thread_is_gone() {
             "true",
             &Owner::Session {
                 thread: "vanished".into(),
+                source: None,
                 workspace: String::new(),
             },
         )
@@ -598,6 +602,177 @@ async fn wake_falls_back_to_the_inbox_when_the_thread_is_gone() {
             .await,
         1
     );
+}
+
+async fn job_account(h: &Hub, id: &str) -> crate::accounts::Account {
+    // Both synthetic accounts live on the same AMA; the node alone cannot
+    // distinguish which account may receive the output.
+    sqlx::query(
+        "INSERT INTO accounts (id,provider,display_name,auth_mode,status,created_at,
+                               config_dir,egress_node,native_config_dir,native_login_email)
+         VALUES (?1,'claude',?1,'token','unknown','0',?2,'ama-0',?3,?4)",
+    )
+    .bind(id)
+    .bind(h.root.path().join(id).to_str().unwrap())
+    .bind(format!("/fixture/ama/{id}"))
+    .bind(format!("{id}@example.invalid"))
+    .execute(h.st.db.pool())
+    .await
+    .unwrap();
+    crate::accounts::get(&h.st, id).await.unwrap()
+}
+
+async fn job_turn(h: &Hub, thread: &str, account: &crate::accounts::Account) -> String {
+    let sid = h.session(thread).await;
+    sqlx::query(
+        "UPDATE sessions SET account_id=?1,claude_credential_tag=?2,claude_execution_node=?3,
+         claude_location_grant=(SELECT claude_location_grant FROM workspaces WHERE id=sessions.workspace_id)
+         WHERE id=?4",
+    )
+    .bind(&account.id).bind(account.native_binding_tag().unwrap())
+    .bind(&account.egress_node).bind(&sid).execute(h.st.db.pool()).await.unwrap();
+    sid
+}
+
+async fn session_job(h: &Hub, thread: &str, source: Option<&str>) -> Job {
+    sqlx::query(
+        "INSERT INTO jobs (id,owner_kind,session_id,source_session_id,workspace_id,node_id,kind,
+                           label,status,notify,created_at,updated_at)
+         VALUES ('synthetic','session',?1,?2,?3,'n-local','register','offline fixture','done','wake','0','0')",
+    )
+    .bind(thread).bind(source).bind(&h.ws).execute(h.st.db.pool()).await.unwrap();
+    get(&h.st, "synthetic").await.unwrap()
+}
+
+async fn assert_job_stays_in_inbox(h: &Hub, job: &Job) {
+    let thread = job.session_id.as_deref().unwrap();
+    assert!(
+        announce::recipient(&h.st, thread, job.source_session_id.as_deref())
+            .await
+            .is_err()
+    );
+    let sessions = h.count("SELECT COUNT(*) FROM sessions").await;
+    announce(&h.st, job, "synthetic result for the notebook").await;
+    let (body, workspace, inbox_thread, session): (String,String,String,Option<String>) = sqlx::query_as(
+        "SELECT body,workspace_id,thread_id,session_id FROM inbox WHERE kind='job' AND ref_id=?"
+    ).bind(&job.id).fetch_one(h.st.db.pool()).await.unwrap();
+    assert!(body.contains("synthetic result for the notebook"));
+    assert_eq!(
+        (workspace.as_str(), inbox_thread.as_str(), session),
+        (h.ws.as_str(), thread, None)
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM sessions").await, sessions);
+    assert_eq!(h.count("SELECT COUNT(*) FROM queued_messages").await, 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM events").await, 0);
+    assert!(h.st.running.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn job_origin_selects_the_latest_turn_in_the_same_native_binding() {
+    let h = hub().await;
+    let a = job_account(&h, "job-a").await;
+    let original = job_turn(&h, "work", &a).await;
+    let latest = job_turn(&h, "work", &a).await;
+    job_turn(&h, "other", &a).await;
+    sqlx::query("UPDATE sessions SET runtime_kind='claude_cli' WHERE id=?")
+        .bind(&original)
+        .execute(h.st.db.pool())
+        .await
+        .unwrap();
+    let job = session_job(&h, "work", Some(&original)).await;
+    let target = announce::recipient(&h.st, "work", job.source_session_id.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(target.session_id().unwrap().to_string(), latest);
+}
+
+#[tokio::test]
+async fn job_origin_cannot_deliver_to_a_different_account_on_the_same_ama() {
+    let h = hub().await;
+    let a = job_account(&h, "job-a").await;
+    let b = job_account(&h, "job-b").await;
+    let origin = job_turn(&h, "work", &a).await;
+    let latest = job_turn(&h, "work", &b).await;
+    assert!(
+        announce::recipient(&h.st, "work", Some(&latest))
+            .await
+            .is_ok()
+    );
+    let job = session_job(&h, "work", Some(&origin)).await;
+    assert_job_stays_in_inbox(&h, &job).await;
+}
+
+#[tokio::test]
+async fn job_origin_cannot_cross_a_replacement_credential_for_the_same_account() {
+    let h = hub().await;
+    let a = job_account(&h, "job-a").await;
+    let origin = job_turn(&h, "work", &a).await;
+    let same = job_turn(&h, "work", &a).await;
+    sqlx::query(
+        "UPDATE accounts SET workspace_grant_revision=workspace_grant_revision+1 WHERE id=?",
+    )
+    .bind(&a.id)
+    .execute(h.st.db.pool())
+    .await
+    .unwrap();
+    // The two old session snapshots still agree with each other after rotation.
+    assert!(
+        announce::recipient(&h.st, "work", Some(&origin))
+            .await
+            .is_err()
+    );
+    let renewed = crate::accounts::get(&h.st, &a.id).await.unwrap();
+    let latest = job_turn(&h, "work", &renewed).await;
+    assert!(
+        announce::recipient(&h.st, "work", Some(&latest))
+            .await
+            .is_ok()
+    );
+    assert!(
+        announce::recipient(&h.st, "work", Some(&same))
+            .await
+            .is_err()
+    );
+    let job = session_job(&h, "work", Some(&origin)).await;
+    assert_job_stays_in_inbox(&h, &job).await;
+}
+
+#[tokio::test]
+async fn job_origin_missing_from_an_older_job_keeps_output_in_the_notebook_inbox() {
+    let h = hub().await;
+    let a = job_account(&h, "job-a").await;
+    let latest = job_turn(&h, "work", &a).await;
+    assert!(
+        announce::recipient(&h.st, "work", Some(&latest))
+            .await
+            .is_ok()
+    );
+    let job = session_job(&h, "work", None).await;
+    assert_job_stays_in_inbox(&h, &job).await;
+}
+
+#[tokio::test]
+async fn job_origin_cannot_follow_a_thread_to_a_relocated_workspace() {
+    let h = hub().await;
+    let a = job_account(&h, "job-a").await;
+    let origin = job_turn(&h, "work", &a).await;
+    let moved = h.root.path().join("moved-workspace");
+    std::fs::create_dir(&moved).unwrap();
+    // Use the ordinary relocation trigger so only the new turn has the new grant.
+    sqlx::query("UPDATE workspaces SET path=? WHERE id=?")
+        .bind(moved.to_str().unwrap())
+        .bind(&h.ws)
+        .execute(h.st.db.pool())
+        .await
+        .unwrap();
+    let latest = job_turn(&h, "work", &a).await;
+    assert!(
+        announce::recipient(&h.st, "work", Some(&latest))
+            .await
+            .is_ok()
+    );
+    let job = session_job(&h, "work", Some(&origin)).await;
+    assert_job_stays_in_inbox(&h, &job).await;
 }
 
 #[tokio::test]
@@ -706,6 +881,7 @@ fn verdicts_follow_the_run_state() {
         bot_handle: None,
         bot_name: None,
         session_id: None,
+        source_session_id: None,
         owner_workspace: None,
         workspace_id: None,
         workspace_name: None,

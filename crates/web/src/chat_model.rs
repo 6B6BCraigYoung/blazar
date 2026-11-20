@@ -25,6 +25,61 @@ pub use tools::{
     write_preview,
 };
 
+/// Account known to the composer ahead of dispatch. A fresh automatic selection is resolved by the hub.
+pub fn claude_picker_account<'a>(
+    requested: Option<&'a str>,
+    prior_token: Option<&'a str>,
+    configured: Option<&'a str>,
+) -> Option<&'a str> {
+    let selection = match requested {
+        Some("auto") => return prior_token,
+        Some(id) if !id.is_empty() => id,
+        _ => prior_token.or(configured).unwrap_or("default"),
+    };
+    match selection {
+        "auto" => None,
+        "" | "default" => Some("claude-default"),
+        id => Some(id),
+    }
+}
+
+pub fn claude_mode_allowed(mode: &str, native: bool) -> bool {
+    !native || matches!(mode, "default" | "plan" | "acceptEdits")
+}
+
+#[cfg(test)]
+#[test]
+fn permission_menu_uses_only_a_resolved_native_selection() {
+    assert_eq!(
+        claude_picker_account(Some("legacy"), Some("native"), Some("native")),
+        Some("legacy")
+    );
+    assert_eq!(
+        claude_picker_account(Some("auto"), Some("native"), Some("legacy")),
+        Some("native")
+    );
+    assert_eq!(
+        claude_picker_account(Some("auto"), None, Some("native")),
+        None
+    );
+    assert_eq!(claude_picker_account(None, None, Some("auto")), None);
+    assert_eq!(
+        claude_picker_account(None, None, None),
+        Some("claude-default")
+    );
+    assert_eq!(
+        claude_picker_account(Some("default"), Some("native"), None),
+        Some("claude-default")
+    );
+    for mode in ["default", "plan", "acceptEdits"] {
+        assert!(claude_mode_allowed(mode, true));
+    }
+    for mode in ["auto", "bypassPermissions"] {
+        assert!(!claude_mode_allowed(mode, true));
+        assert!(claude_mode_allowed(mode, false));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Row {
     pub session_id: String,

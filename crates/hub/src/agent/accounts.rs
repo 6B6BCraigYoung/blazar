@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 
 use crate::api::Shared;
@@ -25,8 +26,8 @@ pub use failover::{
 };
 pub use login::{LoginQuery, login_ws, node_login_ws};
 pub use manage::{
-    NewAccount, NewToken, PLANS, Patch, check_all, check_one, clear_model_block, create, list,
-    remove, set_token, update, valid_token,
+    LocalSubscriptionImport, NewAccount, NewToken, PLANS, Patch, check_all, check_one, clear_model_block, create, import_subscription, list,
+    recover_native, remove, set_token, update, valid_token,
 };
 pub use mode::{
     GlobalBody, MenuChoice, MenuProvider, Mode, choose, global_get, global_put, menu_state,
@@ -47,7 +48,8 @@ pub const PROVIDERS: &[&str] = &["claude", "codex"];
 pub const QUOTA_ONLY: &[&str] = &["devin", "droid"];
 
 pub const TOKEN_FILE: &str = ".blazar-oauth-token";
-const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub(crate) const NATIVE_ENROLLMENT_REQUIRED: &str =
+    "请在笔记本账号页为已导入的 setup-token 登记原 AMA、已有 Claude 配置目录和登录邮箱";
 
 #[must_use]
 pub fn env_key(provider: &str) -> Option<&'static str> {
@@ -154,6 +156,10 @@ fn root(st: &Shared) -> PathBuf {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Account {
+    pub native_config_dir: Option<String>,
+    pub native_login_email: Option<String>,
+    pub workspace_grant_revision: i64,
+    pub egress_node: Option<String>,
     pub id: String,
     pub provider: String,
     pub label: String,
@@ -175,9 +181,54 @@ pub struct Account {
     pub endpoint: Option<Endpoint>,
 }
 
+/// Identifies the explicitly enrolled CLI location and its current workspace grant.
+#[must_use]
+pub fn native_binding_tag(
+    account: &str,
+    node: &str,
+    dir: &str,
+    email: &str,
+    revision: i64,
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"blazar/claude/native-cli-binding/v1\0");
+    for field in [account, node, dir, email] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.update(revision.to_be_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+pub(crate) fn valid_native_identity(dir: &str, email: &str) -> bool {
+    manage::valid_native_dir(dir) && (email.is_empty() || manage::native_email(email).as_deref() == Some(email))
+}
+
 impl Account {
+    pub fn native_binding_tag(&self) -> Option<String> {
+        if self.provider != "claude" || self.kind != "token" || self.linked.is_some() {
+            return None;
+        }
+        let dir = self.native_config_dir.as_deref()?;
+        let email = self.native_login_email.as_deref().unwrap_or_default();
+        if !valid_native_identity(dir, email) {
+            return None;
+        }
+        Some(native_binding_tag(
+            &self.id,
+            self.egress_node.as_deref().filter(|n| matches!(*n,"ama-0" | "ama-1"))?,
+            dir,
+            email,
+            self.workspace_grant_revision,
+        ))
+    }
+
     pub(crate) fn usable(&self) -> bool {
-        !self.disabled && self.status != "logged_out"
+        !self.disabled
+            && self.status != "logged_out"
+            && (self.provider != "claude"
+                || self.endpoint.is_some()
+                || self.native_binding_tag().is_some())
     }
 
     fn env(&self) -> Option<(String, String)> {
@@ -186,7 +237,7 @@ impl Account {
     }
 
     fn token_file(&self) -> Option<PathBuf> {
-        (self.kind == "token")
+        (self.kind == "token" && self.native_login_email.is_none())
             .then(|| {
                 self.config_dir
                     .as_ref()
@@ -198,11 +249,17 @@ impl Account {
     fn secret_file(&self) -> Option<(String, PathBuf)> {
         let dir = PathBuf::from(self.config_dir.as_ref()?);
         match self.kind.as_str() {
-            "token" => Some((TOKEN_ENV.to_owned(), dir.join(TOKEN_FILE))),
             "endpoint" => Some((endpoint::KEY_ENV.to_owned(), dir.join(KEY_FILE))),
             _ => None,
         }
     }
+}
+
+/// Inventory and general machine health never need an enrolled Claude identity.
+pub(crate) async fn has_ama_accounts(st: &crate::state::AppState) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE provider='claude' AND auth_mode='token' AND egress_node IS NOT NULL)",
+    ).fetch_one(st.db.pool()).await.unwrap_or(true)
 }
 
 fn linked_from(dir: &str) -> Option<String> {
@@ -211,7 +268,7 @@ fn linked_from(dir: &str) -> Option<String> {
         .map(|p| p.display().to_string())
 }
 
-fn from_row(r: &sqlx::sqlite::SqliteRow) -> Account {
+pub(crate) fn from_row(r: &sqlx::sqlite::SqliteRow) -> Account {
     let config_dir: Option<String> = r.try_get("config_dir").ok().flatten();
     let kind = match r.try_get::<String, _>("auth_mode").as_deref() {
         Ok("token") => "token",
@@ -226,6 +283,10 @@ fn from_row(r: &sqlx::sqlite::SqliteRow) -> Account {
         .and_then(|raw| serde_json::from_str::<Endpoint>(&raw).ok())
         .map(endpoint::settled);
     Account {
+        native_config_dir: r.get("native_config_dir"),
+        native_login_email: r.get("native_login_email"),
+        workspace_grant_revision: r.get("workspace_grant_revision"),
+        egress_node: r.get("egress_node"),
         endpoint,
         linked: config_dir
             .as_deref()
@@ -293,6 +354,23 @@ fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_tag_format_survives_restarts_and_distinguishes_field_boundaries() {
+        assert_eq!(
+            native_binding_tag(
+                "acct",
+                "ama-0",
+                "/fixture/.claude",
+                "fixture@example.test",
+                3
+            ),
+            "6c0aad8db35ea0383df6c4eac92921afe40016cfc902440bfbedd5f6390c94a3"
+        );
+        assert_ne!(
+            native_binding_tag("ab", "c", "d", "e", 3),
+            native_binding_tag("a", "bc", "d", "e", 3)
+        );
+    }
 
     #[cfg(unix)]
     #[test]

@@ -707,6 +707,9 @@ impl CliRuntime {
         session: &SessionSpec,
         resume: Option<&ProviderSessionId>,
     ) -> Result<SessionHandle, RuntimeError> {
+        if self.spec.id == "claude" {
+            return Err(RuntimeError::Unsupported("Claude requires a bound AMA session"));
+        }
         if resume.is_some() && !self.spec.resume.is_supported() {
             return Err(RuntimeError::Unsupported("resuming a session"));
         }

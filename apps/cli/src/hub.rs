@@ -12,8 +12,45 @@ pub async fn request(hub: &str, method: &str, path: &str, body: Option<Value>) -
 }
 
 pub async fn send(hub: &str, method: &str, path: &str, payload: Option<String>) -> Result<Reply> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let endpoint = blazar_core_types::connection::resolve(hub)?;
+    send_at(&endpoint, method, path, payload).await
+}
+
+pub fn check_account_id(account: Option<&str>) -> Result<()> {
+    anyhow::ensure!(
+        !account.is_some_and(|id| id.contains("sk-ant-oat")),
+        "--account 只接受 Blazar 账号 ID；请通过笔记本上的本机窗口导入订阅 token"
+    );
+    Ok(())
+}
+
+pub fn notebook(hub: &str) -> Result<blazar_core_types::connection::Endpoint> {
+    let mut endpoint = blazar_core_types::connection::resolve_notebook(hub)?;
+    let authority = endpoint
+        .url
+        .trim_end_matches('/')
+        .strip_prefix("http://")
+        .context("需要笔记本 Hub 的 HTTP 地址")?;
+    let addr: std::net::SocketAddr = if let Some(port) = authority.strip_prefix("localhost:") {
+        ([127, 0, 0, 1], port.parse::<u16>()?).into()
+    } else {
+        authority
+            .parse()
+            .context("Claude 需要笔记本 Hub 的回环地址")?
+    };
+    anyhow::ensure!(addr.ip().is_loopback(), "Claude 需要笔记本 Hub 的回环地址");
+    anyhow::ensure!(!endpoint.token.is_empty(), "笔记本 Hub 的认证令牌不可用");
+    endpoint.url = format!("http://{addr}");
+    Ok(endpoint)
+}
+
+pub async fn send_at(
+    endpoint: &blazar_core_types::connection::Endpoint,
+    method: &str,
+    path: &str,
+    payload: Option<String>,
+) -> Result<Reply> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = endpoint
         .url
         .trim_end_matches('/')
@@ -80,7 +117,18 @@ pub fn fail_of(r: &Reply) -> anyhow::Error {
 }
 
 async fn resolve_workspace(hub: &str, name_or_id: &str) -> Result<String> {
-    let r = request(hub, "GET", "/api/state", None).await?;
+    let endpoint = blazar_core_types::connection::resolve(hub)?;
+    workspace_at(&endpoint, name_or_id).await
+}
+
+async fn workspace_at(
+    endpoint: &blazar_core_types::connection::Endpoint,
+    name_or_id: &str,
+) -> Result<String> {
+    let r = send_at(endpoint, "GET", "/api/state", None).await?;
+    if !(200..300).contains(&r.status) {
+        return Err(fail_of(&r));
+    }
     let list = r.body["workspaces"].as_array().cloned().unwrap_or_default();
     if list.iter().any(|w| w["id"] == name_or_id) {
         return Ok(name_or_id.to_owned());
@@ -105,18 +153,28 @@ async fn resolve_workspace(hub: &str, name_or_id: &str) -> Result<String> {
 }
 
 pub async fn wait(hub: &str, workspace: &str, until: &str, timeout: u64) -> Result<i32> {
-    let id = resolve_workspace(hub, workspace).await?;
+    let endpoint = blazar_core_types::connection::resolve(hub)?;
+    let id = workspace_at(&endpoint, workspace).await?;
+    wait_at(&endpoint, &id, until, timeout).await
+}
+
+async fn wait_at(
+    endpoint: &blazar_core_types::connection::Endpoint,
+    id: &str,
+    until: &str,
+    timeout: u64,
+) -> Result<i32> {
     let until = if until == "blocked" {
         "blocked"
     } else {
         "idle"
     };
-    let r = request(
-        hub,
+    let r = send_at(
+        endpoint,
         "GET",
         &format!(
             "/api/workspaces/{}/wait?until={until}&timeout={timeout}",
-            enc(&id)
+            enc(id)
         ),
         None,
     )
@@ -140,6 +198,7 @@ pub struct PromptOpts<'a> {
     pub workspace: &'a str,
     pub text: &'a str,
     pub agent: Option<&'a str>,
+    pub account: Option<&'a str>,
     pub model: Option<&'a str>,
     pub permission_mode: Option<&'a str>,
     pub new_chat: bool,
@@ -149,20 +208,38 @@ pub struct PromptOpts<'a> {
 }
 
 pub async fn prompt(hub: &str, o: PromptOpts<'_>) -> Result<i32> {
-    let id = resolve_workspace(hub, o.workspace).await?;
+    check_account_id(o.account)?;
+    let needs_account_hub = o.account.is_some()
+        || o.agent
+            .and_then(blazar_runtime::spec::find)
+            .is_none_or(|a| a.id == "claude");
+    let endpoint = if needs_account_hub {
+        notebook(hub)?
+    } else {
+        blazar_core_types::connection::resolve(hub)?
+    };
+    let id = workspace_at(&endpoint, o.workspace).await?;
     let body = json!({
-        "text": o.text, "resume": !o.new_chat, "agent": o.agent, "model": o.model,
+        "text": o.text, "resume": !o.new_chat, "agent": o.agent, "account": o.account, "model": o.model,
         "permission_mode": o.permission_mode, "brain": "local", "wait_secs": 20,
     });
-    let r = request(
-        hub,
+    let action = if needs_account_hub {
+        "account-prompt"
+    } else {
+        "prompt"
+    };
+    let r = send_at(
+        &endpoint,
         "POST",
-        &format!("/api/workspaces/{}/prompt", enc(&id)),
-        Some(body),
+        &format!("/api/workspaces/{}/{action}", enc(&id)),
+        Some(body.to_string()),
     )
     .await?;
     if !(200..300).contains(&r.status) {
         return Err(fail_of(&r));
+    }
+    if let Some(reason) = r.body["blocked_by_hook"].as_str() {
+        anyhow::bail!("Hub 未启动本次会话：{reason}");
     }
     if r.body["admitted"] == json!(false) {
         anyhow::bail!(
@@ -177,12 +254,12 @@ pub async fn prompt(hub: &str, o: PromptOpts<'_>) -> Result<i32> {
             r.body["activity"]["reason"].as_str().unwrap_or_default()
         );
     }
-    eprintln!(
-        "会话 {} 已开工",
-        r.body["session_id"].as_str().unwrap_or_default()
-    );
+    let session = r.body["session_id"]
+        .as_str()
+        .context("Hub 未返回会话 ID，请确认笔记本 Hub 版本")?;
+    eprintln!("会话 {session} 已开工");
     if o.wait {
-        return wait(hub, &id, o.until, o.timeout).await;
+        return wait_at(&endpoint, &id, o.until, o.timeout).await;
     }
     Ok(0)
 }

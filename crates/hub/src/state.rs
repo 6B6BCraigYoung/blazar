@@ -50,6 +50,8 @@ pub struct AppState {
     pub bus: broadcast::Sender<EventFrame>,
     pub events: crate::events::EventLog,
     pub running: RwLock<HashMap<SessionId, RunningSession>>,
+    #[cfg(unix)]
+    pub(crate) workspace_tests: crate::api::workspace_tests::RunningTests,
 
     pending: Arc<Mutex<HashSet<WorkspaceId>>>,
 
@@ -105,6 +107,8 @@ impl AppState {
             bus,
             events,
             running: RwLock::new(HashMap::new()),
+            #[cfg(unix)]
+            workspace_tests: Default::default(),
             pending: Arc::new(Mutex::new(HashSet::new())),
             mesh_via,
             mesh_container,

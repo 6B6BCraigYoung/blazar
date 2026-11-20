@@ -19,6 +19,16 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    let argv: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    if argv.get(1).map(String::as_str) == Some(blazar_mcp::workspace::git::SUBCOMMAND) {
+        return blazar_mcp::workspace::git::serve(&argv[2..]);
+    }
+    #[cfg(unix)]
+    if argv.get(1).map(String::as_str) == Some(blazar_mcp::workspace::SUBCOMMAND) {
+        return blazar_mcp::workspace::serve(&argv[2..]).await;
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(

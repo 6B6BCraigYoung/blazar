@@ -185,17 +185,25 @@ pub struct Chosen {
     pub proxy: bool,
 
     pub endpoint: Option<Endpoint>,
+
+    /// Original AMA and binding tag observed together when the account was chosen.
+    pub(crate) native: Option<(String, String)>,
 }
 
 impl From<&Account> for Chosen {
     fn from(a: &Account) -> Self {
         Self {
             id: a.id.clone(),
-            env: a.env(),
-            token_file: a.secret_file(),
+            env: a.env().filter(|_| a.kind != "token"),
+            token_file: None,
             auto: false,
-            proxy: false,
+            proxy: a
+                .endpoint
+                .as_ref()
+                .is_some_and(|e| a.kind == "endpoint" && !e.direct)
+                || a.native_binding_tag().is_some(),
             endpoint: a.endpoint.clone().filter(|_| a.kind == "endpoint"),
+            native: a.egress_node.clone().zip(a.native_binding_tag()),
         }
     }
 }
@@ -328,37 +336,45 @@ pub async fn resolve(
         return Ok(None);
     }
     let remote = run_node != "local";
-    if remote && provider == "codex" {
-        let chosen = pick(st, provider, false, requested, prior, model, exclude).await?;
-        return Ok(chosen.map(|c| Chosen {
-            env: None,
-            token_file: None,
-            proxy: true,
-            ..c
-        }));
-    }
-    if remote && provider != "claude" {
+    if remote && !matches!(provider, "codex" | "claude") {
         return Ok(None);
     }
-    let chosen = pick(st, provider, remote, requested, prior, model, exclude).await?;
-    if !remote {
-        return Ok(chosen);
+    let pinned = if provider == "claude"
+        && requested.is_none_or(|m| m.is_empty() || m == "auto")
+        && let Some(id) = prior
+        && get(st, id).await.is_none_or(|a| a.kind == "token")
+    {
+        Some(id)
+    } else {
+        requested
+    };
+    let selection = pick(st, provider, remote && provider == "claude", pinned, prior, model, exclude).await?;
+    let Some((a, auto)) = selection else {
+        return if provider == "claude" { Err("请先登记 AMA 上的 Claude 账号".into()) } else { Ok(None) };
+    };
+    let mut chosen = Chosen::from(&a);
+    chosen.auto = auto;
+    if provider == "claude" {
+        if a.disabled || a.status == "logged_out" {
+            return Err("所选 Claude 账号当前不可用".into());
+        }
+        {
+            // Endpoint accounts carry their own upstream and need no AMA
+            // enrollment; only token subscriptions are bound to one.
+            if a.kind == "token" && chosen.native.is_none() {
+                return Err(super::NATIVE_ENROLLMENT_REQUIRED.into());
+            }
+            // A subscription belongs to this account and its original AMA for the entire run.
+            chosen.auto = false;
+        }
     }
-    match chosen {
-        Some(c) if c.token_file.is_some() => Ok(Some(Chosen {
-            env: None,
-            token_file: None,
-            proxy: true,
-            ..c
-        })),
-        Some(c) => Err(format!(
-            "\"{}\" is a browser-login account, and its credentials can't be carried to {run_node}. For remote machines, pick a long-lived token account (claude setup-token)",
-            get(st, &c.id).await.map(|a| a.label).unwrap_or(c.id)
-        )),
-        None => Err(format!(
-            "Running Claude Code on {run_node} requires a long-lived token account"
-        )),
+    if remote {
+        chosen.env = None;
+        chosen.proxy = provider == "codex"
+            || chosen.endpoint.as_ref().is_some_and(|e| !e.direct)
+            || chosen.native.is_some();
     }
+    Ok(Some(chosen))
 }
 
 async fn pick(
@@ -369,7 +385,7 @@ async fn pick(
     prior: Option<&str>,
     model: Option<&str>,
     exclude: &[String],
-) -> Result<Option<Chosen>, String> {
+) -> Result<Option<(Account, bool)>, String> {
     let mode = match requested.map(str::trim).filter(|m| !m.is_empty()) {
         Some(m) => m.to_owned(),
         None => mode_of(st, provider).await,
@@ -377,12 +393,14 @@ async fn pick(
     let fallback = || async {
         get(st, &default_id(provider))
             .await
-            .map(|a| Chosen::from(&a))
+            .map(|a| (a,false))
     };
     match mode.as_str() {
         "" | "default" => Ok(fallback().await),
         "auto" => {
-            super::probe::recheck(st, true, Some(provider)).await;
+            if provider != "claude" {
+                super::probe::recheck(st, true, Some(provider)).await;
+            }
             let now = Utc::now();
             let windows = windows_of(st).await;
             let running = running_of(st).await;
@@ -428,10 +446,12 @@ async fn pick(
                 None => best(&cands).map(|c| c.id.clone()),
             };
             let chosen = match pick {
-                Some(id) => get(st, &id).await.map(|a| Chosen::from(&a)),
-                None => fallback().await,
+                Some(id) => get(st, &id).await,
+                None => get(st, &default_id(provider)).await.filter(|a| {
+                    a.usable() && a.kind != "endpoint" && (!remote || a.kind == "token")
+                }),
             };
-            Ok(chosen.map(|c| Chosen { auto: true, ..c }))
+            Ok(chosen.map(|a| (a, true)))
         }
         id => {
             let a = get(st, id)
@@ -446,7 +466,7 @@ async fn pick(
             if a.disabled {
                 return Err(format!("Account \"{}\" is disabled", a.label));
             }
-            Ok(Some(Chosen::from(&a)))
+            Ok(Some((a, false)))
         }
     }
 }

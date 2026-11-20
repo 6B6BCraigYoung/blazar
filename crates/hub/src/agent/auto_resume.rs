@@ -13,8 +13,6 @@ pub const DEFAULT_ATTEMPTS: u64 = 20;
 
 pub const MAX_ATTEMPTS: u64 = 100;
 
-const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com";
-
 #[must_use]
 pub fn eligible(cause: FailureCause) -> bool {
     matches!(
@@ -94,18 +92,35 @@ pub(crate) fn send_again(
     Box::pin(crate::api::prompt_for_bot(st, ws, req))
 }
 
-async fn reachable() -> bool {
-    let endpoint = std::env::var("ANTHROPIC_BASE_URL")
-        .ok()
-        .filter(|u| u.starts_with("http"))
-        .unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned());
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
-        return false;
-    };
-    client.head(endpoint).send().await.is_ok()
+/// Pin automatic replays of a subscription turn to its original account. Admission
+/// rechecks the source account and workspace binding before delivery.
+pub(crate) async fn bind_replay(
+    st: &Shared,
+    sid: SessionId,
+    req: &mut PromptRequest,
+) -> Result<(), &'static str> {
+    let error = "无法确认原会话的 Claude 凭据，请手动重试";
+    let (runtime, tag, provider, kind): (String, Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT s.runtime_kind, s.claude_credential_tag, a.provider, a.auth_mode
+             FROM sessions s LEFT JOIN accounts a ON a.id = s.account_id WHERE s.id = ?1",
+        )
+        .bind(sid.to_string())
+        .fetch_one(st.db.pool())
+        .await
+        .map_err(|_| error)?;
+    if !matches!(runtime.as_str(), "claude" | "claude_cli") {
+        return Ok(());
+    }
+    match (provider.as_deref(), kind.as_deref(), tag) {
+        (Some("claude"), Some("endpoint"), None) => Ok(()),
+        (Some("claude"), Some("token"), Some(_))
+            if crate::run::session_target_matches(st, sid, Some("claude"), None).await => {
+            req.automatic_source_session = Some(sid);
+            Ok(())
+        }
+        _ => Err(error),
+    }
 }
 
 struct Failed {
@@ -259,6 +274,10 @@ pub async fn on_run_finished(st: Shared, sid: SessionId, status: &'static str) {
     let Some(f) = load(&st, sid).await else {
         return;
     };
+    if limit == 0 {
+        report_refused_route(&st, sid, &f).await;
+        return;
+    }
     let Some(req) = f
         .request
         .as_deref()
@@ -322,14 +341,14 @@ pub async fn on_run_finished(st: Shared, sid: SessionId, status: &'static str) {
             tracing::info!(target: "blazar::auto_resume", "{sid} 已被手动处理，取消自动续跑");
             return;
         }
-        if !back_up(&st, &node).await {
+        if !node_online(&st, &node).await {
             continue;
         }
         if crate::leftover::take_back(&st, &f.ws, &f.thread).await {
             tracing::info!(target: "blazar::auto_resume", "{sid} 这条对话的智能体其实还在运行，已接回，不再另开一轮");
             return;
         }
-        let Ok(parsed) =
+        let Ok(mut parsed) =
             serde_json::from_value::<PromptRequest>(continue_request(req.clone(), &f.thread))
         else {
             give_up(
@@ -342,6 +361,18 @@ pub async fn on_run_finished(st: Shared, sid: SessionId, status: &'static str) {
             .await;
             return;
         };
+        if let Err(reason) = bind_replay(&st, sid, &mut parsed).await {
+            give_up_as(
+                &st,
+                sid,
+                &f,
+                reason,
+                "the original credentials could not be confirmed",
+                "原账号无法确认，自动继续已停止",
+            )
+            .await;
+            return;
+        }
         note(
             &st,
             sid,
@@ -371,16 +402,26 @@ pub async fn on_run_finished(st: Shared, sid: SessionId, status: &'static str) {
     .await;
 }
 
-pub const PROXY_REJECT_ATTEMPTS: u64 = 3;
-
-/// 代理落在被拒区域的 403 会自己好，但别无限重试：顶多试 PROXY_REJECT_ATTEMPTS 次。
+/// Wait for user action when the provider rejects the route.
 #[must_use]
 pub fn capped_limit(full: u64, message: &str) -> u64 {
-    if blazar_core_types::failure::proxy_rejected(message) {
-        full.min(PROXY_REJECT_ATTEMPTS)
+    if blazar_core_types::failure::provider_denied(message) {
+        0
     } else {
         full
     }
+}
+
+async fn report_refused_route(st: &Shared, sid: SessionId, failed: &Failed) {
+    give_up_as(
+        st,
+        sid,
+        failed,
+        "服务方拒绝了原会话的请求，请检查原账号环境",
+        "the service declined the original request",
+        "自动续跑已停止",
+    )
+    .await;
 }
 
 /// 只有「机器连不上且此刻仍不在线」才交给 node_back 等；其余（网络、繁忙、本机、或机器已
@@ -388,15 +429,6 @@ pub fn capped_limit(full: u64, message: &str) -> u64 {
 #[must_use]
 pub fn waits_for_machine(cause: Option<FailureCause>, node_online: bool) -> bool {
     cause == Some(FailureCause::Node) && !node_online
-}
-
-/// 续跑前的放行：本机看 API 通不通；远端看那台机器在不在线，让重跑去试它自己到 API 的链路。
-async fn back_up(st: &Shared, node: &str) -> bool {
-    if node == "local" {
-        reachable().await
-    } else {
-        node_online(st, node).await
-    }
 }
 
 async fn node_online(st: &Shared, node: &str) -> bool {
@@ -429,6 +461,7 @@ async fn waiting_sessions(st: &Shared) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT s.id FROM sessions s
          WHERE s.status = 'failed' AND s.handled_at IS NULL
+           AND s.claude_execution_node IS NULL
            AND s.failure_cause IN ('network', 'busy', 'node')
            AND s.id = (SELECT x.id FROM sessions x WHERE x.workspace_id = s.workspace_id
                        ORDER BY x.created_at DESC LIMIT 1)",
@@ -465,6 +498,12 @@ where
     let Some(f) = load(st, sid).await else {
         return;
     };
+    if blazar_core_types::failure::provider_denied(
+        &crate::failures::last_message(st, &sid.to_string()).await,
+    ) {
+        report_refused_route(st, sid, &f).await;
+        return;
+    }
     let (enabled, limit) = settings(st).await;
     if !enabled {
         offer_continue(st, sid, &f, node).await;
@@ -500,7 +539,7 @@ where
         .await;
         return;
     }
-    let Ok(parsed) = serde_json::from_value::<PromptRequest>(continue_request(req, &f.thread))
+    let Ok(mut parsed) = serde_json::from_value::<PromptRequest>(continue_request(req, &f.thread))
     else {
         give_up_as(
             st,
@@ -513,6 +552,10 @@ where
         .await;
         return;
     };
+    if bind_replay(st, sid, &mut parsed).await.is_err() {
+        offer_continue(st, sid, &f, node).await;
+        return;
+    }
     note(
         st,
         sid,
@@ -669,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn a_proxy_reject_is_capped_low_while_a_plain_network_fault_keeps_the_full_budget() {
+    fn a_proxy_reject_stops_retries_while_a_network_fault_keeps_its_budget() {
         assert_eq!(
             capped_limit(20, "API Error: Connection dropped (ECONNRESET)"),
             20
@@ -679,13 +722,14 @@ mod tests {
                 20,
                 "Failed to authenticate. API Error: 403 Request not allowed"
             ),
-            PROXY_REJECT_ATTEMPTS
+            0
         );
         assert_eq!(
             capped_limit(2, "403 request not allowed"),
-            2,
+            0,
             "别超过用户设的上限"
         );
+        assert_eq!(capped_limit(20, "API Error: 403 Forbidden"), 0);
     }
 
     #[test]
@@ -812,6 +856,15 @@ mod tests {
         let mut got = waiting_sessions(&st).await;
         got.sort();
         assert_eq!(got, vec!["10000000-0000-0000-0000-000000000002".to_owned()]);
+        sqlx::query("UPDATE sessions SET claude_execution_node='ama-0' WHERE id=?")
+            .bind(&got[0])
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+        assert!(
+            waiting_sessions(&st).await.is_empty(),
+            "boot cannot renew the earlier Hub's AMA lease"
+        );
     }
 
     #[test]

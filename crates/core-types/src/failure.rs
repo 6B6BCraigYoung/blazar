@@ -149,12 +149,29 @@ pub fn agent_vanished(message: &str) -> bool {
     t.starts_with("agent process is gone") || t.starts_with("agent 进程已经不在了")
 }
 
-/// The credential proxy's egress reached Anthropic from a region it refuses: a 403 that
-/// clears once the route changes, so it is treated as a transient network fault.
+/// A refusal from the service. Keep it distinct from a failed network connection
+/// so reconnect and automatic retry can leave the request for the user to review.
 #[must_use]
 pub fn proxy_rejected(message: &str) -> bool {
     let t = message.to_ascii_lowercase();
     t.contains("request not allowed")
+}
+
+/// A denied API request cannot be recovered by reconnecting the workspace
+/// machine. Keep SSH's "Permission denied (publickey)" and port numbers separate.
+#[must_use]
+pub fn provider_denied(message: &str) -> bool {
+    let t = message.trim().to_ascii_lowercase();
+    has_any(
+        &t,
+        &[
+            "request not allowed",
+            "permission_error",
+            "provider denied",
+            "403 forbidden",
+        ],
+    ) || (has_code(&t, "403")
+        && (t.starts_with("403") || has_any(&t, &["http", "api error", "status", "request"])))
 }
 
 fn has_code(text: &str, code: &str) -> bool {
@@ -219,9 +236,8 @@ impl FailureCause {
         }
         let t = message.to_ascii_lowercase();
         if proxy_rejected(&t) {
-            // A 403 "request not allowed" here has been the credential proxy's egress
-            // landing in a region Anthropic refuses, not a real auth failure; it clears on
-            // its own, so let auto-resume ride it out (capped low).
+            // Keep the existing network category for historical reports. The
+            // recovery handlers check the refusal separately before replaying.
             Self::Network
         } else if has_any(&t, NODE) {
             Self::Node
@@ -386,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn a_proxy_region_reject_reads_as_network_so_it_can_resume() {
+    fn service_refusals_can_be_distinguished_from_network_outages() {
         let m = "Failed to authenticate. API Error: 403 Request not allowed（api_error）";
         assert_eq!(of(m), FailureCause::Network, "{m}");
         assert!(proxy_rejected(m));
@@ -396,6 +412,28 @@ mod tests {
             FailureCause::Login,
             "普通 403 仍按未登录"
         );
+    }
+
+    #[test]
+    fn replay_identifies_api_refusals_even_if_the_workspace_was_offline() {
+        for message in [
+            "API Error: 403 Request not allowed",
+            "HTTP/1.1 403 Forbidden",
+            r#"{"status":403,"error":{"type":"permission_error"}}"#,
+            "API Error: 403",
+            "403",
+            "Provider denied the request",
+        ] {
+            assert!(provider_denied(message), "{message}");
+        }
+        for message in [
+            "ssh: connect to host node port 403: Connection refused",
+            "Permission denied (publickey).",
+            "Request failed, trace x403a",
+            "network timeout",
+        ] {
+            assert!(!provider_denied(message), "{message}");
+        }
     }
 
     #[test]

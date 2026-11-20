@@ -244,3 +244,36 @@ async fn history_keeps_sessions_in_start_order_with_rewound_marked_per_session()
     assert_eq!(sub.as_array().unwrap().len(), 1);
     assert_eq!(sub[0]["session_id"], "s2");
 }
+
+#[tokio::test]
+async fn exact_thread_lookup_includes_older_threads_only_in_the_requested_workspace() {
+    let (app, pool, _dir) = setup().await;
+    sqlx::query(
+        "WITH RECURSIVE counts(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM counts WHERE n<50)
+         INSERT INTO sessions(id,workspace_id,runtime_kind,status,created_at)
+         SELECT 'new-' || n,'w','codex','done','2026-11-01' FROM counts",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workspaces(id,node_id,name,path,created_at)
+         SELECT 'other',id,'other','/other','t' FROM nodes WHERE name='local'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let page = get(&app, "/api/workspaces/w/sessions").await;
+    assert_eq!(page.as_array().unwrap().len(), 50);
+    assert!(!page.as_array().unwrap().iter().any(|r| r["id"] == "s1"));
+    let exact = get(&app, "/api/workspaces/w/sessions?thread=s1").await;
+    assert_eq!(exact.as_array().unwrap().len(), 1);
+    assert_eq!(exact[0]["id"], "s1");
+    assert_eq!(exact[0]["latest"], "s2");
+    for path in [
+        "/api/workspaces/other/sessions?thread=s1",
+        "/api/workspaces/w/sessions?thread=missing",
+    ] {
+        assert_eq!(get(&app, path).await, json!([]));
+    }
+}

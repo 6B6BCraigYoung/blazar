@@ -828,7 +828,7 @@ fn NodeDetail(name: String) -> impl IntoView {
                                                                 class="btn"
                                                                 on:click=move |_| crate::pages::runtimes::node_login(
                                                                     n3.clone(),
-                                                                    Callback::new(move |_| scan()),
+                                                                    move |_| scan(),
                                                                 )
                                                             >
                                                                 {if authed == Some(true) {

@@ -30,7 +30,21 @@ impl DiscoveredAgent {
 pub async fn discover(
     transport: &Arc<dyn NodeTransport>,
 ) -> Result<Vec<DiscoveredAgent>, blazar_transport::TransportError> {
-    let script = build_script(BUILTIN);
+    inventory(transport, true).await
+}
+
+/// Report Claude's executable path without invoking it or consulting a local login.
+pub async fn discover_without_claude_probe(
+    transport: &Arc<dyn NodeTransport>,
+) -> Result<Vec<DiscoveredAgent>, blazar_transport::TransportError> {
+    inventory(transport, false).await
+}
+
+async fn inventory(
+    transport: &Arc<dyn NodeTransport>,
+    probe_claude: bool,
+) -> Result<Vec<DiscoveredAgent>, blazar_transport::TransportError> {
+    let script = build_script(BUILTIN, probe_claude);
     let out = transport
         .exec(ExecSpec::new("bash").arg("-lc").arg(script))
         .await?;
@@ -39,11 +53,47 @@ pub async fn discover(
 
 pub use blazar_transport::PATH_PRELUDE;
 
-fn build_script(specs: &[AgentSpec]) -> String {
+const CLAUDE_AUTH: &str = r#"[ -f "$HOME/.claude/.credentials.json" ] && echo "AUTH|claude|1|credentials.json"
+# macOS 把 claude 凭据放在钥匙串里。只问「这一项在不在」—— 不带 -w，不读出任何内容
+if [ ! -f "$HOME/.claude/.credentials.json" ] && command -v security >/dev/null 2>&1 \
+   && security find-generic-password -s 'Claude Code-credentials' >/dev/null 2>&1; then
+  echo "AUTH|claude|1|macOS 钥匙串"
+fi
+[ -d "$HOME/.claude" ] && [ ! -f "$HOME/.claude/.credentials.json" ] && echo "AUTH|claude|?|有 ~/.claude 但无凭据文件（macOS 可能在 Keychain）"
+[ -n "$ANTHROPIC_API_KEY" ] && echo "AUTH|claude|1|ANTHROPIC_API_KEY"
+"#;
+
+// Both the official native installer and Blazar install versioned symlink targets.
+// A standalone executable without this metadata has an unknown version.
+const CLAUDE_VERSION_METADATA: &str = r#"claude_version() {
+    local target
+    target=$(command -p readlink "$1" 2>/dev/null) || return 0
+    if [[ "$target" =~ (^|/)versions/([0-9]+\.[0-9]+\.[0-9]+)$ ]] ||
+       [[ "$target" =~ (^|/)\.blazar/agents/claude/([0-9]+\.[0-9]+\.[0-9]+)/claude$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[2]}"
+    fi
+}"#;
+
+/// A version-only scan never invokes Claude or consults CLI login state.
+pub fn claude_version_metadata_command() -> ExecSpec {
+    let script = format!(
+        "{PATH_PRELUDE}\n{CLAUDE_VERSION_METADATA}\np=$(type -P claude) || exit 0\nclaude_version \"$p\""
+    );
+    ExecSpec::new("/bin/bash").args(["--noprofile", "--norc", "-p", "-c", &script])
+}
+
+const PASSIVE_CLAUDE: &str = r#"if [ "$name" = claude ]; then
+      v=$(claude_version "$p")
+      [ -n "$v" ] && echo "VER|claude|$v"
+      continue
+    fi"#;
+
+fn build_script(specs: &[AgentSpec], probe_claude: bool) -> String {
     let names: Vec<&str> = specs.iter().map(|s| s.program).collect();
     format!(
         r#"
 {prelude}
+{version_metadata}
 # macOS 默认没有 timeout(1)。缺了它就退化成直接执行 ——
 # 宁可偶尔慢，也不要因为命令不存在而拿不到任何版本号。
 T=""
@@ -68,6 +118,7 @@ for name in {names}; do
   p=$(resolve "$name")
   if [ -n "$p" ]; then
     echo "PATH|$name|$p"
+    {skip_claude}
     # 版本号取第一行第一个像版本的 token；超时兜底防止 CLI 卡住整次发现
     v=$($T "$p" --version 2>/dev/null | head -1 | tr -d '\r')
     [ -n "$v" ] && echo "VER|$name|$v"
@@ -75,16 +126,9 @@ for name in {names}; do
 done
 
 # 登录态：各家凭据落点不同，只做存在性检查，绝不读内容
-[ -f "$HOME/.claude/.credentials.json" ] && echo "AUTH|claude|1|credentials.json"
-# macOS 把 claude 凭据放在钥匙串里。只问「这一项在不在」—— 不带 -w，不读出任何内容
-if [ ! -f "$HOME/.claude/.credentials.json" ] && command -v security >/dev/null 2>&1 \
-   && security find-generic-password -s 'Claude Code-credentials' >/dev/null 2>&1; then
-  echo "AUTH|claude|1|macOS 钥匙串"
-fi
-[ -d "$HOME/.claude" ] && [ ! -f "$HOME/.claude/.credentials.json" ] && echo "AUTH|claude|?|有 ~/.claude 但无凭据文件（macOS 可能在 Keychain）"
+{claude_auth}
 [ -f "$HOME/.codex/auth.json" ] && echo "AUTH|codex|1|auth.json"
 [ -n "$OPENAI_API_KEY" ] && echo "AUTH|codex|1|OPENAI_API_KEY"
-[ -n "$ANTHROPIC_API_KEY" ] && echo "AUTH|claude|1|ANTHROPIC_API_KEY"
 [ -f "$HOME/.config/github-copilot/apps.json" ] && echo "AUTH|copilot|1|apps.json"
 [ -d "$HOME/.local/share/opencode" ] && echo "AUTH|opencode|1|opencode 数据目录"
 [ -f "$HOME/.gemini/oauth_creds.json" ] && echo "AUTH|gemini|1|oauth_creds.json"
@@ -99,6 +143,13 @@ fi
 [ -f "${{XDG_DATA_HOME:-$HOME/.local/share}}/devin/credentials.toml" ] && echo "AUTH|devin|1|已登录 Devin"
 [ -n "$WINDSURF_API_KEY" ] && echo "AUTH|devin|1|WINDSURF_API_KEY"
 "#,
+        skip_claude = if probe_claude { "" } else { PASSIVE_CLAUDE },
+        version_metadata = if probe_claude {
+            ""
+        } else {
+            CLAUDE_VERSION_METADATA
+        },
+        claude_auth = if probe_claude { CLAUDE_AUTH } else { "" },
         prelude = PATH_PRELUDE,
         names = names.join(" "),
     )
@@ -177,6 +228,43 @@ fn clean_version(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn passive_claude_inventory_finds_the_program_without_executing_it_or_checking_auth() {
+        let targets: Vec<_> = BUILTIN
+            .iter()
+            .filter(|spec| matches!(spec.id, "claude" | "codex"))
+            .cloned()
+            .collect();
+        for probe in [false, true] {
+            let setup = r#"
+HOME=$(mktemp -d) || exit 1
+trap 'rm -rf "$HOME"' EXIT
+mkdir -p "$HOME/.blazar/bin" "$HOME/versions"
+printf '%s\n' '#!/bin/sh' 'echo FIXTURE_VERSION' > "$HOME/versions/2.3.4"
+chmod 700 "$HOME/versions/2.3.4"
+ln -s "$HOME/versions/2.3.4" "$HOME/.blazar/bin/claude"
+codex() { echo 3.4.5; }
+security() { echo fixture-keychain-called >&2; }
+gtimeout() { shift; "$@"; }
+"#;
+            let script = format!("{setup}\n{}", build_script(&targets, probe));
+            let out = std::process::Command::new("/bin/bash")
+                .args(["--noprofile", "--norc", "-c", &script])
+                .env_clear()
+                .env("HOME", "/nonexistent/blazar-fixture")
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains("VER|codex|3.4.5"), "{text}");
+            assert!(text.contains("/.blazar/bin/claude"), "{text}");
+            assert_eq!(text.contains("VER|claude|FIXTURE_VERSION"), probe);
+            assert_eq!(text.contains("VER|claude|2.3.4"), !probe);
+            assert_eq!(text.contains("AUTH|claude|"), probe);
+        }
+    }
+
     #[test]
     fn version_is_extracted_from_varied_formats() {
         assert_eq!(clean_version("2.1.274 (Claude Code)"), "2.1.274");
@@ -241,7 +329,7 @@ mod tests {
 
     #[test]
     fn script_mentions_login_shell_prefixes_and_bundles() {
-        let s = build_script(BUILTIN);
+        let s = build_script(BUILTIN, true);
         assert!(s.contains(".nvm/versions/node"), "nvm 多版本目录必须兜底");
         assert!(s.contains("ChatGPT.app"), "macOS app bundle 必须兜底");
         assert!(s.contains("$HOME/.local/bin"), "原生安装器前缀必须兜底");

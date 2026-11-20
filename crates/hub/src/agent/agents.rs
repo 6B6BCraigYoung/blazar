@@ -91,6 +91,48 @@ const PROTECTED_ARGS: &[&str] = &[
     "--cwd",
 ];
 
+fn claude_session_option(arg: &str) -> Option<&str> {
+    let flag = arg.split('=').next()?;
+    if flag.starts_with("--") {
+        return matches!(
+            flag,
+            "--continue"
+                | "--resume"
+                | "--session-id"
+                | "--resume-session-at"
+                | "--fork-session"
+                | "--from-pr"
+                | "--teleport"
+                | "--cloud"
+                | "--remote"
+        )
+        .then_some(flag);
+    }
+    // Claude's CLI parses clustered short flags. A value-taking option such as
+    // -n or -d consumes the remainder as its value; -p, -v and -h do not.
+    for option in flag.strip_prefix('-')?.bytes() {
+        match option {
+            b'c' => return Some("-c"),
+            b'r' => return Some("-r"),
+            b'p' | b'v' | b'h' => {}
+            _ => break,
+        }
+    }
+    None
+}
+
+pub(crate) fn validate_session_args<'a>(
+    runtime: &str,
+    args: impl IntoIterator<Item = &'a String>,
+) -> Result<(), String> {
+    if runtime == "claude"
+        && let Some(flag) = args.into_iter().find_map(|arg| claude_session_option(arg))
+    {
+        return Err(format!("Claude 会话参数 {flag} 由 Blazar 管理，不能自定义"));
+    }
+    Ok(())
+}
+
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
 }
@@ -155,6 +197,7 @@ pub(crate) fn validate(a: &Agent) -> Result<(), String> {
             return Err("开场白内容 1–4000 字".into());
         }
     }
+    validate_session_args(&a.runtime, &a.custom_args)?;
     for arg in &a.custom_args {
         if arg.chars().any(char::is_control) || arg.chars().count() > 400 {
             return Err(format!("参数不合法：{arg}"));
@@ -747,6 +790,44 @@ mod tests {
             archived_at: None,
             created_at: String::new(),
             updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn claude_session_options_cannot_override_the_selected_conversation() {
+        for arg in [
+            "--continue",
+            "-c",
+            "-pc",
+            "--resume=other",
+            "--resume",
+            "-r",
+            "-rname",
+            "-prname",
+            "--session-id=other",
+            "--resume-session-at=turn",
+            "--fork-session",
+            "--from-pr=12",
+            "--teleport",
+            "--cloud=remote-session",
+            "--remote",
+        ] {
+            let mut profile = a();
+            profile.custom_args = vec![arg.into()];
+            assert!(validate(&profile).is_err(), "{arg}");
+            assert!(validate_session_args("codex", &profile.custom_args).is_ok());
+        }
+        for arg in [
+            "--remote-control",
+            "--name=--resume",
+            "-nrelease",
+            "-dcore",
+            "-wcrate",
+            "source",
+        ] {
+            let mut profile = a();
+            profile.custom_args = vec![arg.into()];
+            assert!(validate(&profile).is_ok(), "{arg}");
         }
     }
 

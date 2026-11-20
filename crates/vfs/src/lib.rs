@@ -8,6 +8,13 @@ mod browse;
 mod diff;
 mod download;
 mod files;
+#[cfg(unix)]
+mod local_workspace;
+#[cfg(unix)]
+pub use local_workspace::{
+    ReviewedWrite, WorkspaceDir, WorkspaceEntry, WorkspaceEntryKind, WorkspaceFile,
+    WorkspaceListing, WorkspaceScan,
+};
 mod search;
 #[cfg(test)]
 mod tests;
@@ -24,6 +31,10 @@ pub enum VfsError {
 
     #[error("路径逃逸出工作区: {0}")]
     PathEscape(String),
+
+    /// Detected on the original target before the reviewed replacement was published.
+    #[error("文件在审核后已变化，请重新审核")]
+    VersionConflict,
 
     #[error("不是 git 仓库: {0}")]
     NotARepo(String),

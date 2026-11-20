@@ -194,6 +194,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn old_queued_messages_keep_their_contents_without_receiving_new_account_grants() {
+        let db = historical_fixture(65).await;
+        sqlx::raw_sql(
+            "INSERT INTO nodes(id,name,transport,created_at) VALUES('n','local','local','0');
+             INSERT INTO workspaces(id,node_id,name,path,created_at) VALUES('w','n','fixture','/fixture','0');",
+        ).execute(db.pool()).await.unwrap();
+        let messages = [
+            (
+                "q1",
+                "t1",
+                r#"{"account":"claude-default","text":"first"}"#,
+                Some("busy"),
+            ),
+            ("q2", "t2", r#"{"agent":"codex","text":"second"}"#, None),
+        ];
+        for (id, thread, request, held) in messages {
+            sqlx::query("INSERT INTO queued_messages(id,workspace_id,thread_id,request,held,created_at,claude_location_grant)
+                SELECT ?,id,?,?,?,?,claude_location_grant FROM workspaces WHERE id='w'")
+                .bind(id).bind(thread).bind(request).bind(held).bind(id).execute(db.pool()).await.unwrap();
+        }
+        let select = "SELECT id,thread_id,request,held,claude_location_grant FROM queued_messages ORDER BY created_at,id";
+        let rows = || {
+            sqlx::query_as::<_, (String, String, String, Option<String>, String)>(select)
+                .fetch_all(db.pool())
+        };
+        let before = rows().await.unwrap();
+        db.migrate().await.unwrap();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before, rows().await.unwrap());
+        let grants: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT claude_credential_tag,claude_auto_credentials FROM queued_messages",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(grants, [(None, None), (None, None)]);
+    }
+
+    #[tokio::test]
+    async fn an_existing_cli_location_does_not_infer_its_login_email_on_upgrade() {
+        let db = historical_fixture(58).await;
+        sqlx::query(
+            "UPDATE accounts SET auth_mode='token', egress_node='ama-1',
+                     native_config_dir='/home/fixture/.claude', email='observed@example.org'
+                     WHERE id='claude-default'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+        let row: (String, String, Option<String>) = sqlx::query_as(
+            "SELECT native_config_dir, email, native_login_email FROM accounts WHERE id='claude-default'",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            row,
+            (
+                "/home/fixture/.claude".into(),
+                "observed@example.org".into(),
+                None
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_sessions_upgrade_without_a_claude_credential_tag() {
+        let db = historical_fixture(56).await;
+        sqlx::raw_sql(
+            "INSERT INTO nodes(id, name, transport, created_at) VALUES('n', 'laptop', 'local', '0');
+             INSERT INTO workspaces(id, node_id, name, path, created_at) VALUES('w', 'n', 'test', '/test', '0');
+             INSERT INTO sessions(id, workspace_id, runtime_kind, provider_session_id, created_at)
+             VALUES('s', 'w', 'claude', 'previous-provider-session', '0');",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+        let row: (String, Option<String>) = sqlx::query_as(
+            "SELECT provider_session_id, claude_credential_tag FROM sessions WHERE id = 's'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(row, ("previous-provider-session".into(), None));
+    }
+
+    #[tokio::test]
     async fn unknown_checksum_stops_before_pending_migrations_and_preserves_ledger() {
         let db = historical_fixture(24).await;
         sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = 1")

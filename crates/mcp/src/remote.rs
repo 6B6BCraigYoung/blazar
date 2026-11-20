@@ -9,12 +9,12 @@ use blazar_transport::{ExecSpec, LocalTransport, NodeTransport, SshTransport};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+use crate::picture::MAX_IMAGE_BYTES;
+
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 const MAX_OUTPUT: usize = 30_000;
 const MAX_EDIT_BYTES: usize = 8 * 1024 * 1024;
-
-const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 const HEAD_BYTES: usize = 65_536;
 
@@ -151,29 +151,10 @@ impl Remote {
                 )),
             ));
         }
-        let pic = match crate::picture::prepare(
-            &bytes,
-            crate::picture::MAX_SIDE,
-            crate::picture::PASS_BYTES,
-        ) {
-            Ok(p) => p,
-            Err(e) => return Ok((false, text(format!("{path}: {e:#}")))),
-        };
-        let shown = if pic.shown == (pic.width, pic.height) {
-            String::new()
-        } else {
-            format!(", shown at {}×{}", pic.shown.0, pic.shown.1)
-        };
-        Ok((
-            true,
-            vec![
-                json!({
-                    "type": "text",
-                    "text": format!("{path} · {}×{}{shown}", pic.width, pic.height),
-                }),
-                json!({ "type": "image", "data": B64.encode(&pic.data), "mimeType": pic.mime }),
-            ],
-        ))
+        match crate::picture::mcp_content(path, &bytes) {
+            Ok(content) => Ok((true, content)),
+            Err(e) => Ok((false, text(format!("{e:#}")))),
+        }
     }
 
     pub async fn call(&self, name: &str, args: &Value) -> Result<(bool, String)> {
@@ -366,15 +347,7 @@ impl Remote {
             return Ok((false, "Invalid pattern".into()));
         };
 
-        let literal: Vec<&str> = pattern
-            .split('/')
-            .take_while(|seg| !seg.contains(['*', '?', '[', '{']))
-            .collect();
-        let prefix = if literal.len() == pattern.split('/').count() {
-            String::new()
-        } else {
-            literal.join("/")
-        };
+        let prefix = glob_prefix(pattern);
         let base = a.get("path").and_then(Value::as_str).unwrap_or(".");
         let start = if prefix.is_empty() {
             base.to_owned()
@@ -478,7 +451,14 @@ impl Remote {
     }
 }
 
-fn glob_regex(pattern: &str) -> Option<regex::Regex> {
+pub(crate) fn glob_prefix(pattern: &str) -> &str {
+    pattern
+        .find(['*', '?', '[', '{'])
+        .and_then(|at| pattern[..at].rfind('/'))
+        .map_or("", |slash| &pattern[..slash])
+}
+
+pub(crate) fn glob_regex(pattern: &str) -> Option<regex::Regex> {
     let mut re = String::from("^");
     let mut chars = pattern.chars().peekable();
     let mut in_brace = false;
@@ -584,11 +564,33 @@ pub fn target_from_args(args: &[String]) -> Option<RemoteTarget> {
 
 pub const SUBCOMMAND: &str = "__mcp-remote";
 
+pub(crate) fn search_manifest(loc: &str) -> [Value; 2] {
+    let p = |d: &str| json!({ "type": "string", "description": d });
+    let obj = |props: Value, req: &[&str]| json!({ "type": "object", "properties": props, "required": req });
+    [
+        json!({ "name": "Glob", "annotations": { "readOnlyHint": true },
+          "description": format!("在 {loc} 上按通配模式找文件（支持 **），如 \"src/**/*.rs\"。"),
+          "inputSchema": obj(json!({ "pattern": p("通配模式"), "path": p("起始目录，默认工作区根目录") }), &["pattern"]) }),
+        json!({ "name": "Grep", "annotations": { "readOnlyHint": true },
+          "description": format!("在 {loc} 上按正则搜索文件内容。"),
+          "inputSchema": obj(json!({
+              "pattern": p("正则表达式"),
+              "path": p("搜索的文件或目录，默认工作区根目录"),
+              "glob": p("只搜匹配这个通配的文件，如 \"*.rs\""),
+              "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"],
+                               "description": "content 显示匹配行；files_with_matches（默认）只列文件；count 计数" },
+              "case_insensitive": { "type": "boolean", "description": "忽略大小写（-i 的别名）" },
+              "-i": { "type": "boolean", "description": "忽略大小写" },
+              "-C": { "type": "number", "description": "content 模式下的上下文行数" } }), &["pattern"]) }),
+    ]
+}
+
 #[must_use]
 pub fn manifest(t: &RemoteTarget) -> Value {
     let loc = format!("{}:{}", t.node, t.root);
     let p = |d: &str| json!({ "type": "string", "description": d });
     let obj = |props: Value, req: &[&str]| json!({ "type": "object", "properties": props, "required": req });
+    let [glob, grep] = search_manifest(&loc);
     json!({ "tools": [
         { "name": "Bash",
           "description": format!("在工作区所在机器 {loc} 上执行 bash 命令（工作目录为工作区根目录）。用于构建、测试、git、跑脚本等。命令不能交互（stdin 为空）。"),
@@ -613,19 +615,7 @@ pub fn manifest(t: &RemoteTarget) -> Value {
               "old_string": p("要被替换的原文"),
               "new_string": p("替换成的内容"),
               "replace_all": { "type": "boolean", "description": "替换所有出现处" } }), &["file_path", "old_string", "new_string"]) },
-        { "name": "Glob", "annotations": { "readOnlyHint": true },
-          "description": format!("在 {loc} 上按通配模式找文件（支持 **），如 \"src/**/*.rs\"。"),
-          "inputSchema": obj(json!({ "pattern": p("通配模式"), "path": p("起始目录，默认工作区根目录") }), &["pattern"]) },
-        { "name": "Grep", "annotations": { "readOnlyHint": true },
-          "description": format!("在 {loc} 上按正则搜索文件内容（有 ripgrep 用 ripgrep）。"),
-          "inputSchema": obj(json!({
-              "pattern": p("正则表达式"),
-              "path": p("搜索的文件或目录，默认工作区根目录"),
-              "glob": p("只搜匹配这个通配的文件，如 \"*.rs\""),
-              "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"],
-                               "description": "content 显示匹配行；files_with_matches（默认）只列文件；count 计数" },
-              "-i": { "type": "boolean", "description": "忽略大小写" },
-              "-C": { "type": "number", "description": "content 模式下的上下文行数" } }), &["pattern"]) },
+        glob, grep
     ]})
 }
 

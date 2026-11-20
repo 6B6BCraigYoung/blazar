@@ -168,16 +168,31 @@ pub(super) fn RuntimeDetail(id: String) -> impl IntoView {
             let _ = saving.try_set(false);
         });
     };
+    let query = leptos_router::hooks::use_query_map();
     let current = move || {
-        accounts
-            .get()
-            .and_then(Result::ok)
-            .and_then(|a| active_account(&a, &id_s.get_value()))
+        let list = accounts.get()?.ok()?;
+        let provider = id_s.get_value();
+        if provider == "claude"
+            && let Some(id) = query.with(|q| q.get("account"))
+        {
+            return list
+                .accounts
+                .into_iter()
+                .find(|a| a.id == id && a.provider == provider);
+        }
+        active_account(&list, &provider)
     };
-    let signed_out = move || current().is_some_and(|a| !a.disabled && a.status == "logged_out");
+    let signed_out = move || {
+        current().is_some_and(|a| {
+            !a.disabled
+                && a.status == "logged_out"
+                && !a.native_claude()
+                && a.registration_needed().is_none()
+        })
+    };
     let sign_in = move |_| {
         if let Some(a) = current() {
-            if a.kind == "token" {
+            if a.provider == "claude" {
                 form.set(Some(Form::Token(a)));
             } else {
                 super::login(&a);
@@ -215,10 +230,7 @@ pub(super) fn RuntimeDetail(id: String) -> impl IntoView {
                         {move || {
                             rt()
                                 .map(|r| {
-                                    let a = accounts
-                                        .get()
-                                        .and_then(Result::ok)
-                                        .and_then(|a| active_account(&a, &id_s.get_value()));
+                                    let a = current();
                                     let (text, tone) = runtime_status(&r, a.as_ref());
                                     view! { <Status tone label=text title=a.map(|a| a.label) /> }
                                 })
@@ -237,7 +249,7 @@ pub(super) fn RuntimeDetail(id: String) -> impl IntoView {
                                     aria-haspopup="dialog"
                                     on:click=sign_in
                                 >
-                                    "登录…"
+                                    {move || if id_s.get_value() == "claude" { "管理凭据…" } else { "登录…" }}
                                 </button>
                             </Show>
                             <button
@@ -285,7 +297,11 @@ pub(super) fn RuntimeDetail(id: String) -> impl IntoView {
                                     .then(|| view! { <super::quota_line::QuotaLine /> })}
                                 <PrefAdvanced title="账号与凭据">
                                     <p>
-                                        "浏览器登录的账号由官方 CLI 自己保管凭据，Blazar 不读取；长期 token 存在账号目录里只有你能读的文件中，启动时才交给 CLI。设置、技能和对话历史在各账号之间共享，换账号后上下文不变。"
+                                        {if id_s.get_value() == "claude" {
+                                            "setup-token 保存在笔记本。选中已导入的账号，登记原 AMA 上已有的 CLI 配置目录和登录邮箱后即可开始对话。每次启动时会核对该邮箱。"
+                                        } else {
+                                            "浏览器登录的凭据由官方 CLI 保管。附加账号使用各自的配置目录。"
+                                        }}
                                     </p>
                                     {move || {
                                         accounts

@@ -13,9 +13,8 @@ use crate::state::ServerEvent;
 use super::cli_quota::{refresh_devin, refresh_droid};
 use super::failover::upsert_window;
 use super::probe::shell;
+use super::selection::windows_of;
 use super::{Account, QUOTA_ONLY, all, fail, get};
-
-const QUOTA_MODEL: &str = "claude-haiku-4-5-20251001";
 
 pub async fn quota_all(State(st): State<Shared>) -> Response {
     let due: Vec<Account> = all(&st, None)
@@ -45,6 +44,25 @@ pub async fn quota(State(st): State<Shared>, Path(id): Path<String>) -> Response
     let Some(a) = get(&st, &id).await else {
         return fail(StatusCode::NOT_FOUND, "没有这个账号");
     };
+    if a.disabled {
+        return fail(StatusCode::CONFLICT, "账号已停用");
+    }
+    if a.provider == "claude" && a.kind == "token" {
+        let now = Utc::now();
+        let mut windows = windows_of(&st).await.remove(&a.id).unwrap_or_default();
+        windows.retain(|w| w.live(now));
+        if windows.is_empty() {
+            return fail(
+                StatusCode::CONFLICT,
+                "setup-token 仅用于模型请求。当前没有有效的额度记录，Claude 会话上报额度后会显示。",
+            );
+        }
+        return Json(json!({
+            "ok": true, "refreshed": false, "source": "cache", "windows": windows,
+            "message": "已读取保存的额度记录。新数据会在 Claude 会话上报额度时更新。",
+        }))
+        .into_response();
+    }
     if !can_query_quota(&a) {
         return fail(
             StatusCode::CONFLICT,
@@ -118,9 +136,7 @@ pub fn parse_quota_headers(raw: &str) -> Quota {
 }
 
 pub(super) fn can_query_quota(a: &Account) -> bool {
-    (a.provider == "claude" && a.kind == "token")
-        || a.provider == "codex"
-        || QUOTA_ONLY.contains(&a.provider.as_str())
+    a.provider == "codex" || QUOTA_ONLY.contains(&a.provider.as_str())
 }
 
 pub(super) async fn refresh_quota(st: &Shared, a: &Account) -> Result<(), String> {
@@ -128,7 +144,7 @@ pub(super) async fn refresh_quota(st: &Shared, a: &Account) -> Result<(), String
         "codex" => refresh_codex_quota(st, a).await,
         "devin" => refresh_devin(st, a).await,
         "droid" => refresh_droid(st, a).await,
-        _ => refresh_claude_quota(st, a).await,
+        _ => Err("此账号不支持主动查询额度".into()),
     }
 }
 
@@ -138,10 +154,10 @@ pub(super) async fn store_quota(st: &Shared, a: &Account, q: &Quota) {
         .execute(st.db.pool())
         .await;
     for (name, util, reset) in &q.windows {
-        upsert_window(st, &a.id, name, *util, reset.clone()).await;
+        let _ = upsert_window(st.db.pool(), &a.id, name, *util, reset.clone()).await;
     }
     if q.rejected && q.windows.iter().all(|w| w.1 < 1.0) {
-        upsert_window(st, &a.id, "blocked", 1.0, q.reset.clone()).await;
+        let _ = upsert_window(st.db.pool(), &a.id, "blocked", 1.0, q.reset.clone()).await;
     }
     st.emit(ServerEvent::AccountsChanged);
 }
@@ -259,52 +275,6 @@ async fn refresh_codex_quota(st: &Shared, a: &Account) -> Result<(), String> {
     Ok(())
 }
 
-async fn claude_curl(token: &str, args: &[&str]) -> Result<(String, String, String), String> {
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-    let mut cmd = tokio::process::Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--proto",
-        "=https",
-        "--max-time",
-        "20",
-        "-w",
-        "\nblazar-status:%{http_code}\n",
-        "-H",
-        "@-",
-        "-H",
-        "anthropic-beta: oauth-2025-04-20",
-        "-H",
-        "User-Agent: blazar-accounts",
-    ])
-    .args(args)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| format!("起不了 curl：{e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin
-            .write_all(format!("Authorization: Bearer {token}\n").as_bytes())
-            .await;
-        let _ = stdin.shutdown().await;
-    }
-    let out = tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output())
-        .await
-        .map_err(|_| "查询额度超时".to_owned())?
-        .map_err(|e| e.to_string())?;
-    let raw = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (body, code) = raw
-        .rsplit_once("blazar-status:")
-        .map_or((raw.as_str(), ""), |(b, c)| (b, c.trim()));
-    Ok((
-        code.to_owned(),
-        body.to_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
-}
-
 pub(super) async fn mark_logged_out(st: &Shared, a: &Account) {
     let _ = sqlx::query("UPDATE accounts SET status = 'logged_out', checked_at = ?2 WHERE id = ?1")
         .bind(&a.id)
@@ -312,68 +282,6 @@ pub(super) async fn mark_logged_out(st: &Shared, a: &Account) {
         .execute(st.db.pool())
         .await;
     st.emit(ServerEvent::AccountsChanged);
-}
-
-async fn refresh_claude_quota(st: &Shared, a: &Account) -> Result<(), String> {
-    let path = a.token_file().ok_or("这个账号没有长期 token")?;
-    let token = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| format!("读不到保存的 token：{e}"))?;
-    let token = token.trim();
-    if let Ok((code, body, _)) =
-        claude_curl(token, &["https://api.anthropic.com/api/oauth/usage"]).await
-    {
-        if code == "401" {
-            mark_logged_out(st, a).await;
-            return Err("token 无效或已被吊销".into());
-        }
-        if code == "200"
-            && let Ok(v) = serde_json::from_str::<Value>(&body)
-        {
-            let q = parse_oauth_usage(&v);
-            if !q.windows.is_empty() {
-                store_quota(st, a, &q).await;
-                return Ok(());
-            }
-        }
-    }
-    let body = json!({
-        "model": QUOTA_MODEL,
-        "max_tokens": 1,
-        "system": "You are Claude Code, Anthropic's official CLI for Claude.",
-        "messages": [{ "role": "user", "content": "hi" }],
-    })
-    .to_string();
-    let (code, raw, err) = claude_curl(
-        token,
-        &[
-            "-D",
-            "-",
-            "-o",
-            "/dev/null",
-            "-H",
-            "anthropic-version: 2023-06-01",
-            "-H",
-            "content-type: application/json",
-            "-d",
-            &body,
-            "https://api.anthropic.com/v1/messages",
-        ],
-    )
-    .await?;
-    if code == "401" {
-        mark_logged_out(st, a).await;
-        return Err("token 无效或已被吊销".into());
-    }
-    let q = parse_quota_headers(&raw);
-    if q.windows.is_empty() {
-        return Err(format!(
-            "没拿到额度信息（HTTP {code}）{}",
-            err.trim().chars().take(160).collect::<String>()
-        ));
-    }
-    store_quota(st, a, &q).await;
-    Ok(())
 }
 
 #[must_use]

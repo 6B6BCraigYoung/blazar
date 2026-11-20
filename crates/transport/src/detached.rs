@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use crate::{ExecSpec, LineStream, NodeTransport, Result, TransportError, shell_quote};
 
+mod isolated_local;
 mod probe;
 mod stop;
+pub use isolated_local::isolated_local;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -115,6 +117,7 @@ pub enum Appended {
 #[derive(Clone)]
 pub struct DetachedRun {
     transport: Arc<dyn NodeTransport>,
+    accepts_input: bool,
 
     pub dir: String,
     pub run_id: String,
@@ -219,7 +222,26 @@ impl DetachedRun {
             transport,
             dir,
             run_id,
+            accepts_input: true,
         }
+    }
+
+    /// A restored connection may read and stop the old process after its
+    /// authority to receive prompts and tool approvals has expired.
+    #[must_use]
+    pub fn observe_only(mut self) -> Self {
+        self.accepts_input = false;
+        self
+    }
+
+    #[must_use]
+    pub fn accepts_input(&self) -> bool {
+        self.accepts_input
+    }
+
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        self.transport.kind() == crate::TransportKind::Local && self.transport.target() == "local"
     }
 
     pub async fn launch(
@@ -324,6 +346,7 @@ echo "__BLAZAR_LAUNCHED__ $D"
             transport,
             dir,
             run_id: run_id.to_owned(),
+            accepts_input: true,
         })
     }
 
@@ -371,10 +394,17 @@ echo "__BLAZAR_LAUNCHED__ $D"
             transport,
             dir,
             run_id: run_id.to_owned(),
+            accepts_input: true,
         })
     }
 
     pub async fn append(&self, msg_id: &str, json_line: &str) -> Result<Appended> {
+        if !self.accepts_input {
+            return Err(TransportError::Command {
+                code: -1,
+                stderr: "这次连接只能读取旧会话记录或终止进程".into(),
+            });
+        }
         if msg_id.contains(['\t', '\n', '\'', '"']) || json_line.contains('\n') {
             return Err(TransportError::Command {
                 code: -1,

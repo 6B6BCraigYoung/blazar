@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,11 +15,12 @@ pub const KEY_FILE: &str = ".blazar-endpoint-key";
 
 pub(super) const KEY_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
 
-pub const CLEARED_ENV: [&str; 4] = [
+pub const CLEARED_ENV: [&str; 5] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
 ];
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -39,6 +40,10 @@ pub struct Endpoint {
     pub preset: Option<String>,
     #[serde(default = "sees_images")]
     pub images: bool,
+    /// 直连模式：不把会话引到 hub 的凭据代理，base_url 与 key 原样注入
+    /// 工作区 env（base_url 通常是节点回环上的常驻隧道入口）。
+    #[serde(default)]
+    pub direct: bool,
 }
 
 const fn sees_images() -> bool {
@@ -104,6 +109,8 @@ pub struct EndpointInput {
     pub default_model: Option<String>,
     #[serde(default)]
     pub preset: Option<String>,
+    #[serde(default)]
+    pub direct: Option<bool>,
 }
 
 pub fn valid_base_url(raw: &str) -> Result<String, String> {
@@ -135,13 +142,46 @@ pub fn valid_base_url(raw: &str) -> Result<String, String> {
 pub fn valid_key(raw: &str) -> Result<String, String> {
     let k = raw.trim();
     let k = k.strip_prefix("Bearer ").unwrap_or(k).trim();
-    if k.starts_with("sk-ant-oat") {
-        return Err("这是 Claude 的订阅 token，接入方式请选「粘贴长期 token」".into());
+    if k.contains("sk-ant-oat") {
+        return Err("这是 Claude 的订阅 token，请在笔记本的 Blazar 账号窗口导入。".into());
     }
     if k.len() < 8 || k.len() > 512 || !k.chars().all(|c| c.is_ascii_graphic()) {
         return Err("密钥不对：要 8–512 个字符，中间不能有空格".into());
     }
     Ok(k.to_owned())
+}
+
+/// Recheck the saved key when it is used. An older installation may contain a
+/// wrong or linked credential even when new imports are validated.
+pub(crate) async fn read_key(path: &std::path::Path) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+
+    const LIMIT: usize = 1024;
+    let error = "请重新保存第三方接口的 API 密钥";
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    if !tokio::fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
+        return Err(error.into());
+    }
+    let file = options.open(path).await.map_err(|_| error)?;
+    if !file.metadata().await.map_err(|_| error)?.is_file() {
+        return Err(error.into());
+    }
+    let mut raw = String::new();
+    file.take((LIMIT + 1) as u64)
+        .read_to_string(&mut raw)
+        .await
+        .map_err(|_| error)?;
+    if raw.len() > LIMIT {
+        return Err(error.into());
+    }
+    valid_key(&raw).map_err(|_| error.to_owned())
 }
 
 fn target(input: &EndpointInput) -> Result<(String, Option<&'static Preset>), String> {
@@ -194,6 +234,7 @@ pub fn valid_endpoint(input: &EndpointInput) -> Result<Endpoint, String> {
         base_url,
         models,
         default_model,
+        direct: input.direct.unwrap_or(false),
     })
 }
 
@@ -385,8 +426,24 @@ pub(super) async fn probe(a: &Account) -> Reach {
     let (Some(e), Some((_, path))) = (a.endpoint.as_ref(), a.secret_file()) else {
         return Reach::unknown("账号的接口配置不全");
     };
-    match tokio::fs::read_to_string(&path).await {
-        Ok(key) => reach(e, key.trim()).await,
+    // 直连端点的 base_url 是工作区节点回环上的常驻隧道入口，从 hub 本机
+    // 探测它没有意义；只要密钥文件在就当作可用，真实连通性由会话证明。
+    if e.direct {
+        return match read_key(&path).await {
+            Ok(_) => Reach {
+                status: "ok".into(),
+                models: e.models.clone(),
+                error: None,
+            },
+            Err(_) => Reach {
+                status: "logged_out".into(),
+                models: Vec::new(),
+                error: Some("没找到保存的密钥".into()),
+            },
+        };
+    }
+    match read_key(&path).await {
+        Ok(key) => reach(e, &key).await,
         Err(_) => Reach {
             status: "logged_out".into(),
             models: Vec::new(),
@@ -437,45 +494,7 @@ pub(super) async fn forget_balance(st: &crate::api::Shared, id: &str) {
 }
 
 pub async fn refresh_balance(st: &crate::api::Shared, a: &Account) {
-    let Some(p) = a
-        .endpoint
-        .as_ref()
-        .and_then(|e| preset(e.preset.as_deref()))
-        .filter(|p| !p.balance_url.is_empty())
-    else {
-        return;
-    };
-    let Some((_, path)) = a.secret_file() else {
-        return;
-    };
-    let Ok(key) = tokio::fs::read_to_string(&path).await else {
-        return;
-    };
-    let Ok(client) = crate::remote_cli::http() else {
-        return;
-    };
-    let Ok(r) = client
-        .get(p.balance_url)
-        .bearer_auth(key.trim())
-        .timeout(CHECK_TIMEOUT)
-        .send()
-        .await
-    else {
-        return;
-    };
-    if !r.status().is_success() {
-        return;
-    }
-    let body = r
-        .bytes()
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .unwrap_or_default();
-    if let Some(b) = parse_balance(&body, &chrono::Utc::now().to_rfc3339()) {
-        let _ = crate::office::kv_put(st, &balance_key(&a.id), &serde_json::json!(b)).await;
-        st.emit(crate::state::ServerEvent::AccountsChanged);
-    }
+    let _ = (st, a);
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -487,15 +506,8 @@ pub struct TestRequest {
 }
 
 pub async fn test(Json(req): Json<TestRequest>) -> Response {
-    let (base_url, preset) = match target(&req.endpoint) {
-        Ok(t) => t,
-        Err(e) => return fail(StatusCode::BAD_REQUEST, e),
-    };
-    let key = match valid_key(&req.key) {
-        Ok(k) => k,
-        Err(e) => return fail(StatusCode::BAD_REQUEST, e),
-    };
-    Json(reach_with(&base_url, preset, &key).await).into_response()
+    let _ = req;
+    fail(StatusCode::FORBIDDEN, "Claude 接口仅在绑定的 AMA 上使用")
 }
 
 #[cfg(test)]

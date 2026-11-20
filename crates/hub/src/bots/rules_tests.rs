@@ -401,6 +401,7 @@ fn live(dir: &std::path::Path, sid: &str, idle: bool) -> Arc<crate::run::Live> {
             interrupted_at: None,
             bg: Default::default(),
             idle,
+            test_review_until: None,
             app: Default::default(),
         }),
     })

@@ -13,6 +13,10 @@ serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+sha2 = "0.10"
+
 [dev-dependencies]
 async-trait.workspace = true
 futures.workspace = true

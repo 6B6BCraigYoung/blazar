@@ -93,6 +93,8 @@ async fn save_agent_config(st: Shared, c: AgentConfigInput) -> ApiResult<Json<se
     if blazar_runtime::spec::find(&c.agent_id).is_none() {
         return Err(ApiError(anyhow::anyhow!("未知 agent: {}", c.agent_id)));
     }
+    crate::agents::validate_session_args(&c.agent_id, &c.custom_args)
+        .map_err(ApiError::bad_request)?;
     let node_id: Option<String> = match &c.node {
         Some(n) if !n.is_empty() => {
             sqlx::query_scalar("SELECT id FROM nodes WHERE name = ?1")

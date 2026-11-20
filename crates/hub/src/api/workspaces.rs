@@ -917,6 +917,15 @@ pub async fn workspace_file(
     Query(q): Query<FileQuery>,
 ) -> ApiResult<Json<blazar_vfs::FileContent>> {
     let (node, path) = locate_live(&st, &id).await?;
+    #[cfg(unix)]
+    if node == "local" {
+        let file = tokio::task::spawn_blocking(move || {
+            blazar_vfs::WorkspaceDir::open(std::path::Path::new(&path))?.read(&q.path)
+        })
+        .await
+        .map_err(|error| ApiError(error.into()))??;
+        return Ok(Json(file));
+    }
     Ok(Json(vfs_for(&st, &node, &path).read(&q.path).await?))
 }
 

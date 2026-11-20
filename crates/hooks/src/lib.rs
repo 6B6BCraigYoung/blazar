@@ -42,6 +42,9 @@ pub enum HookTarget {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hook {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+
     pub event: HookEvent,
 
     pub command: String,
@@ -125,6 +128,9 @@ impl HookContext {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookOutcome {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+
     pub command: String,
     pub target: HookTarget,
     pub code: i32,
@@ -149,15 +155,20 @@ impl HookReport {
     #[must_use]
     pub fn block_reason(&self) -> Option<String> {
         self.outcomes.iter().find(|o| o.blocked).map(|o| {
+            let name = if o.id.is_empty() {
+                format!("`{}`", o.command)
+            } else {
+                format!("`{}`（`{}`）", o.id, o.command)
+            };
             let detail = if o.stderr.trim().is_empty() {
                 o.stdout.trim()
             } else {
                 o.stderr.trim()
             };
             if detail.is_empty() {
-                format!("钩子 `{}` 以退出码 {} 否决", o.command, o.code)
+                format!("钩子 {name} 以退出码 {} 否决", o.code)
             } else {
-                format!("钩子 `{}` 否决: {}", o.command, detail)
+                format!("钩子 {name} 否决: {detail}")
             }
         })
     }
@@ -210,6 +221,7 @@ impl HookRunner {
 
             let outcome = match res {
                 Ok(Ok(out)) => HookOutcome {
+                    id: hook.id.clone(),
                     command: hook.command.clone(),
                     target: hook.target,
                     code: out.code,
@@ -220,6 +232,7 @@ impl HookRunner {
                     timed_out: false,
                 },
                 Ok(Err(err)) => HookOutcome {
+                    id: hook.id.clone(),
                     command: hook.command.clone(),
                     target: hook.target,
                     code: -1,
@@ -229,6 +242,7 @@ impl HookRunner {
                     timed_out: false,
                 },
                 Err(_) => HookOutcome {
+                    id: hook.id.clone(),
                     command: hook.command.clone(),
                     target: hook.target,
                     code: -1,
@@ -257,6 +271,7 @@ mod tests {
 
     fn hook(event: HookEvent, cmd: &str) -> Hook {
         Hook {
+            id: String::new(),
             event,
             command: cmd.into(),
             target: HookTarget::Hub,

@@ -1,5 +1,21 @@
 use serde_json::Value;
 
+pub fn uses_notebook_account_manager(runtime: &str) -> bool {
+    matches!(runtime, "" | "claude" | "claude_cli")
+}
+
+/// Claude authentication failures lead back to the notebook's registered account.
+pub fn notebook_accounts_for_login(runtime: &str, account: Option<&str>) -> Option<String> {
+    if runtime.is_empty() {
+        return Some("/runtimes".to_owned());
+    }
+    if !uses_notebook_account_manager(runtime) {
+        return None;
+    }
+    let id = crate::md::encode_component(account.unwrap_or_default());
+    Some(format!("/runtimes/claude?account={id}"))
+}
+
 fn s(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
@@ -35,7 +51,7 @@ pub fn parse_at(raw: &str) -> Option<(String, u64)> {
     Some((sid.to_owned(), seq.parse().ok()?)).filter(|(sid, _)| !sid.is_empty())
 }
 
-fn key_pos(key: &str) -> Option<(&str, u64)> {
+pub fn key_pos(key: &str) -> Option<(&str, u64)> {
     let mut parts = key.split(':');
     let sid = parts.next()?;
     let seq = parts.next()?.parse().ok()?;
@@ -68,6 +84,27 @@ pub fn anchor_index<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn claude_authentication_cards_link_only_to_the_original_notebook_account() {
+        for runtime in ["claude", "claude_cli"] {
+            assert_eq!(
+                notebook_accounts_for_login(runtime, Some("first/second&account=other")).as_deref(),
+                Some("/runtimes/claude?account=first%2Fsecond%26account%3Dother")
+            );
+            for missing in [None, Some("")] {
+                assert_eq!(
+                    notebook_accounts_for_login(runtime, missing).as_deref(),
+                    Some("/runtimes/claude?account=")
+                );
+            }
+        }
+        assert_eq!(notebook_accounts_for_login("codex", Some("original")), None);
+        assert_eq!(
+            notebook_accounts_for_login("", Some("original")).as_deref(),
+            Some("/runtimes")
+        );
+    }
 
     fn card(extra: Value) -> Value {
         let mut v = json!({

@@ -2,6 +2,7 @@ mod composer;
 mod dock;
 mod log;
 mod offline;
+mod shell_block;
 pub mod state;
 mod threads;
 mod turns;
@@ -41,11 +42,7 @@ pub fn ChatPane(
         if ready.get()
             && let Some(id) = target
         {
-            if chat
-                .threads
-                .with_untracked(|t| t.iter().any(|t| t.id == id))
-                && chat.view.get_untracked().as_ref() != Some(&id)
-            {
+            if chat.view.get_untracked().as_ref() != Some(&id) {
                 chat.activate(Some(id));
             }
             chat.show_aux.run(());

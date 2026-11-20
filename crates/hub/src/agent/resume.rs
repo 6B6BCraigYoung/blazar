@@ -71,7 +71,19 @@ where
         return None;
     };
     let message = crate::failures::last_message(st, &sid.to_string()).await;
-    let (mut req, fresh) = fallback_request(req, &message, &thread)?;
+    let (req, fresh) = fallback_request(req, &message, &thread)?;
+    let mut parsed = match serde_json::from_value::<PromptRequest>(req) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(target: "blazar::resume", "{sid} 的原始请求读不回来：{e}");
+            reopen(st, sid, &ws, &e.to_string()).await;
+            return None;
+        }
+    };
+    if let Err(reason) = crate::auto_resume::bind_replay(st, sid, &mut parsed).await {
+        reopen(st, sid, &ws, reason).await;
+        return None;
+    }
     if let Err(e) = crate::failures::handle(st, &ws, Some(&sid.to_string())).await {
         tracing::warn!(target: "blazar::resume", "收起 {sid} 的续接失败时出错：{}", e.message());
     }
@@ -80,18 +92,17 @@ where
         .execute(st.db.pool())
         .await;
     if fresh {
-        let text = req["text"].as_str().unwrap_or_default().to_owned();
-        let preface = crate::chat::preface(st, &thread, &created, NOTE).await;
-        req["text"] = json!(format!("{preface}{text}"));
+        let preface = crate::chat::preface_for_source(
+            st,
+            &thread,
+            &created,
+            NOTE,
+            parsed.automatic_source_session,
+            None,
+        )
+        .await;
+        parsed.text.insert_str(0, &preface);
     }
-    let parsed = match serde_json::from_value::<PromptRequest>(req) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(target: "blazar::resume", "{sid} 的原始请求读不回来：{e}");
-            reopen(st, sid, &ws, &e.to_string()).await;
-            return None;
-        }
-    };
     let how = if fresh {
         "另开一个会话并带上前情"
     } else {
@@ -204,6 +215,12 @@ mod tests {
             .execute(st.db.pool()).await.unwrap();
         sqlx::query("INSERT INTO workspaces (id, node_id, name, path, activity, created_at) VALUES (?1, 'node', 'repo', '/home/me/repo', 'errored', '0')")
             .bind(ws.to_string()).execute(st.db.pool()).await.unwrap();
+        sqlx::query(
+            "UPDATE accounts SET auth_mode='token', status='unknown', egress_node='ama-0', native_config_dir='/fixture/profile', native_login_email='resume@example.test' WHERE id='claude-default'",
+        )
+        .execute(st.db.pool())
+        .await
+        .unwrap();
         (st, ws)
     }
 
@@ -223,6 +240,17 @@ mod tests {
             .unwrap();
     }
 
+    async fn pin_fixture_session(st: &Shared, sid: SessionId) {
+        let tag = crate::accounts::get(st, "claude-default")
+            .await
+            .unwrap()
+            .native_binding_tag()
+            .unwrap();
+        sqlx::query("UPDATE sessions SET claude_execution_node='ama-0',claude_credential_tag=?,
+                     claude_location_grant=(SELECT claude_location_grant FROM workspaces WHERE id=sessions.workspace_id)
+                     WHERE id=?").bind(tag).bind(sid.to_string()).execute(st.db.pool()).await.unwrap();
+    }
+
     async fn failed_session(
         st: &Shared,
         ws: WorkspaceId,
@@ -232,11 +260,12 @@ mod tests {
     ) -> SessionId {
         let sid = SessionId::new();
         sqlx::query(
-            "INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at, thread_id, provider_session_id, request, failure_cause)
-             VALUES (?1, ?2, 'claude', 'failed', '2026-10-25T10:00:00+00:00', ?3, 'p1', ?4, 'resume')",
+            "INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at, thread_id, provider_session_id, request, failure_cause, account_id)
+             VALUES (?1, ?2, 'claude', 'failed', '2026-10-25T10:00:00+00:00', ?3, 'p1', ?4, 'resume', 'claude-default')",
         )
         .bind(sid.to_string()).bind(ws.to_string()).bind(thread).bind(request.to_string())
         .execute(st.db.pool()).await.unwrap();
+        pin_fixture_session(st, sid).await;
         event(
             st,
             sid,
@@ -300,6 +329,7 @@ mod tests {
             assert!(!req.resume_at_last, "第二次不再带 --resume-session-at");
             assert_eq!(req.resume_session.as_deref(), Some(thread.as_str()));
             assert_eq!(req.retry_thread.as_deref(), Some(thread.as_str()));
+            assert_eq!(req.automatic_source_session, Some(sid));
             assert_eq!(req.model.as_deref(), Some("claude-fable-5-1"));
         }
         let (handled, pid) = session_row(&st, sid).await;
@@ -313,10 +343,11 @@ mod tests {
         let earlier = SessionId::new();
         let thread = earlier.to_string();
         sqlx::query(
-            "INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at, provider_session_id)
-             VALUES (?1, ?2, 'claude', 'done', '2026-10-25T09:00:00+00:00', 'p1')",
+            "INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at, provider_session_id, account_id)
+             VALUES (?1, ?2, 'claude', 'done', '2026-10-25T09:00:00+00:00', 'p1', 'claude-default')",
         )
         .bind(earlier.to_string()).bind(ws.to_string()).execute(st.db.pool()).await.unwrap();
+        pin_fixture_session(&st, earlier).await;
         event(
             &st,
             earlier,
@@ -338,12 +369,28 @@ mod tests {
         )
         .await;
         let stored = json!({ "text": "继续", "resume": true, "resume_at_last": false });
+        let other = SessionId::new();
+        sqlx::query("INSERT INTO sessions(id, workspace_id, runtime_kind, status, created_at, thread_id, account_id, claude_credential_tag)
+                     VALUES(?1, ?2, 'claude', 'done', '2026-10-25T09:30:00+00:00', ?3, 'claude-default', 'old-tag')")
+            .bind(other.to_string()).bind(ws.to_string()).bind(&thread).execute(st.db.pool()).await.unwrap();
+        event(
+            &st,
+            other,
+            ws,
+            1,
+            EntryKind::UserMessage {
+                text: "previous-credential-only".into(),
+            },
+        )
+        .await;
         let sid = failed_session(&st, ws, &thread, &stored, GONE).await;
         let (seen, send) = capture();
         assert!(fallback_using(&st, sid, "failed", send).await.is_some());
         let sent = seen.lock().unwrap();
         let (_, req) = sent.first().expect("开了新会话");
         assert!(!req.resume, "会话记录没了，不再续接");
+        assert_eq!(req.automatic_source_session, Some(sid));
+        assert!(!req.text.contains("previous-credential-only"));
         assert!(
             req.text.contains("把首页改成三句话"),
             "前情摘要带着之前的对话"
@@ -355,6 +402,56 @@ mod tests {
             "最后才是用户这次的话"
         );
         assert_eq!(req.retry_thread.as_deref(), Some(thread.as_str()));
+    }
+
+    #[tokio::test]
+    async fn endpoint_and_other_runtime_replays_keep_their_existing_routing() {
+        let (st, ws) = fixture().await;
+        let sid = failed_session(&st, ws, "thread", &json!({"text":"original"}), GONE).await;
+        sqlx::query("INSERT INTO accounts (id, provider, display_name, auth_mode, status, created_at) VALUES ('endpoint-fixture', 'claude', 'Fixture API', 'endpoint', 'logged_out', '0')")
+            .execute(st.db.pool()).await.unwrap();
+        sqlx::query("UPDATE sessions SET account_id='endpoint-fixture', claude_execution_node=NULL, claude_location_grant=NULL, claude_credential_tag=NULL WHERE id=?")
+            .bind(sid.to_string())
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+        for runtime in ["claude", "codex"] {
+            sqlx::query("UPDATE sessions SET runtime_kind=? WHERE id=?")
+                .bind(runtime)
+                .bind(sid.to_string())
+                .execute(st.db.pool())
+                .await
+                .unwrap();
+            let mut req: PromptRequest =
+                serde_json::from_value(json!({"text":"original", "account":"auto"})).unwrap();
+            crate::auto_resume::bind_replay(&st, sid, &mut req)
+                .await
+                .unwrap();
+            assert!(req.automatic_source_session.is_none());
+            assert_eq!(req.account.as_deref(), Some("auto"));
+        }
+    }
+
+    #[tokio::test]
+    async fn untagged_subscription_failure_keeps_its_input_for_manual_retry() {
+        let (st, ws) = fixture().await;
+        let sid = failed_session(
+            &st,
+            ws,
+            "thread",
+            &json!({"text": "original", "resume": true}),
+            GONE,
+        )
+        .await;
+        sqlx::query("UPDATE sessions SET claude_credential_tag=NULL WHERE id=?1")
+            .bind(sid.to_string())
+            .execute(st.db.pool())
+            .await
+            .unwrap();
+        let (seen, send) = capture();
+        assert!(fallback_using(&st, sid, "failed", send).await.is_none());
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(session_row(&st, sid).await, (None, Some("p1".into())));
     }
 
     #[tokio::test]

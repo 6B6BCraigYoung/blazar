@@ -53,6 +53,16 @@ pub struct Db {
 }
 
 impl Db {
+    /// Replay an existing database without creating or migrating the main database.
+    pub async fn open_read_only(path: &Path) -> Result<Self> {
+        let options = SqliteConnectOptions::new().filename(path).read_only(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        Ok(Self { pool })
+    }
+
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         privacy::prepare_database(path)?;
@@ -297,7 +307,7 @@ impl Db {
         after_seq: u64,
     ) -> Result<Vec<NormalizedEntry>> {
         let rows = sqlx::query(
-            "SELECT seq, ts, payload, parent_tool_id FROM events
+            "SELECT events.* FROM events
              WHERE session_id = ?1 AND seq > ?2
              ORDER BY seq",
         )
@@ -316,9 +326,12 @@ impl Db {
                     ts: chrono::DateTime::parse_from_rfc3339(&ts)
                         .map(|t| t.with_timezone(&Utc))
                         .unwrap_or_else(|_| Utc::now()),
-                    parent_tool_use_id: row
-                        .try_get::<Option<String>, _>("parent_tool_id")?
-                        .map(blazar_core_types::ToolId),
+                    // Read-only replays can predate the subagent migration.
+                    parent_tool_use_id: match row.try_get::<Option<String>, _>("parent_tool_id") {
+                        Ok(value) => value.map(blazar_core_types::ToolId),
+                        Err(sqlx::Error::ColumnNotFound(_)) => None,
+                        Err(error) => return Err(error.into()),
+                    },
                     kind: serde_json::from_str::<EntryKind>(&payload)?,
                 })
             })
@@ -414,7 +427,8 @@ async fn fetch_approval(
     }))
 }
 
-async fn write_event(
+/// Record an event alongside its caller's other changes in the same writer transaction.
+pub async fn write_event(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session_id: SessionId,
     workspace_id: WorkspaceId,

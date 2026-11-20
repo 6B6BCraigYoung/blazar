@@ -198,6 +198,8 @@ pub(super) fn plus_pop(
     chat: Chat,
     pop: RwSignal<Option<Pop>>,
     file_in: NodeRef<html::Input>,
+    test_target: Memo<crate::pages::workspace::test_task::TestTarget>,
+    test_open: RwSignal<bool>,
 ) -> impl IntoView {
     let cur = chat.files.current.get_untracked();
     let blocked = untrack(move || chat.image_block());
@@ -232,6 +234,14 @@ pub(super) fn plus_pop(
             </span>
             <span class="cp-r">"@"</span>
         </button>
+        <Show when=move || test_target.with(|t|t.has_session())>
+            <button type="button" class="cp-row" on:click=move |_| {
+                pop.set(None);
+                test_open.set(true);
+            }>
+                <span class="cp-t"><b>"核对本会话的隔离测试…"</b></span>
+            </button>
+        </Show>
         <button
             class="cp-row"
             on:click=move |_| {
@@ -339,15 +349,16 @@ pub(super) fn mode_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView 
                 " to switch"
             </span>
         </div>
-        {chat
-            .modes()
+        {super::super::state::modes_for(&chat.runtime())
             .iter()
             .map(|&(v, t, d, ic)| {
+                let allowed = chat.mode_allowed(v);
                 view! {
                     <button
                         class="cp-row"
                         data-ui-guard=""
                         data-sel=(Some(v) == cur).to_string()
+                        disabled=!allowed
                         on:click=move |_| {
                             chat.set_mode(v);
                             pop.set(None);
@@ -356,7 +367,7 @@ pub(super) fn mode_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView 
                         <span class="cp-ico" inner_html=icon(ic)></span>
                         <span class="cp-t">
                             <b>{t}</b>
-                            <span>{format!("{t} · {d}")}</span>
+                            <span>{if allowed { format!("{t} · {d}") } else { "Unavailable for the selected AMA account".to_owned() }}</span>
                         </span>
                         {(Some(v) == cur).then(|| view! { <span class="cp-ok">"✓"</span> })}
                     </button>
@@ -372,6 +383,11 @@ fn model_source(chat: Chat) -> Option<String> {
     let list = chat.model_list(&rt)?;
     if let Some(host) = list.endpoint {
         return Some(format!(" · {host}"));
+    }
+    if list.source.as_deref() == Some("builtin") {
+        return list
+            .node
+            .map(|node| format!(" · {node} · Built-in model aliases"));
     }
     let version = list.cli_version?;
     let program = chat.runtime_label(&rt);
@@ -609,22 +625,33 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
             .view
             .get_untracked()
             .and_then(|id| untrack(move || chat.thread_agent(&id)));
-        let account_only = acc.is_some()
-            && bound
-                .as_deref()
-                .is_some_and(|b| untrack(|| chat.runtime_of(b) == chat.runtime_of(&v)));
-        if !account_only {
-            let handover = v != AUTO_AGENT
+        // Picking an account pins its provider even when the thread was
+        // previously routed by Auto. A current profile of that provider keeps its instructions.
+        let current = chat.agent.get_untracked();
+        let target = if acc.is_some()
+            && current.starts_with("p:")
+            && untrack(|| {
+                chat.profile()
+                    .is_some_and(|p| p.runtime == chat.runtime_of(&v))
+            }) {
+            current.clone()
+        } else {
+            v
+        };
+        if target != current {
+            let handover = target != AUTO_AGENT
                 && bound.as_deref().is_some_and(|b| {
-                    b != AUTO_AGENT && untrack(|| chat.runtime_of(b) != chat.runtime_of(&v))
+                    b != AUTO_AGENT && untrack(|| chat.runtime_of(b) != chat.runtime_of(&target))
                 });
             if handover {
                 toast(format!(
                     "The next message hands this conversation to {}; it gets the recent messages as text",
-                    untrack(|| chat.runtime_label(&chat.runtime_of(&v)))
+                    untrack(|| chat.runtime_label(&chat.runtime_of(&target)))
                 ));
             }
-            chat.set_agent(v);
+            chat.set_agent(target);
+        } else if acc.is_none() {
+            chat.set_acc_sel("", chat.view.get_untracked().as_deref());
         }
         if let Some(a) = acc {
             chat.set_acc_sel(&a, chat.view.get_untracked().as_deref());
@@ -647,7 +674,9 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
                 .unwrap_or_default()
         });
         let spread_v = format!("r:{rt}");
-        let on_id = if current {
+        let on_id = if current && claude {
+            untrack(move || chat.selected_claude_account()).map(|a| a.id)
+        } else if current {
             untrack(move || chat.current_account(&rt))
         } else {
             None
@@ -677,13 +706,32 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
             .map(|a| {
                 let away = remote && claude && a.kind != "token" && a.kind != "endpoint";
                 let off = !a.usable() || away;
+                if let Some(hint) = a.registration_needed() {
+                    let route = a
+                        .claude_ama()
+                        .map(|n| format!(" · {n}"))
+                        .unwrap_or_default();
+                    return view! {
+                        <a class="cp-row cp-sub" href=a.registration_url() title=hint>
+                            <span class="cp-t"><b>{a.label.clone()}</b>
+                                <span>{format!("已导入 · 待登记{route}")}</span>
+                            </span>
+                            <span class="cp-r">"去登记 →"</span>
+                        </a>
+                    }
+                    .into_any();
+                }
                 let note = if away {
                     "Remote needs a setup token".to_owned()
                 } else if off {
                     if a.disabled {
                         "Disabled".to_owned()
+                    } else if claude && a.kind == "token" && a.egress_node.is_none() {
+                        "Issuing AMA not set".to_owned()
+                    } else if a.native_claude() {
+                        "Check the login on the account’s AMA".to_owned()
                     } else if a.kind == "token" {
-                        "Token expired".to_owned()
+                        "Token unavailable".to_owned()
                     } else if a.kind == "endpoint" {
                         "Key rejected".to_owned()
                     } else {
@@ -697,6 +745,10 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
                 } else {
                     usage_note(a.windows.iter().map(|w| (w.name.as_str(), w.utilization)))
                 };
+                let route = a
+                    .claude_ama()
+                    .zip(a.native_login_email.as_ref())
+                    .map(|(node, email)| format!("{email} · {node}"));
                 let on = on_id.as_deref() == Some(a.id.as_str());
                 let v = format!("r:{}", a.provider);
                 let id = a.id.clone();
@@ -708,11 +760,13 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
                     >
                         <span class="cp-t">
                             <b>{a.label.clone()}</b>
+                            {route.map(|text| view! { <span>{text}</span> })}
                         </span>
                         {(!note.is_empty()).then(|| view! { <span class="cp-r">{note}</span> })}
                         {on.then(|| view! { <span class="cp-ok">"✓"</span> })}
                     </button>
                 }
+                .into_any()
             })
             .collect_view();
         view! {
@@ -772,7 +826,7 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
                         </span>
                         {(on && !has_acc).then(|| view! { <span class="cp-ok">"✓"</span> })}
                     </button>
-                    {has_acc.then(|| acc_rows(r.id.clone(), on))}
+                    {has_acc.then(|| acc_rows(r.id.clone(), on || chat.profile().is_some_and(|p| p.runtime == r.id)))}
                 }
             })
             .collect_view()}

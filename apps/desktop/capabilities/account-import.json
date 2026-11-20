@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "account-import",
+  "description": "The packaged subscription credential entry window",
+  "local": true,
+  "windows": ["account-import-create", "account-import-replace-*"],
+  "permissions": ["save-account-import"]
+}

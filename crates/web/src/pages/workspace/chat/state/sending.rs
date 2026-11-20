@@ -78,13 +78,6 @@ impl Chat {
                     tabs.push(Some(t.clone()));
                 }
             });
-            if view.is_none() {
-                let a = storage::load_raw(&self.acc_key(None)).unwrap_or_default();
-                if !a.is_empty() {
-                    self.set_acc_sel(&a, Some(&t));
-                    self.set_acc_sel("", None);
-                }
-            }
             self.view.set(Some(t));
             self.fresh.set(false);
             self.save_tabs();
@@ -187,12 +180,8 @@ impl Chat {
             "brain".into(),
             json!(if self.remote() { "node" } else { "local" }),
         );
-        let acc = (!auto && agent.starts_with("r:") && ACC_RUNTIMES.contains(&rt.as_str()))
-            .then(|| untrack(move || self.acc_sel()))
-            .filter(|a| !a.is_empty())
-            .filter(|a| {
-                a == "auto" || untrack(|| self.account(a)).is_none_or(|x| x.provider == rt)
-            });
+        let acc = untrack(|| self.acc_sel());
+        let acc = (!acc.is_empty()).then_some(acc);
         o.insert("account".into(), json!(acc));
         if rt == "claude" || rt == "auto" {
             let p = self.prefs.get_untracked();
@@ -322,7 +311,7 @@ impl Chat {
             let agent = text("agent").unwrap_or_default();
             if agent == AUTO_AGENT {
                 if self.routing.get_untracked() == Some(true) {
-                    self.agent.set(AUTO_AGENT.to_owned());
+                    self.set_agent(AUTO_AGENT.to_owned());
                     toast("Back to Auto: the next message picks its model");
                 } else {
                     toast("Smart routing is off; turn it on under Accounts first");
@@ -371,6 +360,10 @@ impl Chat {
                 .filter(|c| !c.is_empty())
         {
             self.run_shell(command);
+            return;
+        }
+        if let Some(reason) = untrack(|| self.account_block_reason()) {
+            toast(reason);
             return;
         }
         let reviews = self.diff.comments.get_untracked();
@@ -425,6 +418,10 @@ impl Chat {
     }
 
     pub fn send_text(self, text: String) {
+        if let Some(reason) = untrack(|| self.account_block_reason()) {
+            toast(reason);
+            return;
+        }
         let mut body = self.send_options();
         body.insert("text".into(), json!(text));
         body.insert("resume_session".into(), json!(self.view.get_untracked()));
@@ -453,6 +450,12 @@ impl Chat {
         self.show_aux.run(());
         self.busy.update(|n| *n += 1);
         let context = self.send_context(body["resume_session"].as_str().map(str::to_owned));
+        let draft_pick = (context.thread.is_none()
+            && body["account"]
+                .as_str()
+                .is_some_and(|id| id == untrack(|| self.acc_sel())))
+        .then(|| self.raw_account_pick(None))
+        .flatten();
         let ws = context.workspace.clone();
         let offline = untrack(move || self.link()).offline();
         self.spawn(async move {
@@ -460,7 +463,7 @@ impl Chat {
                 // 机器连不上：直接进排队，机器回来时再发（见 flush_when_back）。
                 let q = api::send::<Vec<Queued>>(
                     "PUT",
-                    &format!("/api/workspaces/{ws}/queue"),
+                    &format!("/api/workspaces/{ws}/queue?bound=1"),
                     &context.queue_request(&body),
                 )
                 .await;
@@ -504,7 +507,7 @@ impl Chat {
                     }
                     let q = api::send::<Vec<Queued>>(
                         "PUT",
-                        &format!("/api/workspaces/{ws}/queue"),
+                        &format!("/api/workspaces/{ws}/queue?bound=1"),
                         &context.queue_request(&body),
                     )
                     .await;
@@ -524,6 +527,13 @@ impl Chat {
                     let sid = r["session_id"].as_str().map(str::to_owned);
                     let tid = r["thread_id"].as_str().map(str::to_owned);
                     if sid.is_some() {
+                        if let (Some(pick), Some(thread)) = (draft_pick, tid.as_deref()) {
+                            let same_draft = self.raw_account_pick(None).as_ref() == Some(&pick);
+                            self.save_account_pick(Some(thread), pick);
+                            if same_draft && self.context_is_current(&context) {
+                                self.set_acc_sel("", None);
+                            }
+                        }
                         self.note_sent_in(&context, sid, tid);
                     }
                     if self.context_is_current(&context) {
@@ -567,7 +577,8 @@ impl Chat {
         }
         let ws = self.ws_id();
         self.spawn(async move {
-            let Ok(q) = api::get::<Vec<Queued>>(&format!("/api/workspaces/{ws}/queue")).await
+            let Ok(q) =
+                api::get::<Vec<Queued>>(&format!("/api/workspaces/{ws}/queue?bound=1")).await
             else {
                 return;
             };
@@ -593,6 +604,10 @@ impl Chat {
     }
 
     pub fn continue_thread(self) {
+        if let Some(reason) = untrack(|| self.account_block_reason()) {
+            toast(reason);
+            return;
+        }
         let mut body = self.send_options();
         body.insert("text".into(), json!(crate::failure::CONTINUE));
         body.insert("resume".into(), json!(true));
@@ -625,6 +640,14 @@ impl Chat {
     }
 
     pub fn continue_on_another(self, pick: String) {
+        let Some(account) = untrack(|| self.account(&pick)) else {
+            return;
+        };
+        if self.agent.get_untracked() == AUTO_AGENT
+            || untrack(|| self.runtime()) != account.provider
+        {
+            self.set_agent(format!("r:{}", account.provider));
+        }
         self.set_acc_sel(&pick, self.view.get_untracked().as_deref());
         let mut body = self.send_options();
         body.insert("text".into(), json!(CONTINUE_TEXT));

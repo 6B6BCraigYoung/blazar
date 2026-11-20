@@ -1,6 +1,71 @@
 use super::*;
 
 #[tokio::test]
+async fn claude_session_selectors_are_rejected_on_save_and_when_loaded_from_old_configs() {
+    let root = tempfile::tempdir().unwrap();
+    let st = AppState::with_services(
+        blazar_db::Db::open_in_memory().await.unwrap(),
+        "local".into(),
+        None,
+        crate::mesh::MeshCtx::new(None, root.path().to_owned()),
+        crate::services::Services::Isolated,
+    );
+    let ws = WorkspaceId::new();
+    sqlx::query(
+        "INSERT INTO nodes (id, name, transport, created_at) VALUES ('n', 'local', 'local', '0')",
+    )
+    .execute(st.db.pool())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO workspaces (id, node_id, name, path, created_at) VALUES (?1, 'n', 'repo', ?2, '0')")
+        .bind(ws.to_string()).bind(root.path().to_str().unwrap()).execute(st.db.pool()).await.unwrap();
+    let config = serde_json::from_value(serde_json::json!({
+        "agent_id": "claude", "node": "local", "custom_args": ["-rprevious"]
+    }))
+    .unwrap();
+    assert_eq!(
+        upsert_agent_config(State(st.clone()), Json(config))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    sqlx::query(
+        "INSERT INTO agent_configs (id, node_id, agent_id, custom_args, created_at, updated_at)
+                 VALUES ('old', 'n', 'claude', '[\"-rprevious\"]', '0', '0')",
+    )
+    .execute(st.db.pool())
+    .await
+    .unwrap();
+    for profile in [None, Some("old-profile")] {
+        if profile.is_some() {
+            sqlx::query("UPDATE agent_configs SET custom_args = '[]' WHERE id = 'old'")
+                .execute(st.db.pool())
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO agents (id, name, runtime, custom_args, created_at, updated_at)
+                         VALUES ('old-profile', 'test', 'claude', '[\"--session-id=previous\"]', '0', '0')")
+                .execute(st.db.pool()).await.unwrap();
+        }
+        let req = serde_json::from_value(serde_json::json!({
+            "text": "hello", "agent": "claude", "profile": profile
+        }))
+        .unwrap();
+        let err = prompt_using(st.clone(), ws.to_string(), req, |_| {
+            panic!("unexpected transport")
+        })
+        .await
+        .expect_err("stored session selector must block a launch");
+        assert!(err.message().contains("会话参数"));
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
 async fn invalid_environment_names_are_rejected_before_session_lookup() {
     let db = blazar_db::Db::open_in_memory().await.unwrap();
     let root = tempfile::tempdir().unwrap();

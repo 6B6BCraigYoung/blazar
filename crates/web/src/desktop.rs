@@ -22,6 +22,38 @@ pub fn available() -> bool {
     invoker().is_some()
 }
 
+/// Browser requests are same-origin. A desktop window can also have a loopback URL that
+/// forwards to an SSH Hub, so require its live embedded mode before accepting account data.
+pub async fn local_account_edits() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let location = window.location();
+    let Ok(host) = location.hostname() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if !matches!(location.protocol().as_deref(), Ok("http:" | "https:"))
+        || !(host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()))
+    {
+        return false;
+    }
+    let window: JsValue = window.into();
+    let desktop = ["__TAURI__", "__TAURI_INTERNALS__"]
+        .iter()
+        .any(|name| js_sys::Reflect::has(&window, &(*name).into()).unwrap_or(true));
+    if !desktop {
+        return true;
+    }
+    invoke("hub_mode", &serde_json::json!({}))
+        .await
+        .ok()
+        .is_some_and(|mode| mode["mode"] == "embedded")
+}
+
 fn message(value: JsValue) -> String {
     value
         .as_string()

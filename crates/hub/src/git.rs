@@ -13,9 +13,9 @@ use sqlx::Row;
 use crate::api::Shared;
 use crate::state::ServerEvent;
 
+mod description;
+pub use description::{DescribeBody, describe};
 pub mod discard;
-
-const AI_DIFF_CHARS: usize = 14_000;
 
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
@@ -49,6 +49,7 @@ fn valid_ref(name: &str) -> bool {
 }
 
 struct Ctx {
+    location_grant: Option<String>,
     node: String,
     path: String,
     name: String,
@@ -61,7 +62,7 @@ struct Ctx {
 
 async fn ctx(st: &Shared, id: &str) -> Result<Ctx, Response> {
     let row = sqlx::query(
-        "SELECT n.name AS node, w.path, w.name, w.target_branch, w.pr_url, w.pr_number, w.pr_state,
+        "SELECT n.name AS node, w.path, w.name, CASE WHEN w.archived_at IS NULL THEN w.claude_location_grant END AS location_grant, w.target_branch, w.pr_url, w.pr_number, w.pr_state,
                 (SELECT COUNT(*) FROM sessions s WHERE s.workspace_id = w.id AND s.status = 'running') AS running
          FROM workspaces w JOIN nodes n ON n.id = w.node_id WHERE w.id = ?1",
     )
@@ -71,6 +72,7 @@ async fn ctx(st: &Shared, id: &str) -> Result<Ctx, Response> {
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有这个工作区"))?;
     Ok(Ctx {
+        location_grant: row.get("location_grant"),
         node: row.try_get("node").unwrap_or_default(),
         path: row.try_get("path").unwrap_or_default(),
         name: row.try_get("name").unwrap_or_default(),
@@ -643,81 +645,6 @@ pub async fn poll_prs(st: Shared) {
             }
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DescribeBody {
-    pub kind: String,
-}
-
-pub async fn describe(
-    State(st): State<Shared>,
-    Path(id): Path<String>,
-    Json(b): Json<DescribeBody>,
-) -> Response {
-    let c = match ctx(&st, &id).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let pr = b.kind == "pr";
-    let gather = if pr {
-        format!(
-            r#"{NEED_TARGET}echo "[commits]"; git log --format='- %s' "$T"..HEAD | head -60
-echo "[stat]"; git --no-pager diff --stat "$T"...HEAD | tail -40
-echo "[diff]"; git --no-pager diff "$T"...HEAD | head -c 60000"#
-        )
-    } else {
-        r#"__IDX=$(mktemp 2>/dev/null || echo "/tmp/blazar-idx-$$")
-trap 'rm -f "$__IDX"' EXIT
-cp "$(git rev-parse --git-path index)" "$__IDX" 2>/dev/null || rm -f "$__IDX"
-export GIT_INDEX_FILE="$__IDX"
-git add -N . >/dev/null 2>&1
-echo "[stat]"; git --no-pager diff --stat HEAD | tail -40
-echo "[diff]"; git --no-pager diff HEAD | head -c 60000"#
-            .to_owned()
-    };
-    let out = match sh(&st, &c.node, format!("{}{}", prelude(&c), gather)).await {
-        Ok(o) if o.code == 0 => o.stdout,
-        Ok(o) => return fail(StatusCode::CONFLICT, o.stderr.trim()),
-        Err(e) => return fail(StatusCode::BAD_GATEWAY, e),
-    };
-    let material: String = out.chars().take(AI_DIFF_CHARS).collect();
-    if !material.contains("diff --git") && !material.contains("- ") {
-        return fail(StatusCode::CONFLICT, "没有改动可写");
-    }
-    let prompt = if pr {
-        format!(
-            "下面是一条分支（工作区「{}」）相对目标分支的提交、统计和 diff。为它写一个 Pull Request。\n\
-             第一行是标题（不超过 70 个字符，不要前缀和句号），空一行，后面是 Markdown 描述：\
-             先用一两句话说清楚改了什么、为什么，再用要点列出主要改动，最后如有需要列出验证方式。\n\
-             用提交信息本身的语言。只输出标题和描述，不要解释，不要代码围栏。\n\n{material}",
-            c.name
-        )
-    } else {
-        format!(
-            "下面是一个 git 仓库里还没提交的改动。写一条提交信息：第一行是不超过 70 个字符的概括\
-             （祈使语气，不要句号），如果改动不止一处，空一行后用要点列出。\n\
-             用代码注释和已有内容里的主要语言。只输出提交信息本身，不要解释，不要代码围栏。\n\n{material}"
-        )
-    };
-    let brain = crate::titles::brain(&st, None).await;
-    let Some(text) = crate::titles::ask_haiku(&brain, &prompt, 60).await else {
-        return fail(
-            StatusCode::BAD_GATEWAY,
-            "本机的 Claude 没给出内容（没装、没登录或超时），自己写一段吧",
-        );
-    };
-    let text = text.trim().trim_matches('`').trim();
-    let (title, body) = match text.split_once('\n') {
-        Some((t, rest)) => (t.trim(), rest.trim()),
-        None => (text, ""),
-    };
-    Json(json!({
-        "title": title.trim_start_matches('#').trim(),
-        "body": body,
-        "text": text,
-    }))
-    .into_response()
 }
 
 #[cfg(test)]

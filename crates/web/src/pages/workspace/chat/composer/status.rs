@@ -209,6 +209,19 @@ pub(super) fn RateBanner(chat: Chat) -> impl IntoView {
 /// 本机一个智能体都没装时替换输入框：一句说明加「Install」，装好后重新读一遍可用的智能体。
 #[component]
 pub(super) fn NoAgent(chat: Chat) -> impl IntoView {
+    let pending = move || {
+        chat.accounts.with(|list| {
+            list.as_ref()
+                .map(|list| {
+                    list.accounts
+                        .iter()
+                        .filter(|a| a.registration_needed().is_some())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    };
     let installing = RwSignal::new(None::<&'static str>);
     let failed = RwSignal::new(None::<(&'static str, Option<String>)>);
     let install = move |id: &'static str| {
@@ -245,11 +258,19 @@ pub(super) fn NoAgent(chat: Chat) -> impl IntoView {
                     (None, Some((id, _))) => {
                         format!("Couldn't install {}. Check the network and try again.", name(id))
                     }
+                    (None, None) if !pending().is_empty() => {
+                        "Claude 的 setup-token 已导入。请先登记要使用的账号。".to_owned()
+                    }
                     (None, None) => {
                         "Claude Code and Codex aren't installed on this machine yet.".to_owned()
                     }
                 }}
             </div>
+            {move || pending().into_iter().map(|a| view! {
+                <a class="btn small" href=a.registration_url() title=a.registration_needed()>
+                    {format!("登记「{}」", a.label)}
+                </a>
+            }).collect_view()}
             {move || {
                 failed
                     .get()
@@ -276,6 +297,7 @@ pub(super) fn NoAgent(chat: Chat) -> impl IntoView {
                 <button
                     type="button"
                     class="btn primary"
+                    hidden=move || !pending().is_empty()
                     disabled=move || installing.get().is_some()
                     on:click=move |_| install("claude")
                 >

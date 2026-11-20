@@ -587,11 +587,14 @@ pub async fn store_agents(st: &Shared, node: &str, agents: &[blazar_runtime::Dis
     st.emit(crate::state::ServerEvent::NodesChanged);
 }
 
+pub(crate) use blazar_runtime::discover::discover_without_claude_probe as inventory;
+
 pub fn installable(runtime: &str) -> bool {
-    matches!(runtime, "claude" | "codex")
+    runtime == "codex"
 }
 
 pub async fn install(st: &Shared, node: &str, runtime: &str) -> Result<(String, String), String> {
+    if !installable(runtime) { return Err("仅支持在 AMA 上独立维护 Claude Code".into()); }
     let want = match local_version(runtime).await {
         Some(v) => v,
         None if runtime == "claude" => claude_latest().await?,
@@ -603,13 +606,14 @@ pub async fn install(st: &Shared, node: &str, runtime: &str) -> Result<(String, 
     } else {
         install_codex(st, node, want).await?
     };
-    if let Ok(found) = blazar_runtime::discover(&st.transport(node)).await {
+    if let Ok(found) = inventory(&st.transport(node)).await {
         store_agents(st, node, &found).await;
     }
     Ok((fmt_version(want), msg))
 }
 
 pub async fn target_version(runtime: &str) -> Option<String> {
+    if !installable(runtime) { return None; }
     match local_version(runtime).await {
         Some(v) => Some(fmt_version(v)),
         None if runtime == "claude" => claude_latest().await.ok().map(fmt_version),
@@ -619,19 +623,37 @@ pub async fn target_version(runtime: &str) -> Option<String> {
 }
 
 pub async fn versions(State(st): State<Shared>, Path(node): Path<String>) -> Response {
-    let mut out = serde_json::Map::new();
-    for rt in ["claude", "codex"] {
-        let (local, remote) = tokio::join!(local_version(rt), remote_version(&st, &node, rt));
-        out.insert(
-            rt.into(),
-            json!({
-                "local": local.map(fmt_version),
-                "remote": remote.map(fmt_version),
-                "behind": matches!((local, remote), (Some(l), Some(r)) if r < l),
-            }),
-        );
+    let remote = st.transport(&node);
+    let (local_claude, remote_claude, local_codex, remote_codex) = tokio::join!(
+        claude_installation_version(&LocalTransport),
+        claude_installation_version(remote.as_ref()),
+        local_version("codex"),
+        remote_version(&st, &node, "codex"),
+    );
+    let pair = |local: Option<_>, remote: Option<_>| {
+        json!({"local":local.map(fmt_version), "remote":remote.map(fmt_version),
+            "behind":matches!((local, remote), (Some(l), Some(r)) if r < l)})
+    };
+    Json(json!({
+        "claude":pair(local_claude, remote_claude),
+        "codex":pair(local_codex, remote_codex),
+    }))
+    .into_response()
+}
+
+async fn claude_installation_version(transport: &dyn NodeTransport) -> Option<(u64, u64, u64)> {
+    let spec = blazar_runtime::discover::claude_version_metadata_command();
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        transport.exec_without_login_shell(spec),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if out.code != 0 {
+        return None;
     }
-    Json(serde_json::Value::Object(out)).into_response()
+    parse_version(&out.stdout)
 }
 
 static LOCAL_INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -833,5 +855,47 @@ mod tests {
             parse_version("2.1.37").unwrap() < parse_version("2.1.283").unwrap(),
             "按数字比，不按字符串"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_scan_reads_installer_versions_without_invoking_claude_or_shell_profiles() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".blazar/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let command = bin.join("claude");
+        let scan = || {
+            let spec = blazar_runtime::discover::claude_version_metadata_command();
+            let out = std::process::Command::new(spec.program)
+                .args(spec.args)
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("BASH_ENV", home.path().join("startup"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out.stderr);
+            assert!(!home.path().join("unexpected").exists());
+            parse_version(&String::from_utf8(out.stdout).unwrap())
+        };
+        let body = "#!/bin/sh\ntouch \"$HOME/unexpected\"\n";
+        std::fs::write(home.path().join("startup"), body).unwrap();
+        for (path, expected) in [
+            (".local/share/claude/versions/2.3.4", Some((2, 3, 4))),
+            (".blazar/agents/claude/4.5.6/claude", Some((4, 5, 6))),
+            ("unknown/claude", None),
+        ] {
+            let binary = home.path().join(path);
+            std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            std::fs::write(&binary, body).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            symlink(&binary, &command).unwrap();
+            assert_eq!(scan(), expected);
+            std::fs::remove_file(&command).unwrap();
+        }
+        std::fs::write(&command, body).unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(scan(), None);
     }
 }

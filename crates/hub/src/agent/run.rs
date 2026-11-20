@@ -17,7 +17,28 @@ use tokio::sync::Mutex;
 
 use crate::state::{AppState, RunningSession, ServerEvent};
 
+#[path = "run_approval.rs"]
+mod approval_delivery;
+pub(crate) use approval_delivery::{CANCELLED_LOCALLY, Delivery, cancel_if_stale};
+
 type Shared = Arc<AppState>;
+
+pub(crate) fn detached_transport(
+    _st: &Shared,
+    node: &str,
+    native: bool,
+    transport_for: impl FnOnce(&str) -> Arc<dyn blazar_transport::NodeTransport>,
+) -> Arc<dyn blazar_transport::NodeTransport> {
+    if native {
+        #[cfg(test)]
+        if _st.services == crate::services::Services::Isolated {
+            return transport_for("local");
+        }
+        blazar_transport::detached::isolated_local()
+    } else {
+        transport_for(node)
+    }
+}
 
 pub struct Live {
     pub run: DetachedRun,
@@ -39,6 +60,7 @@ pub struct LiveState {
 
     pub bg: std::collections::HashSet<String>,
     pub idle: bool,
+    pub test_review_until: Option<tokio::time::Instant>,
 
     pub app: AppTurn,
 }
@@ -218,13 +240,84 @@ pub fn bg_alive(status: &str) -> bool {
 }
 
 const BG_SETTLE: Duration = Duration::from_secs(20);
+const TEST_REVIEW_TIME: Duration = Duration::from_secs(300);
+
+async fn has_registered_test(ctx: &Ctx) -> bool {
+    if ctx.host_automation.is_some() || !ctx.live.run.accepts_input() {
+        return false;
+    }
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM workspace_test_sessions s
+         JOIN workspace_test_tasks t ON t.workspace_id=s.workspace_id
+         JOIN accounts a ON a.id=s.account_id AND a.egress_node=s.claude_execution_node
+         WHERE s.id=? AND a.disabled=0 AND a.status!='logged_out' AND a.native_config_dir IS NOT NULL)",
+    )
+    .bind(ctx.sid.to_string())
+    .fetch_one(ctx.st.db.pool())
+    .await
+    .unwrap_or(false)
+}
+
+fn wait_for_test_review(ctx: &Ctx, state: &mut LiveState, until: tokio::time::Instant) {
+    state.test_review_until = Some(until);
+    let (hub, process, sid) = (Arc::downgrade(&ctx.st), Arc::downgrade(&ctx.live), ctx.sid);
+    tokio::spawn(async move {
+        tokio::time::sleep_until(until).await;
+        // Cover a run started just before expiry and the subsequent five-minute
+        // preview, while bounding repeated confirmations in the same idle turn.
+        let limit = until + Duration::from_secs(480);
+        loop {
+            let (Some(st), Some(live)) = (hub.upgrade(), process.upgrade()) else {
+                return;
+            };
+            let mut s = live.state.lock().await;
+            if s.test_review_until != Some(until) {
+                return;
+            }
+            if !s.idle
+                || s.eof_sent
+                || s.interrupt_requested
+                || !s.bg.is_empty()
+                || s.pending_user > 0
+            {
+                s.test_review_until = None;
+                return;
+            }
+            #[cfg(unix)]
+            let active = st.workspace_tests.awaiting_share(sid);
+            #[cfg(not(unix))]
+            let active = {
+                let _ = (&st, sid);
+                false
+            };
+            if !active || tokio::time::Instant::now() >= limit {
+                s.test_review_until = None;
+                match live.run.eof().await {
+                    Ok(_) => s.eof_sent = true,
+                    Err(e) => {
+                        tracing::warn!(target: "blazar::run", "隔离测试等待结束，关闭输入失败: {e}")
+                    }
+                }
+                return;
+            }
+            drop(s);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
 
 fn settle_later(live: Arc<Live>) {
     tokio::spawn(async move {
         let seq = live.state.lock().await.next_seq;
         tokio::time::sleep(BG_SETTLE).await;
         let mut s = live.state.lock().await;
-        if s.idle && s.bg.is_empty() && s.pending_user == 0 && !s.eof_sent && s.next_seq == seq {
+        if s.idle
+            && s.bg.is_empty()
+            && s.pending_user == 0
+            && !s.eof_sent
+            && s.next_seq == seq
+            && s.test_review_until.is_none()
+        {
             match live.run.eof().await {
                 Ok(_) => s.eof_sent = true,
                 Err(e) => tracing::warn!(target: "blazar::run", "发 EOF 失败: {e}"),
@@ -249,6 +342,14 @@ pub async fn between_turns(st: &Shared, sid: &str) -> bool {
 }
 
 pub async fn release_idle(st: &Shared, sid: SessionId) -> bool {
+    release_idle_input(st, sid, false).await
+}
+
+pub(crate) async fn release_idle_input(
+    st: &Shared,
+    sid: SessionId,
+    test_review_only: bool,
+) -> bool {
     let live = {
         let r = st.running.read().await;
         r.get(&sid).and_then(|x| x.live.clone())
@@ -260,10 +361,16 @@ pub async fn release_idle(st: &Shared, sid: SessionId) -> bool {
     if !live.interactive || !s.idle || s.eof_sent || !s.bg.is_empty() || s.pending_user > 0 {
         return false;
     }
+    // A new conversation can end this optional wait. Its receipt stays bound
+    // to the old process, which rejects a share after EOF.
+    if test_review_only && s.test_review_until.is_none() {
+        return false;
+    }
     match live.run.eof().await {
         Ok(_) => {
             s.eof_sent = true;
             s.idle = false;
+            s.test_review_until = None;
             true
         }
         Err(e) => {
@@ -273,18 +380,135 @@ pub async fn release_idle(st: &Shared, sid: SessionId) -> bool {
     }
 }
 
+pub(crate) async fn session_target_matches(
+    st: &Shared,
+    sid: SessionId,
+    requested_runtime: Option<&str>,
+    requested: Option<&str>,
+) -> bool {
+    let Ok(mut db) = st.db.pool().acquire().await else {
+        return false;
+    };
+    session_target_matches_on(&mut db, sid, requested_runtime, requested)
+        .await
+        .unwrap_or(false)
+}
+
+pub(crate) async fn session_target_matches_on(
+    db: &mut sqlx::SqliteConnection,
+    sid: SessionId,
+    requested_runtime: Option<&str>,
+    requested: Option<&str>,
+) -> sqlx::Result<bool> {
+    let Some((runtime, account, credential_tag, execution_node)) =
+        sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>)>(
+            "SELECT runtime_kind, account_id, claude_credential_tag, claude_execution_node FROM sessions_at_current_location WHERE id = ?1",
+        )
+        .bind(sid.to_string())
+        .fetch_optional(&mut *db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let runtime = match runtime.as_str() {
+        "claude_cli" => "claude",
+        runtime => runtime,
+    };
+    if requested_runtime.is_some_and(|r| !r.is_empty() && r != crate::routing::AUTO && r != runtime)
+    {
+        return Ok(false);
+    }
+    let requested = requested
+        .map(str::trim)
+        .filter(|m| !matches!(*m, "" | "auto"));
+    if runtime != "claude" && requested.is_none() {
+        return Ok(true);
+    }
+    let Some(id) = account else { return Ok(false) };
+    if requested.is_some_and(|m| {
+        if m == "default" {
+            id != format!("{runtime}-default")
+        } else {
+            id != m
+        }
+    }) {
+        return Ok(false);
+    }
+    let Some(row) = sqlx::query("SELECT * FROM accounts WHERE id=?")
+        .bind(&id)
+        .fetch_optional(&mut *db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    // Native enrollment also rejects a linked credential store. Its metadata may
+    // be on a slow mount; don't block an approval writer while it is checked.
+    let account = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || crate::accounts::from_row(&row)),
+    )
+    .await
+    .map_err(|_| sqlx::Error::Protocol("账号元数据核验超时".into()))?
+    .map_err(|_| sqlx::Error::Protocol("账号元数据核验中断".into()))?;
+    if account.provider != runtime || !account.usable() {
+        return Ok(false);
+    }
+    if runtime == "claude" {
+        let Some(saved_tag) = credential_tag else {
+            return Ok(false);
+        };
+        return Ok(execution_node.is_some()
+            && execution_node == account.egress_node
+            && account.native_binding_tag().as_ref() == Some(&saved_tag));
+    }
+    Ok(true)
+}
+
+pub(crate) enum IdleTarget<'a> {
+    Thread(Option<&'a str>),
+    Session(SessionId),
+}
+
 pub async fn send_to_idle(
     st: &Shared,
     ws: WorkspaceId,
     thread: Option<&str>,
     runtime: Option<&str>,
+    account: Option<&str>,
     text: &str,
     sent: &str,
     images: &[ImageInput],
-) -> Option<(SessionId, String)> {
-    let _guard = st.quiesce(ws).ok()?;
-    let mut found = None;
+) -> crate::api::ApiResult<Option<(SessionId, String)>> {
+    send_to_idle_target(
+        st,
+        ws,
+        IdleTarget::Thread(thread),
+        runtime,
+        account,
+        text,
+        sent,
+        images,
+    )
+    .await
+}
+
+pub(crate) async fn send_to_idle_target(
+    st: &Shared,
+    ws: WorkspaceId,
+    target: IdleTarget<'_>,
+    runtime: Option<&str>,
+    account: Option<&str>,
+    text: &str,
+    sent: &str,
+    images: &[ImageInput],
+) -> crate::api::ApiResult<Option<(SessionId, String)>> {
+    let Ok(_guard) = st.quiesce(ws) else {
+        return Ok(None);
+    };
     for (sid, live) in sessions_in(st, ws).await {
+        if matches!(target, IdleTarget::Session(wanted) if wanted != sid) {
+            continue;
+        }
         let Some(live) = live else {
             continue;
         };
@@ -294,19 +518,64 @@ pub async fn send_to_idle(
                 continue;
             }
         }
-        let Some((its_thread, its_runtime)) = thread_of(st, sid).await else {
+        let Some((its_thread, actual_runtime)) = thread_of(st, sid).await else {
             continue;
         };
-        if thread.is_some_and(|t| t != its_thread) || runtime.is_some_and(|r| r != its_runtime) {
+        if matches!(target, IdleTarget::Thread(Some(t)) if t != its_thread)
+            || !session_target_matches(st, sid, runtime, account).await
+        {
             continue;
         }
-        found = Some((sid, live, its_thread));
-        break;
+        if matches!(actual_runtime.as_str(), "claude" | "claude_cli")
+            && crate::api::is_claude_auth_command(sent)
+        {
+            return Ok(None);
+        }
+        return match interject(st, sid, text, sent, images).await {
+            Ok(_) => Ok(Some((sid, its_thread))),
+            Err(why) => match why.strip_prefix(HOOK_BLOCKED) {
+                Some(reason) => Err(crate::api::ApiError::bad_request(reason)),
+                None => Ok(None),
+            },
+        };
     }
-    let (sid, live, its_thread) = found?;
-    live.state.lock().await.idle = false;
-    interject(st, sid, text, sent, images).await.ok()?;
-    Some((sid, its_thread))
+    Ok(None)
+}
+
+// Marks rule rejections so callers can tell them apart from ordinary write
+// failures, which fall through to starting a fresh session.
+pub(crate) const HOOK_BLOCKED: &str = "hook-blocked:";
+
+// An accepted input starts a fresh turn on an idle session, so blocking
+// `turn_start` rules are evaluated first — mid-turn steers already fired them.
+async fn blocked_turn(
+    st: &Shared,
+    sid: SessionId,
+    ws: WorkspaceId,
+) -> Option<String> {
+    let (node, cwd) = sqlx::query_as::<_, (String, String)>(
+        "SELECT s.node, w.path FROM sessions s
+         JOIN workspaces w ON w.id = s.workspace_id WHERE s.id = ?1",
+    )
+    .bind(sid.to_string())
+    .fetch_optional(st.db.pool())
+    .await
+    .ok()
+    .flatten()?;
+    crate::api::fire_hooks(
+        st,
+        blazar_hooks::HookEvent::TurnStart,
+        blazar_hooks::HookContext {
+            workspace: ws.to_string(),
+            node: node.clone(),
+            cwd,
+            session_id: sid.to_string(),
+            tool_name: None,
+            extra: Default::default(),
+        },
+        Some(st.transport(&node)),
+    )
+    .await
 }
 
 impl Live {
@@ -326,7 +595,25 @@ pub struct Ctx {
     pub node: String,
     pub live: Arc<Live>,
     pub runtime: Arc<CliRuntime>,
-    pub hook: blazar_hooks::HookContext,
+    // Only ordinary runs may dispatch workspace hooks and cleanup commands.
+    pub host_automation: Option<blazar_hooks::HookContext>,
+}
+
+impl Ctx {
+    fn spawn_host_automation<Fut>(
+        &self,
+        action: impl FnOnce(Shared, blazar_hooks::HookContext) -> Fut,
+    ) where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if self.live.run.accepts_input()
+            && let Some(hook) = &self.host_automation
+        {
+            self.st
+                .services
+                .spawn(action(self.st.clone(), hook.clone()));
+        }
+    }
 }
 
 #[must_use]
@@ -439,6 +726,33 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
         {
             continue;
         }
+        if ctx.runtime.app_server()
+            && let EntryKind::Approval { id, .. } | EntryKind::ApprovalResolved { id, .. } =
+                &mut kind
+        {
+            // Old runs may still have a pending approval stored under its unscoped ID.
+            let legacy: Result<bool, _> = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id = ?1 AND id = ?2)",
+            )
+            .bind(ctx.sid.to_string())
+            .bind(id.to_string())
+            .fetch_one(ctx.st.db.pool())
+            .await;
+            match legacy {
+                Ok(true) => {}
+                Ok(false) => *id = ApprovalId::from_provider(&format!("{}:{id}", ctx.sid)),
+                Err(e) => {
+                    tracing::error!(target: "blazar::run", "读取审批失败，稍后重读: {e}");
+                    return Line::Partial;
+                }
+            }
+        }
+        #[cfg(unix)]
+        if ctx.host_automation.is_none()
+            && let EntryKind::InputConsumed { text } = &mut kind
+        {
+            crate::api::workspace_test_delivery::mask_replay(text);
+        }
         match &kind {
             EntryKind::Approval { id, request } => approvals.push(NewApproval {
                 id: *id,
@@ -502,7 +816,9 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
             ..
         } = &entry.kind
         {
-            let _ = sqlx::query("UPDATE sessions SET provider_session_id = ?1 WHERE id = ?2")
+            // Native sessions have a notebook-assigned provider UUID before launch.
+            // An SDK or subagent event cannot replace it for tests or later resumes.
+            let _ = sqlx::query("UPDATE sessions SET provider_session_id = ?1 WHERE id = ?2 AND claude_execution_node IS NULL")
                 .bind(&provider_session_id.0)
                 .bind(ctx.sid.to_string())
                 .execute(ctx.st.db.pool())
@@ -510,7 +826,9 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
         }
     }
 
-    triage_approvals(ctx, &approvals).await;
+    if ctx.live.run.accepts_input() {
+        triage_approvals(ctx, &approvals).await;
+    }
     for e in &entries {
         match &e.kind {
             EntryKind::ApprovalResolved { id, .. } => {
@@ -540,6 +858,10 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
     let finished = entries
         .iter()
         .any(|e| matches!(e.kind, EntryKind::Finished(_)));
+    let successful = entries.iter().any(|e| {
+        e.parent_tool_use_id.is_none()
+            && matches!(e.kind, EntryKind::Finished(Outcome::Success { .. }))
+    });
     let activity_changed = entries
         .iter()
         .any(|e| blazar_core_types::ActivityState::from_entry(&e.kind).is_some());
@@ -557,9 +879,18 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
     if finished {
         if ctx.live.interactive {
             let hot = crate::bots::is_hot(&ctx.st, ctx.ws).await;
+            let review = successful && !hot && has_registered_test(ctx).await;
             let mut s = ctx.live.state.lock().await;
             if s.pending_user == 0 && !s.eof_sent {
-                if s.bg.is_empty() && !hot {
+                s.test_review_until = None;
+                if review && !s.interrupt_requested {
+                    s.idle = true;
+                    wait_for_test_review(
+                        ctx,
+                        &mut s,
+                        tokio::time::Instant::now() + TEST_REVIEW_TIME,
+                    );
+                } else if s.bg.is_empty() && !hot {
                     match ctx.live.run.eof().await {
                         Ok(_) => s.eof_sent = true,
                         Err(e) => tracing::warn!(target: "blazar::run", "发 EOF 失败: {e}"),
@@ -569,8 +900,8 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
                 }
             }
         }
-        let (st, node, hook) = (ctx.st.clone(), ctx.node.clone(), ctx.hook.clone());
-        ctx.st.services.spawn(async move {
+        let node = ctx.node.clone();
+        ctx.spawn_host_automation(|st, hook| async move {
             let t = st.transport(&node);
             crate::api::fire_hooks(&st, blazar_hooks::HookEvent::TurnEnd, hook, Some(t)).await;
         });
@@ -587,11 +918,12 @@ pub async fn register(
     let sid = ctx.sid;
     let ws = ctx.ws;
     let live = ctx.live.clone();
+    let retry_inputs = live.run.accepts_input();
     let mut running = st.running.write().await;
     let task = tokio::spawn(async move {
         tokio::select! {
             () = supervise(ctx.clone(), offset, started) => {},
-            () = retry_approvals(ctx) => {},
+            () = retry_approvals(ctx), if retry_inputs => {},
         }
     });
     running.insert(
@@ -894,14 +1226,35 @@ async fn finalize(ctx: &Ctx, code: Option<i32>, p: &mut Progress) -> Result<(), 
     .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    sqlx::query("UPDATE sessions SET status = ?1, exit_code = ?2 WHERE id = ?3")
+    let observe_only = !ctx.live.run.accepts_input();
+    sqlx::query("UPDATE sessions SET status = ?1, exit_code = ?2,
+                 handled_at = CASE WHEN ?4 AND ?1 = 'failed' THEN COALESCE(handled_at, ?5) ELSE handled_at END
+                 WHERE id = ?3")
         .bind(status)
         .bind(code)
         .bind(ctx.sid.to_string())
+        .bind(observe_only)
+        .bind(Utc::now().to_rfc3339())
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+    let held_queue = if observe_only {
+        // Without the admitting Hub's lease, a recovered run only settles its
+        // history. Keep pending messages available for explicit user delivery.
+        sqlx::query("UPDATE queued_messages SET held = ?3 WHERE workspace_id = ?1 AND held IS NULL
+                     AND (thread_id IS NULL OR thread_id = (SELECT COALESCE(thread_id, id) FROM sessions WHERE id = ?2))")
+            .bind(ctx.ws.to_string()).bind(ctx.sid.to_string())
+            .bind("原 AMA 会话的 Hub 连接已结束，请手动发送这条消息")
+            .execute(&mut *tx).await.map_err(|e| e.to_string())?.rows_affected() > 0
+    } else {
+        false
+    };
     tx.commit().await.map_err(|e| e.to_string())?;
+    if held_queue {
+        ctx.st.emit(ServerEvent::QueueChanged {
+            workspace_id: ctx.ws,
+        });
+    }
     if !voided.is_empty() {
         let decision = voided_decision(interrupted, code);
         let mut state = ctx.live.state.lock().await;
@@ -930,13 +1283,27 @@ async fn finalize(ctx: &Ctx, code: Option<i32>, p: &mut Progress) -> Result<(), 
     }
     ctx.st.emit(ServerEvent::WorkspacesChanged);
     if status == "failed" {
-        crate::failures::record(&ctx.st, ctx.sid).await;
+        crate::failures::record_with_link_check(&ctx.st, ctx.sid, !observe_only).await;
     }
     crate::inbox::resolve_session(&ctx.st, ctx.sid).await;
+    ctx.st.running.write().await.remove(&ctx.sid);
+    crate::fleet::revoke(&ctx.st, ctx.sid).await;
+    if !observe_only {
+        schedule_after_run(ctx, status).await;
+    }
+    if code.is_some()
+        && let Err(e) = ctx.live.run.remove().await
+    {
+        tracing::warn!(target: "blazar::run", "清理已保存的日志失败: {e}");
+    }
+    ctx.st.emit(ServerEvent::WorkspacesChanged);
+    Ok(())
+}
+
+async fn schedule_after_run(ctx: &Ctx, status: &'static str) {
     ctx.st
         .services
         .spawn(crate::titles::maybe_title(ctx.st.clone(), ctx.sid, ctx.ws));
-    ctx.st.running.write().await.remove(&ctx.sid);
 
     ctx.st.services.spawn(crate::tasks::on_run_finished(
         ctx.st.clone(),
@@ -949,18 +1316,13 @@ async fn finalize(ctx: &Ctx, code: Option<i32>, p: &mut Progress) -> Result<(), 
         ctx.ws,
         status,
     ));
-    ctx.st.services.spawn(crate::scripts::on_run_finished(
-        ctx.st.clone(),
-        ctx.ws,
-        status,
-    ));
+    ctx.spawn_host_automation(|st, _| crate::scripts::on_run_finished(st, ctx.ws, status));
     ctx.st.services.spawn(crate::autopilot::on_run_finished(
         ctx.st.clone(),
         ctx.sid,
         status,
     ));
 
-    crate::fleet::revoke(&ctx.st, ctx.sid).await;
     ctx.st.services.spawn(crate::bots::on_run_finished(
         ctx.st.clone(),
         ctx.sid,
@@ -990,13 +1352,37 @@ async fn finalize(ctx: &Ctx, code: Option<i32>, p: &mut Progress) -> Result<(), 
         ctx.sid,
         status,
     ));
+}
 
-    if code.is_some()
-        && let Err(e) = ctx.live.run.remove().await
-    {
-        tracing::warn!(target: "blazar::run", "清理已保存的日志失败: {e}");
+pub(crate) async fn check_session_auth_command(
+    st: &Shared,
+    sid: SessionId,
+    text: &str,
+) -> Result<(), &'static str> {
+    if crate::api::is_claude_auth_command(text) {
+        let (_, runtime) = thread_of(st, sid).await.ok_or("无法确定会话的运行时")?;
+        if matches!(runtime.as_str(), "claude" | "claude_cli") {
+            return Err(crate::api::CLAUDE_AUTH_COMMAND_DENIED);
+        }
     }
-    ctx.st.emit(ServerEvent::WorkspacesChanged);
+    Ok(())
+}
+
+pub(crate) async fn check_input_account(st: &Shared, sid: SessionId) -> Result<(), String> {
+    if !session_target_matches(st, sid, None, None).await {
+        return Err("此会话的账号凭据已变更或不可用，请重新开始会话".into());
+    }
+    Ok(())
+}
+
+async fn revoke_workspace_tests(st: &Shared, sid: SessionId) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE sessions SET workspace_test_allowed=0 WHERE id=? AND workspace_test_allowed=1",
+    )
+    .bind(sid.to_string())
+    .execute(st.db.pool())
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1006,6 +1392,17 @@ pub async fn interject(
     text: &str,
     sent: &str,
     images: &[ImageInput],
+) -> Result<u64, String> {
+    interject_guarded(st, sid, text, sent, images, None).await
+}
+
+pub(crate) async fn interject_guarded(
+    st: &Shared,
+    sid: SessionId,
+    text: &str,
+    sent: &str,
+    images: &[ImageInput],
+    target: Option<&crate::chat::steer::Target>,
 ) -> Result<u64, String> {
     let (live, ws) = {
         let r = st.running.read().await;
@@ -1020,6 +1417,10 @@ pub async fn interject(
     if !live.interactive {
         return Err("This agent doesn't support messages mid-turn".into());
     }
+    check_session_auth_command(st, sid, sent).await?;
+    if crate::api::is_slash_command(sent) || crate::api::is_slash_command(text) {
+        revoke_workspace_tests(st, sid).await?;
+    }
     let seq = {
         let mut s = live.state.lock().await;
 
@@ -1028,6 +1429,42 @@ pub async fn interject(
         }
         if s.interrupt_requested {
             return Err("This turn is being interrupted; the message will start a new turn".into());
+        }
+        // An inserted queue entry retains its original running process and native authority through the append.
+        let registry;
+        let mut authorized = None;
+        if let Some(target) = target {
+            registry = st.running.read().await;
+            if !Arc::ptr_eq(&target.live, &live)
+                || !registry.get(&sid).is_some_and(|r| {
+                    !r.task.is_finished()
+                        && r.workspace_id == ws
+                        && r.live.as_ref().is_some_and(|l| Arc::ptr_eq(l, &live))
+                })
+            {
+                return Err("原会话连接已变化，请重新确认".into());
+            }
+            let mut tx = tokio::time::timeout(
+                Duration::from_secs(3),
+                st.db.pool().begin_with("BEGIN IMMEDIATE"),
+            )
+            .await
+            .map_err(|_| "核验排队消息超时".to_owned())?
+            .map_err(|e| e.to_string())?;
+            if target
+                .check(&mut tx, true)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                authorized = Some(tx);
+            }
+        } else if !s.app.enabled && !s.app.acp {
+            check_input_account(st, sid).await?;
+        }
+        if s.idle
+            && let Some(reason) = blocked_turn(st, sid, ws).await
+        {
+            return Err(format!("{HOOK_BLOCKED}{reason}"));
         }
         s.user_no += 1;
         let id = format!("u-{}", s.user_no);
@@ -1060,10 +1497,32 @@ pub async fn interject(
             let line = user_input_line_with_images(&id, sent, images);
             line.split_once('\t').map_or("", |x| x.1).to_owned()
         };
-        live.run
-            .append(&id, &json)
-            .await
-            .map_err(|e| format!("Write failed: {e}"))?;
+        if let Some(target) = target {
+            let timeout = if authorized.is_some() { 3 } else { 15 };
+            let append = async {
+                if !s.app.enabled && !s.app.acp {
+                    for control in &target.controls {
+                        let key = format!("c-{}", uuid::Uuid::now_v7());
+                        live.run.append(&key, &control_json(&key, control.clone())).await?;
+                    }
+                }
+                target.attempting();
+                live.run.append(&id, &json).await
+            };
+            tokio::time::timeout(Duration::from_secs(timeout), append)
+                .await
+                .map_err(|_| "会话输入回执超时".to_owned())?
+                .map_err(|e| format!("Write failed: {e}"))?;
+            if let Some(tx) = authorized {
+                tx.commit().await.map_err(|e| e.to_string())?;
+            }
+        } else {
+            live.run
+                .append(&id, &json)
+                .await
+                .map_err(|e| format!("Write failed: {e}"))?;
+        }
+        s.idle = false;
         if !crate::api::is_slash_command(text) {
             s.pending_user += 1;
             s.unreplayed.push(sent.trim().to_owned());
@@ -1121,13 +1580,22 @@ pub async fn deliver_approval_as(
                 .into(),
         );
     }
-    deliver_saved_approval(st, a).await
+    match deliver_saved_approval(st, a).await? {
+        Delivery::Delivered => Ok(()),
+        Delivery::Cancelled => Err(CANCELLED_LOCALLY.into()),
+    }
 }
 
 pub(crate) async fn deliver_saved_approval(
     st: &Shared,
     a: &blazar_db::PendingApproval,
-) -> Result<(), String> {
+) -> Result<Delivery, String> {
+    if let Some(done) = approval_delivery::check_or_deliver(st, a, None, None)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(done);
+    }
     let response = a
         .response
         .as_ref()
@@ -1185,7 +1653,26 @@ pub(crate) async fn deliver_saved_approval(
         }
         approval_response_json(rid, allow, Some(&input), &response.message)
     };
+    let decision = if let (true, Some(rule)) = (allow, response.auto_rule.as_ref()) {
+        ApprovalDecision::AutoAllowed { rule: rule.clone() }
+    } else if allow {
+        ApprovalDecision::Allow
+    } else {
+        ApprovalDecision::Deny {
+            message: response.message.clone(),
+        }
+    };
+    if let Some(done) =
+        approval_delivery::check_or_deliver(st, a, Some(&live), Some((&msg, &decision)))
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(done);
+    }
     let mut state = live.state.lock().await;
+    if allow {
+        check_input_account(st, a.session_id).await?;
+    }
     live.run
         .append(&format!("a-{}", a.id), &msg)
         .await
@@ -1194,18 +1681,7 @@ pub(crate) async fn deliver_saved_approval(
         seq: state.next_seq,
         ts: Utc::now(),
         parent_tool_use_id: None,
-        kind: EntryKind::ApprovalResolved {
-            id: a.id,
-            decision: if let (true, Some(rule)) = (allow, response.auto_rule.as_ref()) {
-                ApprovalDecision::AutoAllowed { rule: rule.clone() }
-            } else if allow {
-                ApprovalDecision::Allow
-            } else {
-                ApprovalDecision::Deny {
-                    message: response.message.clone(),
-                }
-            },
-        },
+        kind: EntryKind::ApprovalResolved { id: a.id, decision },
     };
     let fresh = st
         .db
@@ -1227,7 +1703,7 @@ pub(crate) async fn deliver_saved_approval(
         st.emit(ServerEvent::WorkspacesChanged);
     }
     crate::inbox::resolve_ref(st, &a.id.to_string()).await;
-    Ok(())
+    Ok(Delivery::Delivered)
 }
 
 async fn retry_approvals(ctx: Ctx) {
@@ -1255,7 +1731,9 @@ async fn retry_approvals(ctx: Ctx) {
 async fn triage_approvals(ctx: &Ctx, approvals: &[NewApproval]) {
     for ap in approvals {
         let ws = ctx.ws.to_string();
-        if let Some(rule) = crate::rules::find(&ctx.st, &ws, &ap.request).await {
+        if let Some(rule) = crate::rules::find(&ctx.st, &ws, &ap.request).await
+            && check_input_account(&ctx.st, ctx.sid).await.is_ok()
+        {
             let label = if rule.pattern.is_empty() {
                 rule.tool.clone()
             } else {
@@ -1273,7 +1751,7 @@ async fn triage_approvals(ctx: &Ctx, approvals: &[NewApproval]) {
                 .await
             {
                 match deliver_saved_approval(&ctx.st, &a).await {
-                    Ok(()) => continue,
+                    Ok(_) => continue,
                     Err(e) => tracing::warn!(target: "blazar::run", "自动批准没送到: {e}"),
                 }
             }
@@ -1410,6 +1888,18 @@ pub async fn control(
             "Codex can't switch mid-turn; the next message will use the new settings".into(),
         );
     }
+    let changes_access = match request["subtype"].as_str() {
+        Some("set_permission_mode" | "mcp_reconnect") => true,
+        Some("mcp_toggle") => request["enabled"] != serde_json::Value::Bool(false),
+        _ => false,
+    };
+    if changes_access {
+        check_input_account(st, sid).await?;
+    }
+    if request["subtype"] == "set_permission_mode" {
+        // Revoke before delivery, including when the outcome of a write is unknown.
+        revoke_workspace_tests(st, sid).await?;
+    }
     live.run
         .append(&id, &control_json(&id, request))
         .await
@@ -1524,8 +2014,9 @@ pub async fn settle_voided_approvals(st: &Shared) {
 }
 
 pub async fn reattach_all(st: Shared) {
-    let rows: Vec<(String, String, String, String, i64, String)> = match sqlx::query_as(
-        "SELECT s.id, s.workspace_id, s.node, s.run_dir, s.out_offset, s.runtime_kind
+    let rows: Vec<(String, String, String, String, i64, String, bool)> = match sqlx::query_as(
+        "SELECT s.id, s.workspace_id, s.node, s.run_dir, s.out_offset, s.runtime_kind,
+                s.claude_execution_node IS NOT NULL
          FROM sessions s WHERE s.status = 'running' AND s.run_dir IS NOT NULL",
     )
     .fetch_all(st.db.pool())
@@ -1537,7 +2028,7 @@ pub async fn reattach_all(st: Shared) {
             return;
         }
     };
-    for (sid, ws, node, dir, off, agent) in rows {
+    for (sid, ws, node, dir, off, agent, native) in rows {
         let (Ok(sid_u), Ok(ws_u)) = (sid.parse(), ws.parse()) else {
             continue;
         };
@@ -1550,6 +2041,7 @@ pub async fn reattach_all(st: Shared) {
                 dir,
                 offset: u64::try_from(off).unwrap_or(0),
                 agent,
+                native,
             },
             false,
         )
@@ -1564,6 +2056,7 @@ pub(crate) struct Rejoin {
     pub dir: String,
     pub offset: u64,
     pub agent: String,
+    pub native: bool,
 }
 
 const LAST_EVENT: &str =
@@ -1582,12 +2075,34 @@ pub(crate) async fn rejoin(st: &Shared, r: Rejoin, adopted: bool) -> bool {
         dir,
         offset: off,
         agent,
+        native,
     } = r;
-    let t = st.transport(&node);
-    let Some(runtime) = CliRuntime::by_id(t.clone(), &agent) else {
+    let node = if native { "local".to_owned() } else { node };
+    // Upgraded notebook runs can predate the native execution-node column. They
+    // have no proof of a currently authorized subscription process. Watch the
+    // original run directory for its exit, with all input and host automation off.
+    let observe_only = native
+        || (matches!(agent.as_str(), "claude" | "claude_cli")
+            && !session_target_matches(st, sid, Some("claude"), None).await);
+    let t = if native || (observe_only && node == "local") {
+        blazar_transport::detached::isolated_local()
+    } else {
+        st.transport(&node)
+    };
+    let runtime_id = if observe_only && agent == "claude_cli" {
+        "claude"
+    } else {
+        &agent
+    };
+    let Some(runtime) = CliRuntime::by_id(t.clone(), runtime_id) else {
         return false;
     };
     let run = DetachedRun::attach(t, dir, sid.to_string());
+    let run = if observe_only {
+        run.observe_only()
+    } else {
+        run
+    };
     let next_seq = st.db.max_seq(sid).await.unwrap_or(0) + 1;
     let mut recovered = AppTurn {
         enabled: runtime.app_server(),
@@ -1649,29 +2164,30 @@ pub(crate) async fn rejoin(st: &Shared, r: Rejoin, adopted: bool) -> bool {
         }
     }
     let live = Arc::new(Live {
-        interactive: runtime.interactive(),
+        interactive: !observe_only && runtime.interactive(),
         run,
         state: Mutex::new(LiveState {
             next_seq,
             pending_user: u32::try_from((users - slash - consumed).max(0)).unwrap_or(0),
             unreplayed: Vec::new(),
             user_no: u32::try_from(users).unwrap_or(0),
-            eof_sent: false,
+            eof_sent: observe_only,
             interrupt_requested: false,
             interrupted_at: None,
             bg,
             idle: false,
+            test_review_until: None,
             app: recovered,
         }),
     });
-    let hook = blazar_hooks::HookContext {
+    let host_automation = (!observe_only).then(|| blazar_hooks::HookContext {
         workspace: ws.to_string(),
         node: node.clone(),
         cwd: String::new(),
         session_id: sid.to_string(),
         tool_name: None,
         extra: Default::default(),
-    };
+    });
     let ctx = Ctx {
         st: st.clone(),
         sid,
@@ -1679,7 +2195,7 @@ pub(crate) async fn rejoin(st: &Shared, r: Rejoin, adopted: bool) -> bool {
         node,
         live: live.clone(),
         runtime: Arc::new(runtime),
-        hook,
+        host_automation,
     };
     register(ctx, off, None).await;
 

@@ -249,6 +249,26 @@ pub async fn decide_approval(
     let aid = crate::run::parse_approval_id(&id)
         .ok_or_else(|| ApiError(anyhow::anyhow!("Invalid approval id")))?;
     let decision = if req.allow { "allow" } else { "deny" };
+    let cancelled = || {
+        Json(
+            serde_json::json!({"delivered":false,"cancelled":true,"reason":crate::run::CANCELLED_LOCALLY}),
+        )
+    };
+    if !req.allow
+        && let Some(a) = st.db.approval(aid).await?
+        && crate::run::cancel_if_stale(&st, &a).await?
+    {
+        return Ok(cancelled());
+    }
+    if req.allow
+        && let Some(a) = st.db.approval(aid).await?
+        && a.decision.is_none()
+        && let Err(reason) = crate::run::check_input_account(&st, a.session_id).await
+    {
+        return Ok(Json(
+            serde_json::json!({ "delivered": false, "reason": reason }),
+        ));
+    }
 
     let message = if req.allow || !req.message.trim().is_empty() {
         req.message.clone()
@@ -292,7 +312,8 @@ pub async fn decide_approval(
         }
     };
     match crate::run::deliver_saved_approval(&st, &a).await {
-        Ok(()) => Ok(Json(serde_json::json!({ "delivered": true }))),
+        Ok(crate::run::Delivery::Delivered) => Ok(Json(serde_json::json!({ "delivered": true }))),
+        Ok(crate::run::Delivery::Cancelled) => Ok(cancelled()),
 
         Err(reason) => Ok(Json(
             serde_json::json!({ "delivered": false, "reason": reason }),
@@ -303,6 +324,9 @@ pub async fn decide_approval(
 #[derive(Debug, Deserialize)]
 pub struct InputRequest {
     pub text: String,
+    pub account: Option<String>,
+    pub agent: Option<String>,
+    pub profile: Option<String>,
     #[serde(default)]
     pub images: Vec<blazar_runtime::ImageInput>,
 
@@ -318,6 +342,13 @@ pub(crate) fn is_slash_command(text: &str) -> bool {
         .strip_prefix('/')
         .and_then(|rest| rest.split_whitespace().next())
         .is_some_and(|name| !name.contains('/'))
+}
+
+pub(crate) const CLAUDE_AUTH_COMMAND_DENIED: &str =
+    "请在此账号绑定的 AMA 上管理 Claude 登录状态。Blazar 聊天已禁用 /login 和 /logout。";
+
+pub(crate) fn is_claude_auth_command(text: &str) -> bool {
+    matches!(text.split_whitespace().next(), Some("/login" | "/logout"))
 }
 
 pub(crate) fn with_image_note(text: &str, n: usize) -> String {
@@ -473,37 +504,61 @@ pub async fn session_input(
     Json(req): Json<InputRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let sid = SessionId(id.parse()?);
+    session_input_for_queue(&st, sid, req, None).await
+}
+
+pub(crate) async fn session_input_for_queue(
+    st: &Shared,
+    sid: SessionId,
+    req: InputRequest,
+    target: Option<&crate::chat::steer::Target>,
+) -> ApiResult<Json<serde_json::Value>> {
     if let Err(e) = check_images(&req.images) {
         return Ok(Json(serde_json::json!({ "accepted": false, "reason": e })));
     }
-    let located: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT w.id, n.name, w.path FROM sessions s JOIN workspaces w ON w.id = s.workspace_id
-         JOIN nodes n ON n.id = w.node_id WHERE s.id = ?1",
-    )
-    .bind(sid.to_string())
-    .fetch_optional(st.db.pool())
-    .await
-    .ok()
-    .flatten();
-    let snap = match &located {
-        Some((_, node, path)) => crate::checkpoint::snapshot(&st, node, path).await,
+    let profile = match req.profile.as_deref().filter(|p| !p.is_empty()) {
+        Some(id) => Some(
+            crate::agents::get(st, id)
+                .await
+                .ok_or_else(|| ApiError::bad_request("找不到所选 Agent"))?,
+        ),
         None => None,
     };
-    if let Some(t) = req.thinking
+    let runtime = profile
+        .as_ref()
+        .map(|p| p.runtime.as_str())
+        .or(req.agent.as_deref());
+    let account = req
+        .account
+        .as_deref()
+        .filter(|a| !a.is_empty())
+        .or_else(|| profile.as_ref().and_then(|p| p.account.as_deref()));
+    if !crate::run::session_target_matches(st, sid, runtime, account).await {
+        return Ok(Json(serde_json::json!({
+            "accepted": false, "reason": "所选运行时或账号与正在运行的会话不匹配，或账号已不可用"
+        })));
+    }
+    if let Err(reason) = crate::run::check_session_auth_command(st, sid, &req.text).await {
+        return Ok(Json(
+            serde_json::json!({ "accepted": false, "reason": reason }),
+        ));
+    }
+    let snap = crate::checkpoint::automatic_snapshot(st, sid).await;
+    if target.is_none() && let Some(t) = req.thinking
         && let Ok(reqs) = control_requests(ControlRequest {
             thinking: Some(t),
             ..Default::default()
         })
     {
         for (_, r) in reqs {
-            let _ = crate::run::control(&st, sid, r).await;
+            let _ = crate::run::control(st, sid, r).await;
         }
     }
     let sent = with_editor_context(&req.text, req.context_file.as_deref());
-    match crate::run::interject(&st, sid, &req.text, &sent, &req.images).await {
+    match crate::run::interject_guarded(st, sid, &req.text, &sent, &req.images, target).await {
         Ok(seq) => {
-            if let (Some(snap), Some((ws, _, _))) = (snap, located) {
-                crate::checkpoint::record(&st, &ws, snap, Some(&sid.to_string()), Some(seq), "")
+            if let Some((ws, snap)) = snap {
+                crate::checkpoint::record(st, &ws, snap, Some(&sid.to_string()), Some(seq), "")
                     .await;
             }
             Ok(Json(serde_json::json!({ "accepted": true, "seq": seq })))

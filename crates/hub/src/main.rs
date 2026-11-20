@@ -24,6 +24,22 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    if argv.get(1).map(String::as_str) == Some(blazar_hub::workspace_bridge::NATIVE_SUBCOMMAND) {
+        return blazar_hub::workspace_bridge::serve_native(&argv[2..]).await;
+    }
+    #[cfg(unix)]
+    if argv.get(1).map(String::as_str) == Some(blazar_hub::workspace_bridge::SUBCOMMAND) {
+        return blazar_hub::workspace_bridge::serve(&argv[2..]).await;
+    }
+    #[cfg(unix)]
+    if argv.get(1).map(String::as_str) == Some(blazar_mcp::workspace::git::SUBCOMMAND) {
+        return blazar_mcp::workspace::git::serve(&argv[2..]);
+    }
+    #[cfg(unix)]
+    if argv.get(1).map(String::as_str) == Some(blazar_mcp::workspace::SUBCOMMAND) {
+        return blazar_mcp::workspace::serve(&argv[2..]).await;
+    }
     if argv.get(1).map(String::as_str) == Some(blazar_hub::office::MCP_SUBCOMMAND) {
         return blazar_hub::office::serve_mcp(&argv).await;
     }

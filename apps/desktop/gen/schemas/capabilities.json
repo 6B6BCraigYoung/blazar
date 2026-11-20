@@ -1,1 +1,1 @@
-{"bundled":{"identifier":"bundled","description":"Pages shipped inside the app","local":true,"windows":["main"],"permissions":["hub-mode"]}}
+{"account-import":{"identifier":"account-import","description":"The packaged subscription credential entry window","local":true,"windows":["account-import-create","account-import-replace-*"],"permissions":["save-account-import"]},"bundled":{"identifier":"bundled","description":"Pages shipped inside the app","local":true,"windows":["main"],"permissions":["hub-mode"]}}

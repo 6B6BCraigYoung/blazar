@@ -1,4 +1,14 @@
 [[permission]]
+identifier = "open-account-import"
+description = "Open a bundled notebook credential window without carrying credentials."
+commands.allow = ["open_account_import"]
+
+[[permission]]
+identifier = "save-account-import"
+description = "Read local account metadata and import a subscription in the embedded Hub process."
+commands.allow = ["account_import_context", "save_account_import"]
+
+[[permission]]
 identifier = "hub-mode"
 description = "Read and change which hub this desktop app uses."
 commands.allow = ["hub_mode", "test_remote_hub", "set_hub_mode", "retry_hub"]

@@ -10,6 +10,8 @@ pub const AUTO_AGENT: &str = "r:auto";
 pub struct Thread {
     pub id: String,
     #[serde(default)]
+    pub latest: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub runtime: String,
@@ -67,6 +69,8 @@ pub struct Profile {
     #[serde(default)]
     pub runtime_label: String,
     #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
     pub permission_mode: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
@@ -102,6 +106,8 @@ pub struct ModelInfo {
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub struct ModelList {
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub models: Vec<ModelInfo>,
     #[serde(default)]

@@ -180,14 +180,58 @@ pub fn figure(src: &str, path: &str, name: &str, alt: &str, ws: &str, big: bool)
     )
 }
 
-pub fn render(src: &str, base: &str, ws: &str) -> String {
-    let opts = Options::ENABLE_TABLES
+fn options() -> Options {
+    Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES;
+        | Options::ENABLE_FOOTNOTES
+}
+
+/// Keep the same block order as the renderer. Only closed, unindented POSIX
+/// fences whose displayed text is the literal source can become drafts.
+pub fn shell_blocks(src: &str) -> Vec<Option<&str>> {
+    use pulldown_cmark::CodeBlockKind;
+    Parser::new_ext(src, options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            let Event::Start(Tag::CodeBlock(kind)) = event else {
+                return None;
+            };
+            Some(match kind {
+                CodeBlockKind::Fenced(lang)
+                    if matches!(lang.as_ref(), "sh" | "shell")
+                        && (range.start == 0 || src.as_bytes()[range.start - 1] == b'\n') =>
+                {
+                    shell_fence(&src[range], &lang)
+                }
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+fn shell_fence<'a>(src: &'a str, lang: &str) -> Option<&'a str> {
+    let (opening, rest) = src.split_once('\n')?;
+    let fence = opening.strip_suffix(lang)?;
+    let marker = fence.as_bytes().first()?;
+    if fence.len() < 3 || !matches!(marker, b'`' | b'~') || !fence.bytes().all(|b| b == *marker) {
+        return None;
+    }
+    let last = rest.strip_suffix('\n').unwrap_or(rest);
+    let end = last.rfind('\n')? + 1;
+    let closing = last[end..].trim_end_matches([' ', '\t']);
+    let script = &rest[..end];
+    (closing.len() >= fence.len() && closing.bytes().all(|b| b == *marker)
+        && !script.trim().is_empty() && script.len() <= 4096
+        && !script.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')
+            || matches!(c, '\u{00ad}'|'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')))
+        .then_some(script)
+}
+
+pub fn render(src: &str, base: &str, ws: &str) -> String {
     let mut pic: Option<(String, String, String)> = None;
     let mut clip: Option<(String, String)> = None;
-    let events = Parser::new_ext(src, opts).filter_map(|ev| {
+    let events = Parser::new_ext(src, options()).filter_map(|ev| {
         if let Some((_, alt)) = clip.as_mut() {
             return match ev {
                 Event::End(TagEnd::Image) => {
@@ -290,6 +334,38 @@ fn escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_drafts_preserve_only_complete_explicit_posix_fences_in_block_order() {
+        let text = "    indented\n\n```bash\necho bash\n```\n\n~~~shell\nprintf '\t%s' 'a  b'\n\t: x\n~~~~\n\n```sh extra\necho option\n```\n\n```sh\nincomplete\n";
+        assert_eq!(
+            shell_blocks(text),
+            [
+                None,
+                None,
+                Some("printf '\t%s' 'a  b'\n\t: x\n"),
+                None,
+                None
+            ]
+        );
+        assert_eq!(
+            shell_blocks("```sh\nprintf '<a>&'\n```"),
+            [Some("printf '<a>&'\n")]
+        );
+        for text in [
+            "```SH\nhi\n```",
+            "```sh\n \n```",
+            "```sh\necho a\r\n```",
+            "> ```sh\n> inside\n> ```",
+            "```sh\necho \u{202e}abc\n```",
+        ] {
+            assert_eq!(shell_blocks(text), [None], "{text:?}");
+        }
+        assert_eq!(
+            shell_blocks(&format!("```sh\n{}\n```", "x".repeat(4096))),
+            [None]
+        );
+    }
 
     #[test]
     fn resolves_relative_links_inside_workspace() {

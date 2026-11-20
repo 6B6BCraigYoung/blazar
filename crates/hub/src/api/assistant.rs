@@ -77,9 +77,13 @@ async fn describe(st: &Shared, id: &str) -> ApiResult<serde_json::Value> {
         .bind(id)
         .fetch_one(st.db.pool())
         .await?;
-    let mut threads = super::workspace_sessions(State(st.clone()), Path(id.to_owned()))
-        .await?
-        .0;
+    let mut threads = super::workspace_sessions(
+        State(st.clone()),
+        Path(id.to_owned()),
+        Query(Default::default()),
+    )
+    .await?
+    .0;
     for t in &mut threads {
         let thread = t["id"].as_str().unwrap_or_default().to_owned();
         if t["summary"].as_str().unwrap_or_default().trim().is_empty() {

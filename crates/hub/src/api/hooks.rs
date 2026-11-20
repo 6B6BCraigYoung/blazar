@@ -149,6 +149,7 @@ pub(crate) async fn load_hooks(
                 }
             };
             Some(blazar_hooks::Hook {
+                id: r.try_get("id").unwrap_or_default(),
                 event,
                 command: input.command,
                 target,
@@ -260,7 +261,7 @@ pub fn fixed_models(id: &str) -> serde_json::Value {
 
 pub async fn runtimes(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let t = st.transport("local");
-    let found = blazar_runtime::discover(&t).await?;
+    let found = crate::remote_cli::inventory(&t).await?;
 
     let since = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
     let rows = sqlx::query(
@@ -340,7 +341,7 @@ pub async fn node_agents(
     Path(name): Path<String>,
 ) -> ApiResult<Json<Vec<blazar_runtime::DiscoveredAgent>>> {
     let t = st.transport(&name);
-    let found = blazar_runtime::discover(&t).await?;
+    let found = crate::remote_cli::inventory(&t).await?;
 
     let json = serde_json::to_string(&found).unwrap_or_else(|_| "[]".into());
     let _ = sqlx::query(
