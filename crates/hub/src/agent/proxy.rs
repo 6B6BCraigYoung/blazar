@@ -306,6 +306,13 @@ pub fn session_credential_tag(grant: &str) -> String {
     format!("{:x}", hash.finalize())
 }
 
+fn configured_proxy_port() -> Option<u16> {
+    std::env::var("BLAZAR_PROXY_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+}
+
 async fn proxy(st: &Shared) -> Result<Arc<Proxy>, String> {
     st.proxy
         .proxy
@@ -322,11 +329,7 @@ async fn proxy(st: &Shared) -> Result<Arc<Proxy>, String> {
                 .connect_timeout(Duration::from_secs(20))
                 .build()
                 .map_err(|e| format!("建 HTTP 客户端失败：{e}"))?;
-            let port = std::env::var("BLAZAR_PROXY_PORT")
-                .ok()
-                .and_then(|v| v.trim().parse::<u16>().ok())
-                .filter(|p| *p != 0)
-                .unwrap_or(0);
+            let port = configured_proxy_port().unwrap_or(0);
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
                 .await
                 .map_err(|e| format!("代理监听失败：{e}"))?;
@@ -695,6 +698,11 @@ async fn tunnel_nodes(st: &Shared, node: Option<&str>) -> Vec<String> {
 }
 
 pub async fn restore(st: Shared) {
+    if configured_proxy_port().is_some()
+        && let Err(e) = proxy(&st).await
+    {
+        tracing::error!(target: "blazar::proxy", "启动固定端口凭据代理失败：{e}");
+    }
     for node in tunnel_nodes(&st, None).await {
         if let Err(e) = ensure_tunnel(&st, &node).await {
             tracing::warn!(target: "blazar::proxy", "恢复 {node} 的隧道失败：{e}");
