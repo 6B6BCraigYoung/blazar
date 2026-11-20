@@ -194,6 +194,21 @@ impl AppState {
         EasyTierMesh::new(self.transport(&self.mesh_via), invocation)
     }
 
+    /// Whether there is any EasyTier CLI this hub could ask for peers.
+    /// A hub that reaches every machine directly (no joined engine, no RPC,
+    /// no container, no `easytier-cli` on PATH) has no mesh to refresh, and
+    /// must not shell out to a binary that is not there.
+    pub fn mesh_available(&self) -> bool {
+        self.mesh_available_in(std::env::var_os("PATH").as_deref())
+    }
+
+    pub fn mesh_available_in(&self, path: Option<&std::ffi::OsStr>) -> bool {
+        if self.mesh_via != "local" || self.mesh_container.is_some() {
+            return true;
+        }
+        self.mesh_ctx.topology_source().is_some() || on_path("easytier-cli", path)
+    }
+
     pub fn mesh_is_hub_host(&self) -> bool {
         self.mesh_via == "local"
             && self.mesh_container.is_none()
@@ -218,3 +233,16 @@ impl AppState {
         let _ = self.bus.send(EventFrame::live(ev));
     }
 }
+
+fn on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    let Some(paths) = path else {
+        return false;
+    };
+    std::env::split_paths(paths).any(|dir| {
+        let p = dir.join(program);
+        #[cfg(windows)]
+        let p = p.with_extension("exe");
+        p.is_file()
+    })
+}
+

@@ -8,6 +8,11 @@ pub async fn refresh_mesh(State(st): State<Shared>) -> ApiResult<Json<serde_json
             serde_json::json!({ "discovered": 0, "skipped": "discovery_off" }),
         ));
     }
+    if !st.mesh_available() {
+        return Ok(Json(
+            serde_json::json!({ "discovered": 0, "skipped": "no_mesh" }),
+        ));
+    }
     let peers = st.mesh().peers().await?;
     let out = record_peers(&st, &peers, st.mesh_is_hub_host()).await?;
     st.emit(ServerEvent::NodesChanged);
@@ -186,6 +191,14 @@ pub async fn set_node_roles(
 #[derive(Debug, Deserialize)]
 pub struct HealthQuery {
     pub node: String,
+}
+
+/// The hub's own health: today, whether its credential proxy is listening.
+/// `ok` is false (and the proxy error is shown) when remote model requests
+/// through this hub cannot work.
+pub async fn hub_health(State(st): State<Shared>) -> Json<serde_json::Value> {
+    let proxy = crate::proxy::status(&st);
+    Json(serde_json::json!({ "ok": proxy.listening, "proxy": proxy }))
 }
 
 pub async fn node_health(

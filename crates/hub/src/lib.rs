@@ -138,6 +138,7 @@ pub async fn build_state_with_services(
         run::reattach_all(rejoin.clone()).await;
         leftover::sweep(rejoin).await;
     });
+    services.spawn(proxy::start(st.clone()));
     services.spawn(proxy::restore(st.clone()));
     services.spawn(auto_resume::rearm(st.clone()));
     services.spawn(crate::titles::repair(st.clone()));

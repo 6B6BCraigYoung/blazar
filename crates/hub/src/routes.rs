@@ -110,6 +110,7 @@ pub fn build_router(st: Arc<AppState>) -> Router {
         )
         .route("/api/mesh/invites/{id}", delete(mesh::revoke))
         .route("/api/nodes/health", get(api::node_health))
+        .route("/api/hub/health", get(api::hub_health))
         .route("/api/nodes/roles", put(api::set_node_roles))
         .route(
             "/api/workspaces",

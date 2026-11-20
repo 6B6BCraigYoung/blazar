@@ -36,6 +36,8 @@ type NetEnv = Vec<(String, String)>;
 #[derive(Default)]
 pub struct ProxyState {
     proxy: OnceCell<Arc<Proxy>>,
+    /// Why the proxy is not listening, while it is not. Cleared once it is.
+    start_error: std::sync::Mutex<Option<String>>,
     tunnels: Mutex<HashMap<String, Tunnel>>,
     watched: Mutex<std::collections::HashSet<String>>,
     net_env: Mutex<HashMap<String, (std::time::Instant, NetEnv)>>,
@@ -306,14 +308,66 @@ pub fn session_credential_tag(grant: &str) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn configured_proxy_port() -> Option<u16> {
+fn configured_port() -> u16 {
     std::env::var("BLAZAR_PROXY_PORT")
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
         .filter(|p| *p != 0)
+        .unwrap_or(0)
 }
 
 async fn proxy(st: &Shared) -> Result<Arc<Proxy>, String> {
+    proxy_on(st, configured_port()).await
+}
+
+/// Whether the credential proxy is listening, and if not, why.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProxyStatus {
+    pub listening: bool,
+    pub port: Option<u16>,
+    pub error: Option<String>,
+}
+
+#[must_use]
+pub fn status(st: &Shared) -> ProxyStatus {
+    ProxyStatus {
+        listening: st.proxy.proxy.get().is_some(),
+        port: st.proxy.proxy.get().map(|p| p.port),
+        error: st.proxy.start_error.lock().ok().and_then(|e| e.clone()),
+    }
+}
+
+/// Bring the proxy up when the hub starts instead of waiting for the first
+/// session that needs it, and keep trying if it cannot (for example the port
+/// is still held by the hub being replaced). Every failure is logged at ERROR
+/// and shows up in `status`, so a hub without a proxy is never silent.
+pub async fn start(st: Shared) {
+    start_on(st, configured_port(), Duration::from_secs(2), Duration::from_secs(30)).await;
+}
+
+async fn start_on(st: Shared, port: u16, first_delay: Duration, max_delay: Duration) {
+    let mut delay = first_delay;
+    loop {
+        match proxy_on(&st, port).await {
+            Ok(_) => return,
+            Err(e) => {
+                tracing::error!(target: "blazar::proxy", "凭据代理没能启动，{}秒后重试：{e}", delay.as_secs_f32());
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(max_delay);
+            }
+        }
+    }
+}
+
+async fn proxy_on(st: &Shared, port: u16) -> Result<Arc<Proxy>, String> {
+    let res = proxy_init(st, port).await;
+    if let Ok(mut e) = st.proxy.start_error.lock() {
+        *e = res.as_ref().err().cloned();
+    }
+    res
+}
+
+async fn proxy_init(st: &Shared, port: u16) -> Result<Arc<Proxy>, String> {
     st.proxy
         .proxy
         .get_or_try_init(|| async {
@@ -329,10 +383,9 @@ async fn proxy(st: &Shared) -> Result<Arc<Proxy>, String> {
                 .connect_timeout(Duration::from_secs(20))
                 .build()
                 .map_err(|e| format!("建 HTTP 客户端失败：{e}"))?;
-            let port = configured_proxy_port().unwrap_or(0);
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
                 .await
-                .map_err(|e| format!("代理监听失败：{e}"))?;
+                .map_err(|e| format!("代理监听 127.0.0.1:{port} 失败：{e}"))?;
             let port = listener.local_addr().map_err(|e| e.to_string())?.port();
             let app = Router::new().fallback(forward).with_state(st.clone());
             let ca_pem = tls.as_ref().map(|t| t.ca_pem.clone());
@@ -698,11 +751,6 @@ async fn tunnel_nodes(st: &Shared, node: Option<&str>) -> Vec<String> {
 }
 
 pub async fn restore(st: Shared) {
-    if configured_proxy_port().is_some()
-        && let Err(e) = proxy(&st).await
-    {
-        tracing::error!(target: "blazar::proxy", "启动固定端口凭据代理失败：{e}");
-    }
     for node in tunnel_nodes(&st, None).await {
         if let Err(e) = ensure_tunnel(&st, &node).await {
             tracing::warn!(target: "blazar::proxy", "恢复 {node} 的隧道失败：{e}");
@@ -733,6 +781,45 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_start_retries_loudly_until_the_port_frees_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::AppState::with_services(
+            blazar_db::Db::open_in_memory().await.unwrap(),
+            "local".into(),
+            None,
+            crate::mesh::MeshCtx::new(None, tmp.path().join("mesh")),
+            crate::services::Services::Isolated,
+        );
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let task = tokio::spawn(start_on(
+            st.clone(),
+            port,
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let s = status(&st);
+        assert!(!s.listening, "{s:?}");
+        assert!(s.error.as_deref().is_some_and(|e| e.contains("失败")), "{s:?}");
+        assert!(!task.is_finished());
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("retry should succeed once the port is free")
+            .unwrap();
+        let s = status(&st);
+        assert!(s.listening, "{s:?}");
+        assert_eq!(s.port, Some(port));
+        assert!(s.error.is_none());
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok(),
+            "proxy must accept connections"
+        );
+    }
 
     // Former HMAC grant for claude-default, ama-0, sk-ant-oat01-old-fixture and key [3; 32].
     const LEGACY_SUBSCRIPTION_GRANT: &str = "blz-a0fb172c69f2286b237b19fc6a90ba584a1940303b1b5ee95adb2c6b39880db8.Qa6mLGPRj4DIVZb284IebMEccYWJDgw3IpXHmqTt9EI";
