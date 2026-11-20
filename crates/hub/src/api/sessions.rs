@@ -662,7 +662,10 @@ async fn prompt_inner(
             .or(req.agent.as_deref())
             .unwrap_or("claude");
         if (inherit_subscription || req.queued_credential_tag.is_some())
-            && (account.provider != "claude" || account.kind != "token")
+            && (account.provider != "claude"
+                || (account.kind != "token"
+                    && !(account.kind == "endpoint"
+                        && account.endpoint.as_ref().is_some_and(|e| e.direct))))
         {
             return Err(ApiError::bad_request("原订阅账号的类型已变化，请重新选择"));
         }
@@ -841,6 +844,13 @@ async fn prompt_inner(
     )
     .await
     .map_err(|e| ApiError(anyhow::anyhow!(e)))?;
+    if account
+        .as_ref()
+        .is_some_and(|c| c.endpoint.as_ref().is_some_and(|e| e.direct))
+    {
+        local_brain = false;
+        run_node = node.clone();
+    }
     let native = account.as_ref().and_then(|a| a.native.as_ref());
     if matches!(agent_id, "claude" | "claude_cli")
         && !account
@@ -849,7 +859,12 @@ async fn prompt_inner(
     {
         return Err(ApiError::bad_request("Claude 只能在账号绑定的 AMA 上启动"));
     }
-    if inherit_subscription && native.is_none() {
+    if inherit_subscription
+        && native.is_none()
+        && !account
+            .as_ref()
+            .is_some_and(|a| a.endpoint.as_ref().is_some_and(|e| e.direct))
+    {
         return Err(ApiError::bad_request("原订阅账号已变化，请重新选择"));
     }
     if req.queued_location_grant.is_some() {
