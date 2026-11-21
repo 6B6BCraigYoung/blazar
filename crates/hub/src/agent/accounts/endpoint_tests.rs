@@ -288,3 +288,45 @@ fn family_aliases_pick_the_matching_listed_model() {
     assert_eq!(model_for(&e, Some("gpt-5")), "claude-sonnet-5-5");
     assert_eq!(model_for(&e, None), "claude-sonnet-5-5");
 }
+
+#[test]
+fn endpoints_never_point_at_anthropic() {
+    for url in [
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1",
+        "https://ANTHROPIC.com/",
+        "https://claude.ai/api",
+        "https://downloads.claude.ai",
+        "https://api.claude.com",
+        "https://api.anthropic.com./v1",
+    ] {
+        assert_eq!(valid_base_url(url), Err(ANTHROPIC_DIRECT.to_owned()), "{url}");
+        assert!(points_at_anthropic(url), "{url}");
+    }
+    for url in [
+        "http://127.0.0.1:7890",
+        "https://api.deepseek.com/anthropic",
+        "https://notanthropic.com",
+        "https://anthropic.com.example.net",
+    ] {
+        assert!(!points_at_anthropic(url), "{url}");
+    }
+    assert!(valid_base_url("https://api.deepseek.com/anthropic").is_ok());
+}
+
+#[tokio::test]
+async fn the_hub_never_probes_anthropic_itself() {
+    let e = Endpoint {
+        base_url: "https://api.anthropic.com".into(),
+        models: vec!["m".into()],
+        default_model: "m".into(),
+        small_model: None,
+        preset: None,
+        images: true,
+        direct: false,
+        quota: None,
+    };
+    let r = reach(&e, "sk-fixture").await;
+    assert_eq!(r.status, "unknown");
+    assert_eq!(r.error.as_deref(), Some(ANTHROPIC_DIRECT));
+}

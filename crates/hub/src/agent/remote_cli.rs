@@ -231,39 +231,19 @@ pub(crate) fn http() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Claude Code is kept up to date on each account's AMA, not by the hub: the
+/// hub never contacts Anthropic's download servers itself, whatever calls this.
+const NO_CLAUDE_DOWNLOAD: &str =
+    "Claude Code 只在各账号的 AMA 上维护；hub 不从 Anthropic 下载，以免出现 AMA 之外的出口";
+
+#[allow(clippy::unused_async)]
 async fn claude_latest() -> Result<(u64, u64, u64), String> {
-    let text = http()?
-        .get(format!("{CLAUDE_DIST}/latest"))
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| format!("couldn't look up the latest Claude Code version: {e}"))?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
-    parse_version(&text)
-        .ok_or_else(|| "the latest Claude Code version number is malformed".to_owned())
+    Err(NO_CLAUDE_DOWNLOAD.into())
 }
 
-async fn claude_checksum(v: &str, platform: &str) -> Result<String, String> {
-    let manifest: serde_json::Value = http()?
-        .get(format!("{CLAUDE_DIST}/{v}/manifest.json"))
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| format!("couldn't fetch the Claude Code {v} release manifest: {e}"))?
-        .bytes()
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or_else(|| format!("the Claude Code {v} release manifest is malformed"))?;
-    manifest["platforms"][platform]["checksum"]
-        .as_str()
-        .and_then(sha256_digest)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("Claude Code {v} has no build for {platform}"))
+#[allow(clippy::unused_async)]
+async fn claude_checksum(_v: &str, _platform: &str) -> Result<String, String> {
+    Err(NO_CLAUDE_DOWNLOAD.into())
 }
 
 pub(crate) fn cache_dir(st: &Shared) -> std::path::PathBuf {
@@ -797,6 +777,13 @@ mod tests {
         assert_eq!(p.codex().1, "aarch64-apple-darwin");
         assert!(parse_platform("FreeBSD\nx86_64\n").is_err());
         assert!(parse_platform("Linux\nriscv64\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn the_hub_never_downloads_claude_code_from_anthropic() {
+        assert_eq!(claude_latest().await, Err(NO_CLAUDE_DOWNLOAD.to_owned()));
+        assert_eq!(claude_checksum("2.1.323", "linux-x64").await, Err(NO_CLAUDE_DOWNLOAD.to_owned()));
+        assert!(!installable("claude"));
     }
 
     #[test]

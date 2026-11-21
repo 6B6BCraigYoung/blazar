@@ -144,10 +144,35 @@ pub struct EndpointInput {
     pub direct: Option<bool>,
 }
 
+/// Anthropic's own hosts. Claude traffic leaves only through each account's
+/// AMA, so an endpoint never points at them and the hub never calls them.
+#[must_use]
+pub fn anthropic_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["anthropic.com", "claude.ai", "claude.com"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Whether a configured base URL points at Anthropic directly.
+#[must_use]
+pub fn points_at_anthropic(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(anthropic_host))
+        .unwrap_or(false)
+}
+
+pub const ANTHROPIC_DIRECT: &str =
+    "接口地址不能直接指向 Anthropic：Claude 的请求只能从账号绑定的 AMA 发出";
+
 pub fn valid_base_url(raw: &str) -> Result<String, String> {
     let url = reqwest::Url::parse(raw.trim())
         .map_err(|_| "接口地址要写完整，例如 https://api.deepseek.com/anthropic".to_owned())?;
     let host = url.host_str().unwrap_or_default();
+    if anthropic_host(host) {
+        return Err(ANTHROPIC_DIRECT.into());
+    }
     let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
     match url.scheme() {
         "https" if !host.is_empty() => {}
@@ -446,6 +471,11 @@ async fn reach_with(base_url: &str, preset: Option<&Preset>, key: &str) -> Reach
         || format!("{base_url}/v1/models"),
         |p| p.models_url.to_owned(),
     );
+    // Checked on the URL actually requested, so neither a stored base URL nor
+    // a preset can make the hub call Anthropic itself.
+    if points_at_anthropic(&url) {
+        return Reach::unknown(ANTHROPIC_DIRECT);
+    }
     let client = match crate::remote_cli::http() {
         Ok(c) => c,
         Err(e) => return Reach::unknown(e),
