@@ -206,6 +206,35 @@ async fn refresh_from_peer(
     Ok(())
 }
 
+/// Refresh a subscription endpoint's copied quota in the background, at most
+/// every few minutes per account, so automatic picking catches up without
+/// waiting on SSH itself.
+pub(super) fn refresh_peer_soon(st: &Shared, a: &Account) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    const EVERY: Duration = Duration::from_secs(300);
+    if peer_source(a).is_none() {
+        return;
+    }
+    {
+        let Ok(mut last) = LAST.get_or_init(Default::default).lock() else {
+            return;
+        };
+        if last.get(&a.id).is_some_and(|t| t.elapsed() < EVERY) {
+            return;
+        }
+        last.insert(a.id.clone(), Instant::now());
+    }
+    let services = st.services;
+    let (st, a) = (st.clone(), a.clone());
+    services.spawn(async move {
+        if let Err(e) = refresh_quota(&st, &a).await {
+            tracing::debug!(target: "blazar::accounts", "{} 的额度没刷新到：{e}", a.label);
+        }
+    });
+}
+
 fn cli_models_key(account: &str) -> String {
     format!("accounts.cli_models.{account}")
 }

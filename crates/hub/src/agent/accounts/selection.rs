@@ -22,6 +22,55 @@ const BLOCKED_MINUTES: i64 = 60;
 
 const STALE_HOURS: i64 = 5;
 
+/// A quota reading older than this no longer says how much room an account has.
+const READING_FRESH_MINUTES: i64 = 30;
+
+/// What an account with no fresh reading counts as when spreading work: it is
+/// not assumed to be empty, so accounts with a fresh low reading go first.
+const UNKNOWN_SCORE: f64 = 0.5;
+
+/// An endpoint backed by a subscription on its AMA (it names where its quota
+/// is recorded) shares that subscription's limits, so it takes part in
+/// spreading. Pay-per-use endpoints don't.
+pub(super) fn shares_a_subscription(a: &Account) -> bool {
+    a.kind == "endpoint" && a.endpoint.as_ref().is_some_and(|e| e.quota.is_some())
+}
+
+/// Whether `a` can be picked automatically. A Claude run on a workspace
+/// machine needs an account that exists there: a subscription bound to an AMA,
+/// or a subscription endpoint reached through its tunnel.
+fn joins_auto(a: &Account, remote_claude: bool) -> bool {
+    a.usable()
+        && (a.kind != "endpoint" || shares_a_subscription(a))
+        && (!remote_claude || a.kind == "token" || shares_a_subscription(a))
+}
+
+/// Whether the newest quota reading is recent enough to trust.
+#[must_use]
+pub fn fresh_reading(windows: &[Window], now: DateTime<Utc>) -> bool {
+    windows
+        .iter()
+        .filter_map(|w| DateTime::parse_from_rfc3339(&w.observed_at).ok())
+        .max()
+        .is_some_and(|seen| now - seen.with_timezone(&Utc) < Duration::minutes(READING_FRESH_MINUTES))
+}
+
+/// A candidate for automatic picking. Without a fresh reading the account
+/// counts as at least half used.
+#[must_use]
+pub fn candidate(id: String, windows: &[Window], running: i64, now: DateTime<Utc>) -> Candidate {
+    let mut score = score(windows, now);
+    if !fresh_reading(windows, now) {
+        score = score.max(UNKNOWN_SCORE);
+    }
+    Candidate {
+        id,
+        score,
+        peak: peak(windows, now),
+        running,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Window {
     pub name: String,
@@ -301,14 +350,10 @@ pub async fn outlook(st: &Shared, provider: &str, remote: bool) -> Option<(Strin
             let cands: Vec<Candidate> = all(st, Some(provider))
                 .await
                 .into_iter()
-                .filter(|a| {
-                    a.usable() && a.kind != "endpoint" && (!token_only || a.kind == "token")
-                })
-                .map(|a| Candidate {
-                    score: windows.get(&a.id).map_or(0.0, |w| score(w, now)),
-                    peak: windows.get(&a.id).map_or(0.0, |w| peak(w, now)),
-                    running: running.get(&a.id).copied().unwrap_or(0),
-                    id: a.id,
+                .filter(|a| joins_auto(a, token_only))
+                .map(|a| {
+                    let w = windows.get(&a.id).map_or(&[][..], Vec::as_slice);
+                    candidate(a.id.clone(), w, running.get(&a.id).copied().unwrap_or(0), now)
                 })
                 .collect();
             let id = spread(&cands, threshold(st).await)?.id.clone();
@@ -413,20 +458,22 @@ async fn pick(
                         .is_none_or(|ms| ms.iter().all(|(m, _)| model_family(m) != *f))
                 })
             };
-            let cands: Vec<Candidate> = all(st, Some(provider))
+            let accounts: Vec<Account> = all(st, Some(provider))
                 .await
                 .into_iter()
-                .filter(|a| {
-                    a.usable()
-                        && a.kind != "endpoint"
-                        && !exclude.contains(&a.id)
-                        && (!remote || a.kind == "token")
-                })
-                .map(|a| Candidate {
-                    score: windows.get(&a.id).map_or(0.0, |w| score(w, now)),
-                    peak: windows.get(&a.id).map_or(0.0, |w| peak(w, now)),
-                    running: running.get(&a.id).copied().unwrap_or(0),
-                    id: a.id,
+                .filter(|a| joins_auto(a, remote) && !exclude.contains(&a.id))
+                .collect();
+            for a in accounts.iter().filter(|a| shares_a_subscription(a)) {
+                let w = windows.get(&a.id).map_or(&[][..], Vec::as_slice);
+                if !fresh_reading(w, now) {
+                    super::quota::refresh_peer_soon(st, a);
+                }
+            }
+            let cands: Vec<Candidate> = accounts
+                .into_iter()
+                .map(|a| {
+                    let w = windows.get(&a.id).map_or(&[][..], Vec::as_slice);
+                    candidate(a.id.clone(), w, running.get(&a.id).copied().unwrap_or(0), now)
                 })
                 .collect();
             let fit: Vec<Candidate> = cands
@@ -447,9 +494,9 @@ async fn pick(
             };
             let chosen = match pick {
                 Some(id) => get(st, &id).await,
-                None => get(st, &default_id(provider)).await.filter(|a| {
-                    a.usable() && a.kind != "endpoint" && (!remote || a.kind == "token")
-                }),
+                None => get(st, &default_id(provider))
+                    .await
+                    .filter(|a| joins_auto(a, remote)),
             };
             Ok(chosen.map(|a| (a, true)))
         }
@@ -518,6 +565,78 @@ mod tests {
         let list = [cand("a", 0.7, 0), cand("b", 0.2, 3), cand("c", 0.2, 1)];
         assert_eq!(best(&list).unwrap().id, "c");
         assert!(best(&[]).is_none());
+    }
+
+    fn subscription_endpoint(id: &str) -> Account {
+        Account {
+            native_config_dir: None,
+            native_login_email: None,
+            workspace_grant_revision: 0,
+            egress_node: None,
+            id: id.into(),
+            provider: "claude".into(),
+            label: id.into(),
+            config_dir: None,
+            email: None,
+            plan: None,
+            status: "ok".into(),
+            disabled: false,
+            checked_at: None,
+            created_at: "0".into(),
+            builtin: false,
+            kind: "endpoint".into(),
+            linked: None,
+            endpoint: Some(Endpoint {
+                base_url: "http://127.0.0.1:7890".into(),
+                models: vec!["m".into()],
+                default_model: "m".into(),
+                small_model: None,
+                preset: None,
+                images: true,
+                direct: true,
+                quota: Some(super::super::endpoint::QuotaSource {
+                    node: "ali".into(),
+                    account: "peer".into(),
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn subscription_endpoints_join_auto_and_pay_per_use_ones_do_not() {
+        let shared = subscription_endpoint("ep-ama-b");
+        assert!(joins_auto(&shared, false));
+        assert!(joins_auto(&shared, true), "reached through its tunnel from any machine");
+        let mut metered = subscription_endpoint("deepseek");
+        metered.endpoint.as_mut().unwrap().quota = None;
+        assert!(!joins_auto(&metered, false));
+        let mut off = subscription_endpoint("ep-ama-a");
+        off.disabled = true;
+        assert!(!joins_auto(&off, false));
+    }
+
+    #[test]
+    fn a_stale_or_missing_reading_is_not_taken_as_room() {
+        let now = Utc::now();
+        let later = Some(now + Duration::hours(3));
+        let fresh = [w("five_hour", 0.1, later, now)];
+        let old = [w("five_hour", 0.1, later, now - Duration::hours(2))];
+        assert!(fresh_reading(&fresh, now));
+        assert!(!fresh_reading(&old, now));
+        assert!(!fresh_reading(&[], now));
+        let a = candidate("a".into(), &fresh, 0, now);
+        let b = candidate("b".into(), &old, 0, now);
+        let c = candidate("c".into(), &[], 0, now);
+        assert!(a.score < 0.2);
+        assert!((b.score - UNKNOWN_SCORE).abs() < 1e-9 && (c.score - UNKNOWN_SCORE).abs() < 1e-9);
+        assert_eq!(best(&[b.clone(), a.clone(), c.clone()]).unwrap().id, "a");
+        // A fresh heavy reading still loses to an unknown one.
+        let busy = candidate("busy".into(), &[w("five_hour", 0.9, later, now)], 0, now);
+        assert_eq!(best(&[busy, c]).unwrap().id, "c");
+        // Equal standing: fewer running sessions wins, so A and B take turns.
+        let b2 = candidate("b".into(), &old, 2, now);
+        let c2 = candidate("c".into(), &[], 1, now);
+        assert_eq!(best(&[b2, c2]).unwrap().id, "c");
     }
 
     fn cand(id: &str, score: f64, running: i64) -> Candidate {

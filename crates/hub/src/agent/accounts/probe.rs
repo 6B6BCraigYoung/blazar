@@ -112,6 +112,7 @@ pub(super) async fn recheck(st: &Shared, only_stale: bool, provider: Option<&str
 }
 
 pub async fn check_on_start(st: Shared) {
+    super::mode::spread_subscription_endpoints(&st).await;
     let n = recheck(&st, false, None).await;
     if n > 0 {
         tracing::info!(target: "blazar::accounts", "启动时重新检查了 {n} 个账号的登录状态");

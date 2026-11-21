@@ -11,6 +11,37 @@ use crate::state::ServerEvent;
 
 use super::{Account, PROVIDERS, all, fail, get, mode_key, mode_of, root};
 
+const SPREAD_MIGRATION: &str = "accounts.migrations.claude_auto_spread_v1";
+
+/// One-time switch from a single pinned subscription endpoint to automatic
+/// spreading, now that those endpoints take part in it. Runs once per hub; a
+/// mode the user sets afterwards stays as set.
+pub async fn spread_subscription_endpoints(st: &Shared) {
+    if crate::office::kv_get(st, SPREAD_MIGRATION).await.as_bool() == Some(true) {
+        return;
+    }
+    let mode = mode_of(st, "claude").await;
+    let pinned_shared = match mode.as_str() {
+        "" | "auto" | "default" => false,
+        id => get(st, id)
+            .await
+            .is_some_and(|a| super::selection::shares_a_subscription(&a)),
+    };
+    if pinned_shared {
+        match crate::office::kv_put(st, &mode_key("claude"), &json!("auto")).await {
+            Ok(()) => {
+                tracing::info!(target: "blazar::accounts", "Claude 默认账号从 {mode} 改为自动分摊");
+                st.emit(ServerEvent::AccountsChanged);
+            }
+            Err(e) => {
+                tracing::warn!(target: "blazar::accounts", "没能把 Claude 默认账号改为自动分摊：{e}");
+                return;
+            }
+        }
+    }
+    let _ = crate::office::kv_put(st, SPREAD_MIGRATION, &json!(true)).await;
+}
+
 #[derive(Deserialize)]
 pub struct Mode {
     pub provider: String,
@@ -233,5 +264,54 @@ pub async fn global_put(State(st): State<Shared>, Json(b): Json<GlobalBody>) -> 
         Json(json!({ "ok": true })).into_response()
     } else {
         fail(StatusCode::CONFLICT, errors.join("；"))
+    }
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::*;
+
+    async fn state() -> (tempfile::TempDir, Shared) {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::AppState::with_services(
+            blazar_db::Db::open_in_memory().await.unwrap(),
+            "local".into(),
+            None,
+            crate::mesh::MeshCtx::new(None, tmp.path().join("mesh")),
+            crate::services::Services::Isolated,
+        );
+        (tmp, st)
+    }
+
+    async fn endpoint(st: &Shared, id: &str, quota: bool) {
+        let e = if quota {
+            r#"{"base_url":"http://127.0.0.1:7890","models":["m"],"default_model":"m","direct":true,"quota":{"node":"ali","account":"p"}}"#
+        } else {
+            r#"{"base_url":"https://api.example.com","models":["m"],"default_model":"m"}"#
+        };
+        sqlx::query("INSERT INTO accounts (id, provider, display_name, auth_mode, status, created_at, endpoint) VALUES (?1,'claude',?1,'endpoint','ok','0',?2)")
+            .bind(id).bind(e).execute(st.db.pool()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pinned_subscription_endpoint_becomes_auto_once() {
+        let (_tmp, st) = state().await;
+        endpoint(&st, "ep-ama-b", true).await;
+        crate::office::kv_put(&st, &mode_key("claude"), &json!("ep-ama-b")).await.unwrap();
+        spread_subscription_endpoints(&st).await;
+        assert_eq!(mode_of(&st, "claude").await, "auto");
+        // The user picks a single account again later: it stays.
+        crate::office::kv_put(&st, &mode_key("claude"), &json!("ep-ama-b")).await.unwrap();
+        spread_subscription_endpoints(&st).await;
+        assert_eq!(mode_of(&st, "claude").await, "ep-ama-b");
+    }
+
+    #[tokio::test]
+    async fn other_modes_are_left_alone() {
+        let (_tmp, st) = state().await;
+        endpoint(&st, "deepseek", false).await;
+        crate::office::kv_put(&st, &mode_key("claude"), &json!("deepseek")).await.unwrap();
+        spread_subscription_endpoints(&st).await;
+        assert_eq!(mode_of(&st, "claude").await, "deepseek");
     }
 }
