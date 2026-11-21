@@ -411,6 +411,25 @@ pub async fn between_turns(st: &Shared, sid: &str) -> bool {
     live.interactive && s.takes_input()
 }
 
+/// Whether the session is in the middle of a turn: its process is alive and
+/// has produced neither `finished` nor gone idle, and its input is still open.
+/// A process that only lives on for background tasks is not mid-turn.
+pub async fn turn_in_progress(st: &Shared, sid: SessionId) -> bool {
+    let entry = {
+        let r = st.running.read().await;
+        r.get(&sid).map(|x| x.live.clone())
+    };
+    match entry {
+        None => false,
+        // Registered but not attached yet: treat as starting a turn.
+        Some(None) => true,
+        Some(Some(live)) => {
+            let s = live.state.lock().await;
+            !s.idle && s.finished_at.is_none() && !s.eof_sent
+        }
+    }
+}
+
 /// How many background tasks the session still has running, once its turn is over.
 pub async fn background_tasks(st: &Shared, sid: &str) -> usize {
     let Ok(sid) = sid.parse().map(SessionId) else {

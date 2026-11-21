@@ -64,7 +64,10 @@ pub async fn decide_denial(
             "recorded": false, "allow": done.allow, "by": done.decided_by, "what": what, "text": text,
         })));
     }
-    if st.running.read().await.contains_key(&sid) {
+    // The blocked call comes from a turn that already finished. Only refuse
+    // while a new turn is actually being generated; a process kept alive by
+    // background tasks takes the decision (and the retry message) like a send.
+    if crate::run::turn_in_progress(&st, sid).await {
         return Ok(Json(serde_json::json!({
             "recorded": false, "reason": "这一轮还没结束，等它停下再决定",
             "reason_en": "This turn hasn't finished yet; decide once it stops",
@@ -199,6 +202,83 @@ mod tests {
         assert_eq!(again["recorded"], false);
         assert_eq!(again["allow"], true, "第二次回答沿用第一次的决定");
         assert_eq!(st.db.events_since(sid, 5).await.unwrap().len(), 0);
+    }
+
+    fn live(f: impl FnOnce(&mut crate::run::LiveState)) -> std::sync::Arc<crate::run::Live> {
+        let mut state = crate::run::LiveState {
+            next_seq: 5,
+            pending_user: 0,
+            unreplayed: Vec::new(),
+            user_no: 1,
+            eof_sent: false,
+            interrupt_requested: false,
+            interrupted_at: None,
+            bg: Default::default(),
+            idle: false,
+            test_review_until: None,
+            finished_at: None,
+            app: Default::default(),
+        };
+        f(&mut state);
+        std::sync::Arc::new(crate::run::Live {
+            run: blazar_transport::detached::DetachedRun::attach(
+                std::sync::Arc::new(blazar_transport::LocalTransport),
+                "/nonexistent".into(),
+                "s".into(),
+            ),
+            interactive: true,
+            state: tokio::sync::Mutex::new(state),
+        })
+    }
+
+    async fn running_as(st: &Shared, ws: WorkspaceId, sid: SessionId, l: std::sync::Arc<crate::run::Live>) {
+        if let Some(old) = st.running.write().await.remove(&sid) {
+            old.task.abort();
+        }
+        st.running.write().await.insert(
+            sid,
+            crate::state::RunningSession {
+                workspace_id: ws,
+                task: tokio::spawn(std::future::pending()),
+                killer: None,
+                live: Some(l),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_alive_only_for_background_tasks_still_takes_the_decision() {
+        let (_dir, st, ws, sid) = fixture().await;
+        // Mid-turn: wait for it to stop.
+        running_as(&st, ws, sid, live(|_| {})).await;
+        let busy = call(&st, sid, "t1", true).await;
+        assert_eq!(busy["recorded"], false, "{busy}");
+        assert_eq!(busy["reason_en"], "This turn hasn't finished yet; decide once it stops");
+        // The turn finished; a background monitor keeps the process alive.
+        running_as(&st, ws, sid, live(|s| {
+            s.finished_at = Some(std::time::Instant::now());
+            s.idle = true;
+            s.bg.insert("monitor".into());
+        }))
+        .await;
+        let r = call(&st, sid, "t1", true).await;
+        assert_eq!(r["recorded"], true, "{r}");
+        assert!(r["text"].as_str().unwrap().contains("retry it once"), "the retry goes out like a message");
+        st.running.write().await.remove(&sid).unwrap().task.abort();
+    }
+
+    #[tokio::test]
+    async fn closed_input_with_background_tasks_is_not_mid_turn() {
+        let (_dir, st, ws, sid) = fixture().await;
+        running_as(&st, ws, sid, live(|s| {
+            s.eof_sent = true;
+            s.bg.insert("find".into());
+        }))
+        .await;
+        assert!(!crate::run::turn_in_progress(&st, sid).await);
+        assert_eq!(call(&st, sid, "t1", false).await["recorded"], true);
+        st.running.write().await.remove(&sid).unwrap().task.abort();
+        assert!(!crate::run::turn_in_progress(&st, sid).await, "not running at all");
     }
 
     #[tokio::test]
