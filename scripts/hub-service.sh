@@ -19,8 +19,9 @@ environment:
   BLAZAR_BIND      listen address (default: 127.0.0.1:7777; keep it loopback and
                    reach it with `ssh -N -L 7777:127.0.0.1:7777 hub-host`)
   HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY
-                   copied into the service when set, so the hub and the agent
-                   CLIs it starts reach the model APIs the same way your shell does
+                   never copied into the service. Claude traffic leaves only
+                   through each account's AMA; a proxy your shell uses for its
+                   own downloads must not become the hub's way out
   BLAZAR_AMA_VIA   SSH jump host for AMA egress channels ("direct" when this
                    machine reaches the AMAs itself; default: ali)
   BLAZAR_PROXY_PORT
@@ -59,8 +60,8 @@ need_bin() {
   chmod 700 "$(dirname "$db")"
 }
 
-proxy_vars() {
-  for v in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY BLAZAR_AMA_VIA BLAZAR_PROXY_PORT; do
+service_vars() {
+  for v in BLAZAR_AMA_VIA BLAZAR_PROXY_PORT; do
     val=${!v:-}
     [ -n "$val" ] && printf '%s\t%s\n' "$v" "$val"
   done
@@ -68,7 +69,7 @@ proxy_vars() {
 }
 
 plist_env() {
-  proxy_vars | while IFS=$'\t' read -r k v; do
+  service_vars | while IFS=$'\t' read -r k v; do
     printf '    <key>%s</key><string>%s</string>\n' "$k" "$v"
   done
 }
@@ -80,7 +81,7 @@ connect_hint() {
 }
 
 unit_env() {
-  proxy_vars | while IFS=$'\t' read -r k v; do
+  service_vars | while IFS=$'\t' read -r k v; do
     printf 'Environment=%s=%s\n' "$k" "$v"
   done
 }

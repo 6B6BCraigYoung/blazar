@@ -22,8 +22,23 @@ use crate::api::Shared;
 pub struct Proxy {
     port: u16,
     key: Vec<u8>,
+    /// Codex upstream; may need the machine's own proxy to reach its API.
     client: reqwest::Client,
+    /// Claude endpoint upstream. Ignores every proxy setting: Claude traffic
+    /// leaves only the way its endpoint says (the AMA tunnel), never through a
+    /// proxy this process happened to inherit.
+    claude_client: reqwest::Client,
     ca_pem: Option<String>,
+}
+
+/// The HTTP client for anything that carries Claude traffic: no proxy from
+/// the environment or the system is ever used.
+pub fn claude_upstream_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("建 HTTP 客户端失败：{e}"))
 }
 
 struct Tunnel {
@@ -406,6 +421,7 @@ async fn proxy_init(st: &Shared, port: u16) -> Result<Arc<Proxy>, String> {
                 .connect_timeout(Duration::from_secs(20))
                 .build()
                 .map_err(|e| format!("建 HTTP 客户端失败：{e}"))?;
+            let claude_client = claude_upstream_client()?;
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
                 .await
                 .map_err(|e| format!("代理监听 127.0.0.1:{port} 失败：{e}"))?;
@@ -418,6 +434,7 @@ async fn proxy_init(st: &Shared, port: u16) -> Result<Arc<Proxy>, String> {
                 port,
                 key,
                 client,
+                claude_client,
                 ca_pem,
             }))
         })
@@ -494,13 +511,16 @@ async fn upstream_for(
     };
     let e: crate::accounts::Endpoint =
         serde_json::from_str(&endpoint).map_err(|_| "接口配置无效")?;
+    if crate::accounts::endpoint::points_at_anthropic(&e.base_url) {
+        return Err(crate::accounts::endpoint::ANTHROPIC_DIRECT.into());
+    }
     let token =
         crate::accounts::endpoint::read_key(&PathBuf::from(dir).join(crate::accounts::KEY_FILE))
             .await?;
     Ok(Some(Upstream {
         token,
         base: e.base_url,
-        client: proxy.client.clone(),
+        client: proxy.claude_client.clone(),
     }))
 }
 
@@ -902,6 +922,7 @@ mod tests {
             port: 0,
             key: vec![3; 32],
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            claude_client: claude_upstream_client().unwrap(),
             ca_pem: None,
         };
         for rejected in [LEGACY_SUBSCRIPTION_GRANT, &tag] {
