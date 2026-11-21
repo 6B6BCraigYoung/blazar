@@ -3,13 +3,13 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::agent::global_login;
 use crate::api::Shared;
 use crate::state::ServerEvent;
 
-use super::{Account, PROVIDERS, all, fail, get, mode_key, mode_of, root};
+use super::{Account, PROVIDERS, fail, get, mode_key, mode_of, root};
 
 const SPREAD_MIGRATION: &str = "accounts.migrations.claude_auto_spread_v1";
 
@@ -78,92 +78,6 @@ pub async fn set_mode(State(st): State<Shared>, Json(m): Json<Mode>) -> Response
         Some(Ok(())) => Json(json!({ "ok": true, "global": true })).into_response(),
         None => Json(json!({ "ok": true })).into_response(),
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MenuChoice {
-    pub mode: String,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MenuProvider {
-    pub provider: &'static str,
-    pub current: String,
-    pub choices: Vec<MenuChoice>,
-}
-
-pub async fn menu_state(st: &Shared) -> (bool, Vec<MenuProvider>) {
-    let mut providers = Vec::new();
-    for p in PROVIDERS {
-        let mut choices = vec![MenuChoice {
-            mode: "auto".into(),
-            label: "自动分摊".into(),
-        }];
-        for a in all(st, Some(p))
-            .await
-            .into_iter()
-            .filter(|a| !a.disabled && (*p != "claude" || a.usable()))
-        {
-            let label = match a
-                .email
-                .as_deref()
-                .filter(|e| !e.is_empty() && *e != a.label)
-            {
-                Some(email) => format!("{} · {email}", a.label),
-                None => a.label.clone(),
-            };
-            choices.push(MenuChoice {
-                mode: if a.builtin { String::new() } else { a.id },
-                label,
-            });
-        }
-        if *p != "claude" && !choices.iter().any(|c| c.mode.is_empty()) {
-            choices.insert(
-                1,
-                MenuChoice {
-                    mode: String::new(),
-                    label: "本机登录".into(),
-                },
-            );
-        }
-        providers.push(MenuProvider {
-            provider: p,
-            current: mode_of(st, p).await,
-            choices,
-        });
-    }
-    (global_enabled(st).await, providers)
-}
-
-async fn response_error(r: Response) -> Result<(), String> {
-    if r.status().is_success() {
-        return Ok(());
-    }
-    let body = axum::body::to_bytes(r.into_body(), 64 * 1024)
-        .await
-        .unwrap_or_default();
-    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
-    Err(v["error"].as_str().map_or_else(
-        || String::from_utf8_lossy(&body).into_owned(),
-        str::to_owned,
-    ))
-}
-
-pub async fn choose(st: &Shared, provider: &str, mode: &str) -> Result<(), String> {
-    let r = set_mode(
-        State(st.clone()),
-        Json(Mode {
-            provider: provider.to_owned(),
-            mode: mode.to_owned(),
-        }),
-    )
-    .await;
-    response_error(r).await
-}
-
-pub async fn set_global(st: &Shared, enabled: bool) -> Result<(), String> {
-    response_error(global_put(State(st.clone()), Json(GlobalBody { enabled })).await).await
 }
 
 const GLOBAL_KEY: &str = "accounts.global_sync";

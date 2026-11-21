@@ -4,10 +4,7 @@ use crate::components::prefs::PrefGroup;
 use crate::fmt;
 use crate::pages::runtimes::{WITH_ACCOUNTS, account_status, active_account};
 
-const NOTE: &str =
-    "每个 Blazar 各管各的账号；在这里看它们用的是哪个，也可以直接改，请求经这台电脑转发过去。";
-const NOTE_READ_ONLY: &str =
-    "每个 Blazar 各管各的账号；这是开发实例，只能看它们用的是哪个，要改请到正式的 Blazar 里改。";
+const NOTE: &str = "每个 Blazar 各管各的账号；这里只显示它们用的是哪个。用哪个账号在对话里按对话选，或交给自动分摊。";
 
 #[derive(Clone, PartialEq)]
 struct Hub {
@@ -109,28 +106,6 @@ pub fn NodeHubs(name: String, online: Signal<bool>) -> impl IntoView {
             load();
         }
     });
-    let switching = RwSignal::new(false);
-    let switch = move |session: String, provider: String, mode: String| {
-        if switching.get_untracked() {
-            return;
-        }
-        switching.set(true);
-        let n = nm.get_value();
-        spawn_local(async move {
-            match api::send::<Value>(
-                "PUT",
-                &format!("/api/nodes/{}/hubs/mode", api::enc(&n)),
-                &json!({ "session": session, "provider": provider, "mode": mode }),
-            )
-            .await
-            {
-                Ok(_) => toast("那边的账号设置已改好"),
-                Err(e) => toast_error("改不了", &e),
-            }
-            switching.try_set(false);
-            load();
-        });
-    };
     let rescan = move || {
         view! {
             <PrefRow
@@ -148,7 +123,6 @@ pub fn NodeHubs(name: String, online: Signal<bool>) -> impl IntoView {
             </PrefRow>
         }
     };
-    let read_only = Memo::new(move |_| hubs.with(|h| matches!(h, Some(Ok(l)) if l.read_only)));
     let body = move || match hubs.get() {
         None if loading.get() => view! { <p class="pref-status">"正在查找…"</p> }.into_any(),
         None => view! {
@@ -184,84 +158,21 @@ pub fn NodeHubs(name: String, online: Signal<bool>) -> impl IntoView {
         }
         .into_any(),
         Some(Ok(l)) => {
-            let read_only = l.read_only;
             view! {
                 {l
                     .hubs
                     .into_iter()
-                    .enumerate()
-                    .map(|(i, h)| {
+                    .map(|h| {
                         let rows = WITH_ACCOUNTS
                             .iter()
                             .map(|(provider, plabel)| {
                                 let detail = mode_line(&h, provider);
-                                if read_only {
-                                    let who = chosen(&h, provider);
-                                    return view! {
-                                        <PrefRow label=(*plabel).to_owned() detail=detail>
-                                            <span class="pref-text">{who}</span>
-                                        </PrefRow>
-                                    }
-                                        .into_any();
-                                }
-                                let current = h
-                                    .accounts
-                                    .modes
-                                    .get(*provider)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let choices: Vec<(String, String)> = [
-                                    ("auto".to_owned(), "自动分摊".to_owned()),
-                                    (String::new(), "默认登录".to_owned()),
-                                ]
-                                    .into_iter()
-                                    .chain(
-                                        h
-                                            .accounts
-                                            .accounts
-                                            .iter()
-                                            .filter(|a| {
-                                                a.provider == *provider && !a.builtin && !a.disabled
-                                            })
-                                            .map(|a| (a.id.clone(), a.label.clone())),
-                                    )
-                                    .collect();
-                                let (session, prov) = (h.session.clone(), (*provider).to_owned());
-                                let select_id = format!("peer-hub-{i}-{provider}");
+                                let who = chosen(&h, provider);
                                 view! {
-                                    <PrefRow
-                                        label=(*plabel).to_owned()
-                                        detail=detail
-                                        for_id=select_id.clone()
-                                    >
-                                        <select
-                                            id=select_id
-                                            class="settings-input"
-                                            disabled=move || switching.get()
-                                            prop:value=current.clone()
-                                            on:change=move |e| {
-                                                switch(
-                                                    session.clone(),
-                                                    prov.clone(),
-                                                    event_target_value(&e),
-                                                )
-                                            }
-                                        >
-                                            {choices
-                                                .into_iter()
-                                                .map(|(value, label)| {
-                                                    let on = value == current;
-                                                    view! {
-                                                        <option value=value selected=on>
-                                                            {label}
-                                                        </option>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </select>
+                                    <PrefRow label=(*plabel).to_owned() detail=detail>
+                                        <span class="pref-text">{who}</span>
                                     </PrefRow>
                                 }
-                                    .into_any()
                             })
                             .collect_view();
                         view! {
@@ -280,7 +191,7 @@ pub fn NodeHubs(name: String, online: Signal<bool>) -> impl IntoView {
             view! {
                 <PrefGroup
                     title="这台机器上的其他 Blazar"
-                    note=if read_only.get() { NOTE_READ_ONLY } else { NOTE }
+                    note=NOTE
                     trailing=move || view! { <Checking busy=loading /> }
                 >
                     {body}

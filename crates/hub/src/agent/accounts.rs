@@ -29,10 +29,7 @@ pub use manage::{
     LocalSubscriptionImport, NewAccount, NewToken, PLANS, Patch, check_all, check_one, clear_model_block, create, import_subscription, list,
     recover_native, remove, set_token, update, valid_token,
 };
-pub use mode::{
-    GlobalBody, MenuChoice, MenuProvider, Mode, choose, global_get, global_put, menu_state,
-    set_global, set_mode,
-};
+pub use mode::{GlobalBody, Mode, global_get, global_put, set_mode};
 pub use probe::{
     FRESH_HOURS, Probe, check_on_start, fresh, parse_claude_status, parse_codex_status, probe,
 };

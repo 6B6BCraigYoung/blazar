@@ -1,12 +1,9 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use blazar_core_types::keymap;
-use blazar_hub::accounts::MenuProvider;
 use tauri::image::Image;
-use tauri::menu::{
-    AboutMetadata, CheckMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu,
-};
+use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Wry};
 
@@ -18,17 +15,7 @@ const LOCAL_HUB: &str = "hub-local";
 
 pub const TRAY_ID: &str = "blazar";
 
-const TRAY_ACCOUNT: &str = "tray-account";
-
 const REPO: &str = "https://github.com/6B6BCraigYoung/blazar";
-
-struct AccountMenu(Mutex<Vec<Submenu<Wry>>>);
-
-fn account_menus(app: &AppHandle) -> Vec<Submenu<Wry>> {
-    app.try_state::<AccountMenu>()
-        .map(|m| m.0.lock().unwrap_or_else(PoisonError::into_inner).clone())
-        .unwrap_or_default()
-}
 
 /// Menu items that carry a shortcut, by keymap action, so a changed binding can be put on
 /// the item it belongs to.
@@ -54,13 +41,17 @@ impl MenuKeys {
     }
 }
 
+/// Accounts are managed on the Accounts page; the menus only lead there. Which
+/// account a chat uses is chosen per chat or spread automatically, never from
+/// a menu.
+const ACCOUNTS_PAGE: &str = "go:/runtimes";
+
 pub fn install(
     app: &AppHandle,
     hub: Arc<Hub>,
     rt: tokio::runtime::Handle,
     with_tray: bool,
 ) -> tauri::Result<()> {
-    let account = Submenu::with_id(app, "account", "账号", true)?;
     app.manage(MenuKeys::default());
     {
         let _stage = crate::watchdog::mark(crate::watchdog::Stage::Menu);
@@ -72,14 +63,12 @@ pub fn install(
                 &edit_menu(app)?,
                 &view_menu(app)?,
                 &go_menu(app)?,
-                &account,
                 &window_menu(app)?,
                 &help_menu(app)?,
             ],
         )?;
         app.set_menu(menu)?;
     }
-    app.manage(AccountMenu(Mutex::new(vec![account])));
     if with_tray {
         match show_tray(app) {
             Ok(()) => tracing::info!(
@@ -89,55 +78,11 @@ pub fn install(
             Err(e) => tracing::warn!("菜单栏图标创建失败：{e}"),
         }
     }
-
-    let handle = app.clone();
-    let watched = hub.clone();
-    rt.spawn(async move {
-        let mut watch = watched.watch_accounts();
-        loop {
-            match watched.account_menu().await {
-                Ok((global, providers)) => {
-                    tracing::debug!(providers = providers.len(), global, "账号菜单已刷新");
-                    let h = handle.clone();
-                    let _ = handle.run_on_main_thread(move || {
-                        if let Err(e) = fill_accounts(&h, &global, &providers) {
-                            tracing::warn!("账号菜单刷新失败：{e}");
-                        }
-                    });
-                }
-                Err(e) => tracing::debug!("账号菜单这次没刷新：{e}"),
-            }
-            if !watch.next().await {
-                return;
-            }
-        }
-    });
+    let _ = rt;
 
     app.on_menu_event(move |app, event| {
         let id = event.id().as_ref().to_owned();
-        if let Some(rest) = id.strip_prefix("acct:") {
-            let (provider, mode) = rest.split_once(':').unwrap_or((rest, ""));
-            let (provider, mode) = (provider.to_owned(), mode.to_owned());
-            let (hub, app) = (hub.clone(), app.clone());
-            rt.spawn(async move {
-                if let Err(e) = hub.choose(&provider, &mode).await {
-                    toast(&app, &format!("切换账号失败：{e}"));
-                }
-                hub.accounts_changed();
-            });
-        } else if id == "acct-global" {
-            let (hub, app) = (hub.clone(), app.clone());
-            rt.spawn(async move {
-                let result = match hub.account_menu().await {
-                    Ok((enabled, _)) => hub.set_global(!enabled).await,
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = result {
-                    toast(&app, &format!("同步全局登录失败：{e}"));
-                }
-                hub.accounts_changed();
-            });
-        } else if id == LOCAL_HUB {
+        if id == LOCAL_HUB {
             if let Err(e) = crate::commands::switch(app, &crate::hub_mode::HubMode::Embedded) {
                 toast(app, &format!("切换失败：{e}"));
             }
@@ -165,57 +110,50 @@ pub fn show_tray(app: &AppHandle) -> tauri::Result<()> {
     if app.tray_by_id(TRAY_ID).is_some() {
         return Ok(());
     }
-    let account = Submenu::with_id(app, TRAY_ACCOUNT, "账号", true)?;
     crate::menubar::trying();
     crate::watchdog::tray_begins();
-    if let Err(e) = tray(app, &account) {
+    if let Err(e) = tray(app) {
         crate::watchdog::tray_dropped();
         crate::menubar::settled();
         return Err(e);
     }
     crate::watchdog::tray_built();
-    if let Some(menus) = app.try_state::<AccountMenu>() {
-        menus
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(account);
-    }
     Ok(())
 }
 
 pub fn hide_tray(app: &AppHandle) {
     crate::watchdog::tray_dropped();
     drop(app.remove_tray_by_id(TRAY_ID));
-    if let Some(menus) = app.try_state::<AccountMenu>() {
-        menus
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|m| m.id().as_ref() != TRAY_ACCOUNT);
-    }
 }
 
-fn tray(app: &AppHandle, account: &Submenu<Wry>) -> tauri::Result<()> {
-    let menu = Menu::with_items(
-        app,
-        &[
-            &item(app, "show", "打开 Blazar", None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &item(app, "new-workspace", "新建工作区…", None)?,
-            &item(app, "act:newchat", "新对话", None)?,
-            &item(app, "act:palette", "命令面板", None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &item(app, "go:/", "中控台", None)?,
-            &item(app, "go:/nodes", "机器", None)?,
-            &item(app, "go:/usage", "用量", None)?,
-            &PredefinedMenuItem::separator(app)?,
-            account,
-            &PredefinedMenuItem::separator(app)?,
-            &item(app, "go:/settings", "设置…", None)?,
-            &item(app, "quit", "退出 Blazar", Some("CmdOrCtrl+Q"))?,
-        ],
-    )?;
+/// What the tray menu offers, by item id. Kept as data so a test can check
+/// that no account switching sneaks back in.
+const TRAY_ITEMS: &[(&str, &str)] = &[
+    ("show", "打开 Blazar"),
+    ("-", ""),
+    ("new-workspace", "新建工作区…"),
+    ("act:newchat", "新对话"),
+    ("act:palette", "命令面板"),
+    ("-", ""),
+    ("go:/", "中控台"),
+    ("go:/nodes", "机器"),
+    ("go:/usage", "用量"),
+    (ACCOUNTS_PAGE, "账号…"),
+    ("-", ""),
+    ("go:/settings", "设置…"),
+    ("quit", "退出 Blazar"),
+];
+
+fn tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = Menu::new(app)?;
+    for (id, text) in TRAY_ITEMS {
+        if *id == "-" {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        } else {
+            let accel = (*id == "quit").then_some("CmdOrCtrl+Q");
+            menu.append(&item(app, id, text, accel)?)?;
+        }
+    }
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(Image::new(TRAY_ICON, 36, 36))
         .icon_as_template(true)
@@ -367,6 +305,7 @@ fn go_menu(app: &AppHandle) -> tauri::Result<Submenu<Wry>> {
             &item(app, "go:/agents", "智能体", None)?,
             &item(app, "go:/apps", "接入的软件", None)?,
             &item(app, "go:/nodes", "机器", None)?,
+            &item(app, ACCOUNTS_PAGE, "账号…", None)?,
         ],
     )
 }
@@ -401,62 +340,13 @@ fn help_menu(app: &AppHandle) -> tauri::Result<Submenu<Wry>> {
     Ok(menu)
 }
 
-fn runtime_name(provider: &str) -> &str {
-    match provider {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        p => p,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn fill_accounts(app: &AppHandle, global: &bool, providers: &[MenuProvider]) -> tauri::Result<()> {
-    let _stage = crate::watchdog::mark(crate::watchdog::Stage::AccountMenu);
-    for menu in account_menus(app) {
-        fill_account_menu(app, &menu, *global, providers)?;
+    #[test]
+    fn the_tray_only_leads_to_the_accounts_page() {
+        assert!(TRAY_ITEMS.iter().all(|(id, _)| !id.starts_with("acct")));
+        assert!(TRAY_ITEMS.iter().any(|(id, _)| *id == ACCOUNTS_PAGE));
     }
-    Ok(())
-}
-
-fn fill_account_menu(
-    app: &AppHandle,
-    menu: &Submenu<Wry>,
-    global: bool,
-    providers: &[MenuProvider],
-) -> tauri::Result<()> {
-    for old in menu.items()? {
-        match old {
-            MenuItemKind::MenuItem(i) => menu.remove(&i)?,
-            MenuItemKind::Check(i) => menu.remove(&i)?,
-            MenuItemKind::Submenu(i) => menu.remove(&i)?,
-            MenuItemKind::Predefined(i) => menu.remove(&i)?,
-            MenuItemKind::Icon(i) => menu.remove(&i)?,
-        }
-    }
-    for p in providers {
-        let sub = Submenu::new(app, runtime_name(p.provider), true)?;
-        for c in &p.choices {
-            sub.append(&CheckMenuItem::with_id(
-                app,
-                format!("acct:{}:{}", p.provider, c.mode),
-                &c.label,
-                true,
-                c.mode == p.current,
-                None::<&str>,
-            )?)?;
-        }
-        menu.append(&sub)?;
-    }
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&CheckMenuItem::with_id(
-        app,
-        "acct-global",
-        "同步 Codex 终端账号",
-        true,
-        global,
-        None::<&str>,
-    )?)?;
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&item(app, "go:/runtimes", "管理账号…", None)?)?;
-    menu.append(&item(app, "go:/usage", "用量…", None)?)?;
-    Ok(())
 }
