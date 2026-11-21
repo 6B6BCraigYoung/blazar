@@ -60,7 +60,7 @@ pub async fn export_from(conn: &mut SqliteConnection) -> Result<ExportFile, sqlx
                 w.target_branch, w.repo_root
          FROM workspaces w JOIN nodes n ON n.id = w.node_id
          LEFT JOIN projects p ON p.id = w.project_id
-         WHERE w.origin = 'manual' AND w.parent_id IS NULL AND w.task_id IS NULL
+         WHERE w.origin IN ('manual', 'agent') AND w.parent_id IS NULL AND w.task_id IS NULL
            AND w.id NOT IN (SELECT home_ws_id FROM bots
                             UNION SELECT brain_ws_id FROM bots WHERE brain_ws_id IS NOT NULL)
          ORDER BY n.name, w.path",

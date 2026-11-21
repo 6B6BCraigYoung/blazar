@@ -79,6 +79,31 @@ pub fn needs_you(state: &str) -> bool {
     needs(state).is_some()
 }
 
+/// Whether this workspace, or any workspace below it, waits on you (an
+/// approval, a question or a failure). Child workspaces are not listed in the
+/// sidebar, so their trouble has to show on the top-level entry. Cycle-safe.
+#[must_use]
+pub fn family_needs_you(
+    w: &WorkspaceView,
+    all: &[WorkspaceView],
+    shown: &impl Fn(&WorkspaceView) -> String,
+) -> bool {
+    let mut seen = vec![w.id.as_str()];
+    let mut queue = vec![w];
+    while let Some(x) = queue.pop() {
+        if needs_you(&shown(x)) {
+            return true;
+        }
+        for c in all.iter().filter(|c| c.parent.as_deref() == Some(x.id.as_str())) {
+            if !seen.contains(&c.id.as_str()) {
+                seen.push(&c.id);
+                queue.push(c);
+            }
+        }
+    }
+    false
+}
+
 #[must_use]
 pub fn card_line(w: &WorkspaceView, state: &str, root: &str) -> StepText {
     if state == "asking"
@@ -441,6 +466,27 @@ mod tests {
 
     fn shown(w: &WorkspaceView) -> String {
         w.activity.clone()
+    }
+
+    #[test]
+    fn a_child_or_grandchild_in_trouble_flags_its_top_level_parent() {
+        let all = vec![
+            ws("top", "idle", None, None),
+            ws("kid", "running", None, Some("top")),
+            ws("grandkid", "errored", None, Some("kid")),
+            ws("calm", "idle", None, None),
+            ws("calm-kid", "running", None, Some("calm")),
+        ];
+        assert!(family_needs_you(&all[0], &all, &shown));
+        assert!(!family_needs_you(&all[3], &all, &shown), "running alone needs nothing from you");
+        let waiting = vec![ws("p", "idle", None, None), ws("c", "awaiting_approval", None, Some("p"))];
+        assert!(family_needs_you(&waiting[0], &waiting, &shown));
+    }
+
+    #[test]
+    fn a_parent_cycle_does_not_loop() {
+        let all = vec![ws("a", "idle", None, Some("b")), ws("b", "idle", None, Some("a"))];
+        assert!(!family_needs_you(&all[0], &all, &shown));
     }
 
     #[test]

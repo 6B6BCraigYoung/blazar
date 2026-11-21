@@ -241,8 +241,8 @@ async fn insert_workspace(st: &AppState, req: &CreateWorkspace) -> ApiResult<Pla
     let project_id = project_id_of(st, project.as_deref(), &now).await?;
     let id = WorkspaceId::new().to_string();
     sqlx::query(
-        "INSERT INTO workspaces (id, project_id, node_id, name, path, created_at, parent_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO workspaces (id, project_id, node_id, name, path, created_at, parent_id, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )
     .bind(&id)
     .bind(&project_id)
@@ -251,6 +251,7 @@ async fn insert_workspace(st: &AppState, req: &CreateWorkspace) -> ApiResult<Pla
     .bind(&req.path)
     .bind(&now)
     .bind(parent.as_ref().map(|(p, ..)| p.clone()))
+    .bind(if req.agent { "agent" } else { "manual" })
     .execute(pool)
     .await?;
     st.emit(ServerEvent::WorkspacesChanged);
@@ -1275,6 +1276,58 @@ mod tests {
         .map_err(|e| e.message())
         .unwrap();
         created.0["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn origin_of(st: &Shared, id: &str) -> String {
+        sqlx::query_scalar("SELECT origin FROM workspaces WHERE id = ?1")
+            .bind(id)
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn workspaces_an_agent_creates_are_marked_and_user_ones_are_not() {
+        let root = tempfile::tempdir().unwrap();
+        let st = local_state(root.path()).await;
+        let parent_dir = tempfile::tempdir().unwrap();
+        let parent = local_workspace(&st, parent_dir.path()).await;
+        assert_eq!(origin_of(&st, &parent).await, "manual");
+        let lane = parent_dir.path().join("lane");
+        std::fs::create_dir_all(&lane).unwrap();
+        let made = create_workspace(
+            State(st.clone()),
+            Json(CreateWorkspace {
+                node: "local".into(),
+                path: lane.to_string_lossy().into_owned(),
+                agent: true,
+                parent: Some(parent.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .map_err(|e| e.message())
+        .unwrap()
+        .0;
+        let child = made["id"].as_str().unwrap();
+        assert_eq!(made["parent"], parent.as_str());
+        assert_eq!(origin_of(&st, child).await, "agent");
+        // Reusing an existing workspace leaves its origin alone.
+        let again = create_workspace(
+            State(st.clone()),
+            Json(CreateWorkspace {
+                node: "local".into(),
+                path: parent_dir.path().to_string_lossy().into_owned(),
+                agent: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .map_err(|e| e.message())
+        .unwrap()
+        .0;
+        assert_eq!(again["reused"], true);
+        assert_eq!(origin_of(&st, &parent).await, "manual");
     }
 
     #[tokio::test]

@@ -148,8 +148,14 @@ impl AppData {
                 .any(|c| c.activity == "awaiting_approval")
     }
 
+    /// This workspace or one below it waits on you. Child workspaces are not
+    /// listed in the sidebar, so the top-level badge carries their state.
     pub fn attention(self, w: &WorkspaceView) -> bool {
-        self.needs_you(w) || self.shown_activity(w) == "errored"
+        self.state.with(|s| {
+            s.as_ref().is_some_and(|s| {
+                crate::home_rows::family_needs_you(w, &s.workspaces, &|x| self.shown_activity(x))
+            })
+        }) || self.needs_you(w)
     }
 
     pub fn attention_count(self) -> usize {
