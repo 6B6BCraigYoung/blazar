@@ -150,6 +150,29 @@ pub fn point_at_proxy(
     env.remove("CLAUDE_CODE_OAUTH_TOKEN");
 }
 
+/// Whether a session's environment needs loopback kept off any proxy: it
+/// carries proxy settings (for example a workspace machine's shell proxy), or
+/// its Claude endpoint is a loopback tunnel. Claude Code does not exempt
+/// 127.0.0.1 or localhost by itself, so without NO_PROXY a request for
+/// http://127.0.0.1:7890 would go to the workspace proxy instead of the tunnel.
+#[must_use]
+pub fn needs_loopback_bypass(
+    env: &std::collections::BTreeMap<String, String>,
+    base_url: Option<&str>,
+) -> bool {
+    let proxied = env.iter().any(|(k, v)| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "http_proxy" | "https_proxy" | "all_proxy"
+        ) && !v.trim().is_empty()
+    });
+    let loopback = base_url
+        .and_then(|u| reqwest::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1"));
+    proxied || loopback
+}
+
 pub fn bypass_loopback(env: &mut std::collections::BTreeMap<String, String>) {
     let mut list: Vec<String> = ["NO_PROXY", "no_proxy"]
         .iter()
@@ -765,6 +788,22 @@ mod tests {
         for node in ["-invalid", "", "Alice@-invalid", "host name"] {
             assert!(super::open_tunnel(node, 30000, 30001).await.is_err());
         }
+    }
+
+    #[test]
+    fn proxied_or_loopback_sessions_need_the_bypass() {
+        let mut env = std::collections::BTreeMap::new();
+        assert!(!super::needs_loopback_bypass(&env, None));
+        assert!(!super::needs_loopback_bypass(&env, Some("https://api.deepseek.com/anthropic")));
+        assert!(super::needs_loopback_bypass(&env, Some("http://127.0.0.1:7890")));
+        assert!(super::needs_loopback_bypass(&env, Some("http://localhost:7890")));
+        env.insert("https_proxy".into(), "http://10.126.126.198:7897".into());
+        assert!(super::needs_loopback_bypass(&env, None));
+        env.clear();
+        env.insert("ALL_PROXY".into(), " ".into());
+        assert!(!super::needs_loopback_bypass(&env, None), "an empty proxy setting is no proxy");
+        env.insert("HTTP_PROXY".into(), "http://p:1".into());
+        assert!(super::needs_loopback_bypass(&env, None));
     }
 
     #[test]

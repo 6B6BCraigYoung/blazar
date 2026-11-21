@@ -1272,6 +1272,16 @@ async fn prompt_inner(
                 }
                 crate::proxy::bypass_loopback(&mut spec.env);
             }
+            // Workspace shells often set http(s)_proxy for their own downloads.
+            // Claude's endpoint is a loopback tunnel to ali → AMA and must never
+            // be sent to that proxy; everything else keeps using it.
+            let base_url = account
+                .as_ref()
+                .and_then(|a| a.endpoint.as_ref())
+                .map(|e| e.base_url.as_str());
+            if crate::proxy::needs_loopback_bypass(&spec.env, base_url) {
+                crate::proxy::bypass_loopback(&mut spec.env);
+            }
             if local_brain {
                 let exe = std::env::current_exe()
                     .map_err(|e| ApiError(anyhow::anyhow!("Can't find this program's path to attach remote tools: {e}")))?;

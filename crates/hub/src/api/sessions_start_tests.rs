@@ -2530,3 +2530,47 @@ async fn a_session_with_closed_input_keeps_new_messages_waiting_instead_of_a_sec
     assert!(!fake.killed.load(Ordering::SeqCst), "the old process must not be killed");
     assert_eq!(st.running.read().await.len(), 1, "no second process was started");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_loopback_endpoint_skips_the_workspace_proxy_but_keeps_it_for_everything_else() {
+    let (dir, st, ws, fake) = fixture().await;
+    let home = dir.path().join("accounts/claude/tun");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(crate::accounts::KEY_FILE), "blz-fixture-stand-in").unwrap();
+    let endpoint = serde_json::json!({
+        "base_url": "http://127.0.0.1:7890",
+        "models": ["claude-opus-5-5"],
+        "default_model": "claude-opus-5-5",
+        "direct": true,
+    });
+    sqlx::query(
+        "INSERT INTO accounts (id, provider, display_name, auth_mode, status, config_dir, created_at, endpoint)
+         VALUES ('tun', 'claude', 'Tunnel', 'endpoint', 'ok', ?1, '0', ?2)",
+    )
+    .bind(home.display().to_string())
+    .bind(endpoint.to_string())
+    .execute(st.db.pool())
+    .await
+    .unwrap();
+    // A workspace shell's proxy, as node_net_env would inject it.
+    let req = serde_json::from_value(serde_json::json!({"text":"fixture","agent":"claude","account":"tun",
+        "env":{"https_proxy":"http://10.126.126.198:7897","no_proxy":"10.0.0.0/8"}}))
+    .unwrap();
+    let t = fake.clone();
+    let _ = prompt_using(st, ws.to_string(), req, move |_| t.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    let cmd = launched_command(&fake).replace('\'', "");
+    assert!(cmd.contains("https_proxy=http://10.126.126.198:7897"), "workspace downloads keep their proxy");
+    for key in ["NO_PROXY", "no_proxy"] {
+        let line = cmd
+            .lines()
+            .find(|l| l.contains(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("{key} missing"));
+        assert!(line.contains("127.0.0.1") && line.contains("localhost"), "{line}");
+        assert!(line.contains("10.0.0.0/8"), "existing entries stay: {line}");
+    }
+    assert!(cmd.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:7890"));
+    assert!(cmd.contains("DISABLE_TELEMETRY=1") && cmd.contains("DISABLE_AUTOUPDATER=1"));
+}
