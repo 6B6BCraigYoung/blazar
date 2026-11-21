@@ -2492,7 +2492,7 @@ async fn a_message_reaches_a_session_whose_turn_is_over_and_only_has_background_
 }
 
 #[tokio::test]
-async fn a_session_kept_alive_only_by_background_tasks_does_not_block_a_new_turn() {
+async fn a_session_with_closed_input_keeps_new_messages_waiting_instead_of_a_second_process() {
     let (_dir, st, ws, fake) = fixture().await;
     let Json(first) = prompt_fake(st.clone(), ws, fake.clone(), "claude")
         .await
@@ -2517,14 +2517,16 @@ async fn a_session_kept_alive_only_by_background_tasks_does_not_block_a_new_turn
         .unwrap_or_else(|e| panic!("{}", e.message()));
     assert_eq!(r["admitted"], false, "{r}");
 
+    // Long after the turn ended the process still cannot read input. A second
+    // --resume process beside it could interleave writes to the same Claude
+    // session, so the message is not admitted; it waits for the old one to exit.
     live.state.lock().await.finished_at = long_ago();
     let req = serde_json::from_value(serde_json::json!({"text":"hello","agent":"claude"})).unwrap();
     let t = fake.clone();
     let Json(r) = prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone())
         .await
         .unwrap_or_else(|e| panic!("{}", e.message()));
-    assert_ne!(r["admitted"], false, "{r}");
-    let new_sid = r["session_id"].as_str().unwrap();
-    assert_ne!(new_sid, sid.to_string(), "must be a fresh process");
+    assert_eq!(r["admitted"], false, "{r}");
     assert!(!fake.killed.load(Ordering::SeqCst), "the old process must not be killed");
+    assert_eq!(st.running.read().await.len(), 1, "no second process was started");
 }

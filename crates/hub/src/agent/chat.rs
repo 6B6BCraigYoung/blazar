@@ -323,13 +323,13 @@ pub async fn send_now(
 }
 
 /// Whether a turn is really in progress in the workspace. A session whose turn
-/// is over and which only lives on for background tasks is not: a message can
-/// go to it (or start a fresh turn) right away.
+/// is over and which still reads its input is not: a message can go to it
+/// right away. One whose input is already closed still counts as busy.
 async fn busy(st: &Shared, ws: WorkspaceId) -> bool {
     for (_, live) in crate::run::sessions_in(st, ws).await {
         let Some(live) = live else { return true };
         let s = live.state.lock().await;
-        if !(live.interactive && (s.takes_input() || s.lingering())) {
+        if !(live.interactive && s.takes_input()) {
             return true;
         }
     }
@@ -1335,9 +1335,10 @@ mod queue_tests {
             }))
             .await
         );
-        // Stdin closed, process kept alive by background tasks.
+        // Stdin closed, process kept alive by background tasks: the message
+        // waits for it to exit instead of starting a second process.
         assert!(
-            !busy_with(live_with(|s| {
+            busy_with(live_with(|s| {
                 s.eof_sent = true;
                 s.finished_at = long_ago;
             }))

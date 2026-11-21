@@ -87,13 +87,6 @@ impl LiveState {
     pub fn takes_input(&self) -> bool {
         !self.eof_sent && !self.interrupt_requested && (self.idle || self.settled())
     }
-
-    /// Input is closed and the process is still alive: only its background
-    /// tasks keep it going. A message needs a new process (resume).
-    #[must_use]
-    pub fn lingering(&self) -> bool {
-        self.eof_sent && !self.interrupt_requested && self.settled()
-    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -361,7 +354,7 @@ fn flush_queue_when_settled(ctx: &Ctx) {
         tokio::time::sleep(delay).await;
         let still_over = {
             let s = live.state.lock().await;
-            s.finished_at == finished && (s.settled() || s.takes_input() || s.lingering())
+            s.finished_at == finished && s.takes_input()
         };
         if !still_over || !st.running.read().await.contains_key(&sid) {
             return;
@@ -403,7 +396,11 @@ pub async fn between_turns(st: &Shared, sid: &str) -> bool {
         return false;
     };
     let s = live.state.lock().await;
-    live.interactive && (s.takes_input() || s.lingering())
+    // Only a process that still reads its input can take a message now. One
+    // whose input is closed keeps the message queued until it exits: starting
+    // a second --resume process beside it could interleave two writers on the
+    // same Claude session, and that path was never verified on the real CLI.
+    live.interactive && s.takes_input()
 }
 
 /// How many background tasks the session still has running, once its turn is over.
