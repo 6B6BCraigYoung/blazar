@@ -192,6 +192,51 @@ const APPROVAL_METHODS: &[&str] = &[
     "applyPatchApproval",
 ];
 
+const ELICITATION: &str = "mcpServer/elicitation/request";
+
+/// A server request Blazar has no card for (MCP elicitation, which Codex uses
+/// to confirm MCP tool calls, user-input questions, permission grants, ...).
+/// Codex blocks the turn until it gets an answer, so these are declined at
+/// once instead of leaving the agent waiting forever.
+fn unsupported_method(v: &Value) -> Option<&str> {
+    v.get("id")?;
+    let method = v.get("method").and_then(Value::as_str)?;
+    (!APPROVAL_METHODS.contains(&method)).then_some(method)
+}
+
+#[must_use]
+pub fn unsupported_reply(raw_request: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw_request).ok()?;
+    let method = unsupported_method(&v)?;
+    let id = v["id"].clone();
+    Some(
+        if method == ELICITATION {
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "action": "decline" } })
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Blazar doesn't handle {method}") },
+            })
+        }
+        .to_string(),
+    )
+}
+
+fn unsupported_notice(v: &Value, method: &str) -> EntryKind {
+    let p = &v["params"];
+    let message = if method == ELICITATION {
+        let server = s(p, "serverName").unwrap_or_else(|| "an MCP server".into());
+        match s(p, "message") {
+            Some(m) => format!("Declined {server}'s request (Blazar can't show it yet): {m}"),
+            None => format!("Declined {server}'s request (Blazar can't show it yet)"),
+        }
+    } else {
+        format!("Declined Codex's {method} request (Blazar can't show it yet)")
+    };
+    EntryKind::Notice { message }
+}
+
 pub fn approval_reply(raw_request: &str, allow: bool) -> Option<String> {
     let v: Value = serde_json::from_str(raw_request).ok()?;
     let method = v.get("method").and_then(Value::as_str)?;
@@ -557,6 +602,9 @@ pub fn parse_line(line: &str) -> Vec<EntryKind> {
     if v.get("id").is_some() && APPROVAL_METHODS.contains(&method) {
         return approval(&v, method);
     }
+    if let Some(method) = unsupported_method(&v) {
+        return vec![unsupported_notice(&v, method)];
+    }
     match method {
         "item/started" => item_started(&p["item"]),
         "item/completed" => item_completed(&p["item"]),
@@ -623,6 +671,33 @@ mod tests {
 
     fn kinds(line: &str) -> Vec<EntryKind> {
         parse_line(line)
+    }
+
+    #[test]
+    fn requests_without_a_card_are_answered_not_ignored() {
+        let elicit = r#"{"method":"mcpServer/elicitation/request","id":0,"params":{"serverName":"fleet","threadId":"t","mode":"form","message":"Run memory_list?","requestedSchema":{"type":"object","properties":{}}}}"#;
+        let reply: Value = serde_json::from_str(&unsupported_reply(elicit).unwrap()).unwrap();
+        assert_eq!(
+            reply,
+            json!({"jsonrpc":"2.0","id":0,"result":{"action":"decline"}})
+        );
+        assert!(
+            matches!(&kinds(elicit)[..], [EntryKind::Notice { message }] if message.contains("fleet"))
+        );
+
+        let ask = r#"{"method":"item/tool/requestUserInput","id":"7","params":{}}"#;
+        let reply: Value = serde_json::from_str(&unsupported_reply(ask).unwrap()).unwrap();
+        assert_eq!(reply["id"], "7");
+        assert_eq!(reply["error"]["code"], -32601);
+
+        // Handled approvals, notifications and responses are left alone.
+        for line in [
+            r#"{"method":"item/commandExecution/requestApproval","id":1,"params":{"command":"pwd"}}"#,
+            r#"{"method":"turn/started","params":{"turn":{"id":"t"}}}"#,
+            r#"{"id":"blazar-turn","result":{}}"#,
+        ] {
+            assert!(unsupported_reply(line).is_none(), "{line}");
+        }
     }
 
     #[test]

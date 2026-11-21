@@ -141,6 +141,31 @@ impl Db {
         approvals: &[NewApproval],
         new_offset: u64,
     ) -> Result<()> {
+        self.record_line_settled(
+            session_id,
+            workspace_id,
+            entries,
+            approvals,
+            new_offset,
+            &[],
+        )
+        .await
+    }
+
+    /// Like [`Self::record_line`], but entries whose `seq` is in `settled` are
+    /// stored without touching the workspace's activity. The hub uses this for
+    /// stragglers that arrive after a turn has already finished (a cancelled
+    /// approval, the aborted tool's result) so they can't mark the workspace
+    /// running again.
+    pub async fn record_line_settled(
+        &self,
+        session_id: SessionId,
+        workspace_id: WorkspaceId,
+        entries: &[NormalizedEntry],
+        approvals: &[NewApproval],
+        new_offset: u64,
+        settled: &[u64],
+    ) -> Result<()> {
         let mut tx = self.begin_write().await?;
         let now = Utc::now().to_rfc3339();
         for a in approvals {
@@ -158,7 +183,7 @@ impl Db {
                 };
                 req = request;
             }
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO approvals (id, session_id, workspace_id, request, provider_request_id,
                                         src_offset, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -172,7 +197,22 @@ impl Db {
             .bind(i64::try_from(a.src_offset).unwrap_or(i64::MAX))
             .bind(&now)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+            if inserted == 0 {
+                let owner: Option<String> =
+                    sqlx::query_scalar("SELECT session_id FROM approvals WHERE id = ?1")
+                        .bind(a.id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if owner.as_deref() != Some(session_id.to_string().as_str()) {
+                    tracing::warn!(
+                        target: "blazar::db",
+                        "审批 {} 与会话 {owner:?} 的已有审批撞了 id，会话 {session_id} 的这条没有入库",
+                        a.id
+                    );
+                }
+            }
         }
         for e in entries {
             if let EntryKind::ApprovalResolved {
@@ -182,14 +222,22 @@ impl Db {
             {
                 sqlx::query(
                     "UPDATE approvals SET decision = 'cancelled', decided_at = ?1
-                     WHERE id = ?2 AND decision IS NULL",
+                     WHERE id = ?2 AND session_id = ?3 AND decision IS NULL",
                 )
                 .bind(&now)
                 .bind(id.to_string())
+                .bind(session_id.to_string())
                 .execute(&mut *tx)
                 .await?;
             }
-            write_event(&mut tx, session_id, workspace_id, e).await?;
+            write_event_with(
+                &mut tx,
+                session_id,
+                workspace_id,
+                e,
+                !settled.contains(&e.seq),
+            )
+            .await?;
         }
         sqlx::query("UPDATE sessions SET out_offset = ?1 WHERE id = ?2")
             .bind(i64::try_from(new_offset).unwrap_or(i64::MAX))
@@ -225,6 +273,21 @@ impl Db {
         };
         tx.commit().await?;
         Ok(row)
+    }
+
+    /// Whether this session already stored an approval under `id`.
+    pub async fn session_has_approval(
+        &self,
+        session_id: SessionId,
+        id: ApprovalId,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id = ?1 AND id = ?2)",
+        )
+        .bind(session_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     pub async fn mark_approval_delivered(&self, id: ApprovalId) -> Result<()> {
@@ -434,6 +497,16 @@ pub async fn write_event(
     workspace_id: WorkspaceId,
     entry: &NormalizedEntry,
 ) -> Result<()> {
+    write_event_with(tx, session_id, workspace_id, entry, true).await
+}
+
+async fn write_event_with(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: SessionId,
+    workspace_id: WorkspaceId,
+    entry: &NormalizedEntry,
+    touch_activity: bool,
+) -> Result<()> {
     let mut kind = entry.kind.clone();
     blazar_core_types::sanitize::sanitize(&mut kind);
     let payload = serde_json::to_string(&kind)?;
@@ -449,7 +522,26 @@ pub async fn write_event(
     .execute(&mut **tx)
     .await?;
 
-    if let Some(mut activity) = ActivityState::from_entry(&kind) {
+    let mut activity = ActivityState::from_entry(&kind).filter(|_| touch_activity);
+    // Only a new prompt can restart an ended session; anything else that maps
+    // to "running" (a late tool result, a voided approval) is history.
+    if activity == Some(ActivityState::Running)
+        && !matches!(
+            kind,
+            EntryKind::UserMessage { .. } | EntryKind::InputConsumed { .. }
+        )
+    {
+        let ended: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND status != 'running')",
+        )
+        .bind(session_id.to_string())
+        .fetch_one(&mut **tx)
+        .await?;
+        if ended {
+            activity = None;
+        }
+    }
+    if let Some(mut activity) = activity {
         if activity == ActivityState::Running {
             let still: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM approvals WHERE workspace_id = ?1
@@ -868,6 +960,108 @@ mod tests {
             assert_eq!(n, 200, "一条都不能丢");
         }
         db.pool().close().await;
+    }
+
+    async fn second_session(db: &Db, ws: WorkspaceId) -> SessionId {
+        let sid = SessionId::new();
+        sqlx::query("INSERT INTO sessions (id, workspace_id, runtime_kind, created_at) VALUES (?1, ?2, 'codex', '0')")
+            .bind(sid.to_string())
+            .bind(ws.to_string())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sid
+    }
+
+    async fn activity(db: &Db, ws: WorkspaceId) -> String {
+        sqlx::query_scalar("SELECT activity FROM workspaces WHERE id = ?1")
+            .bind(ws.to_string())
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_colliding_approval_neither_overwrites_nor_cancels_another_sessions() {
+        let db = Db::open_in_memory().await.unwrap();
+        let (ws, old) = fixture(&db).await;
+        let id = ApprovalId::from_provider("codex:0");
+        let new = |rid: &str| NewApproval {
+            id,
+            provider_request_id: rid.into(),
+            src_offset: 0,
+            request: serde_json::json!({"tool_name":"Bash"}),
+        };
+        db.record_line(old, ws, &[], &[new("0")], 1).await.unwrap();
+        db.decide_approval(id, "allow", None).await.unwrap();
+        let other = second_session(&db, ws).await;
+        // Logged as a warning; the stored row stays the first session's.
+        db.record_line(other, ws, &[], &[new("0")], 1)
+            .await
+            .unwrap();
+        db.record_line(old, ws, &[], &[new("0")], 1).await.unwrap();
+        assert_eq!(db.approval(id).await.unwrap().unwrap().session_id, old);
+        sqlx::query("UPDATE approvals SET decision = NULL WHERE id = ?1")
+            .bind(id.to_string())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let cancel = entry(
+            1,
+            EntryKind::ApprovalResolved {
+                id,
+                decision: blazar_core_types::ApprovalDecision::Cancelled,
+            },
+        );
+        db.record_line(other, ws, &[cancel], &[], 2).await.unwrap();
+        assert!(
+            db.approval(id).await.unwrap().unwrap().decision.is_none(),
+            "另一个会话的取消不能作用到这条审批"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_events_of_an_ended_session_do_not_revive_its_workspace() {
+        let db = Db::open_in_memory().await.unwrap();
+        let (ws, sid) = fixture(&db).await;
+        db.append_event(
+            sid,
+            ws,
+            &entry(1, EntryKind::Finished(Outcome::Interrupted)),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET status = 'interrupted' WHERE id = ?1")
+            .bind(sid.to_string())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let late = entry(
+            2,
+            EntryKind::ToolResult {
+                id: ToolId("call-1".into()),
+                ok: false,
+                content: "user cancelled MCP tool call".into(),
+                structured: None,
+                images: Vec::new(),
+            },
+        );
+        db.append_event(sid, ws, &late).await.unwrap();
+        assert_eq!(activity(&db, ws).await, "completed");
+
+        let live = second_session(&db, ws).await;
+        let mut settled = late.clone();
+        settled.seq = 1;
+        db.record_line_settled(live, ws, &[settled], &[], 1, &[1])
+            .await
+            .unwrap();
+        assert_eq!(activity(&db, ws).await, "completed");
+        let mut fresh = late;
+        fresh.seq = 2;
+        db.record_line_settled(live, ws, &[fresh], &[], 2, &[1])
+            .await
+            .unwrap();
+        assert_eq!(activity(&db, ws).await, "running");
     }
 
     #[tokio::test]

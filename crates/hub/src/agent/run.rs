@@ -78,7 +78,8 @@ impl LiveState {
     /// The turn has been over for a while and nothing new has started.
     #[must_use]
     pub fn settled(&self) -> bool {
-        self.finished_at.is_some_and(|t| t.elapsed() >= SETTLE_AFTER)
+        self.finished_at
+            .is_some_and(|t| t.elapsed() >= SETTLE_AFTER)
     }
 
     /// A message written to this session's stdin would start a new turn
@@ -144,6 +145,13 @@ async fn retry_steer(ctx: &Ctx, line: &str) {
 async fn drive_app(ctx: &Ctx, line: &str) {
     if line.contains("\"blazar-steer-") {
         retry_steer(ctx, line).await;
+    }
+    if let Some(reply) = blazar_runtime::codex_app::unsupported_reply(line) {
+        let id = format!("r-{}", uuid::Uuid::now_v7());
+        if let Err(e) = ctx.live.run.append(&id, &reply).await {
+            tracing::warn!(target: "blazar::run", "回不了 Codex 的请求：{e}");
+        }
+        return;
     }
     let ids = blazar_runtime::codex_app::ids(line);
     if ids == blazar_runtime::codex_app::Ids::default() {
@@ -633,11 +641,7 @@ pub(crate) const HOOK_BLOCKED: &str = "hook-blocked:";
 
 // An accepted input starts a fresh turn on an idle session, so blocking
 // `turn_start` rules are evaluated first — mid-turn steers already fired them.
-async fn blocked_turn(
-    st: &Shared,
-    sid: SessionId,
-    ws: WorkspaceId,
-) -> Option<String> {
+async fn blocked_turn(st: &Shared, sid: SessionId, ws: WorkspaceId) -> Option<String> {
     let (node, cwd) = sqlx::query_as::<_, (String, String)>(
         "SELECT s.node, w.path FROM sessions s
          JOIN workspaces w ON w.id = s.workspace_id WHERE s.id = ?1",
@@ -804,6 +808,10 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
     let mut entries = Vec::with_capacity(parsed.len());
     let mut approvals = Vec::new();
     let mut state = ctx.live.state.lock().await;
+    // Entries that trail a finished turn (Codex reports the cancelled approval
+    // and the aborted tool after `turn/completed`) must not revive the workspace.
+    let mut turn_done = state.finished_at.is_some();
+    let mut settled = Vec::new();
     for (mut kind, parent) in parsed {
         if state.interrupt_requested
             && matches!(&kind, EntryKind::BackgroundTask { status, .. }
@@ -811,21 +819,13 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
         {
             continue;
         }
-        if ctx.runtime.app_server()
-            && let EntryKind::Approval { id, .. } | EntryKind::ApprovalResolved { id, .. } =
-                &mut kind
-        {
-            // Old runs may still have a pending approval stored under its unscoped ID.
-            let legacy: Result<bool, _> = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id = ?1 AND id = ?2)",
-            )
-            .bind(ctx.sid.to_string())
-            .bind(id.to_string())
-            .fetch_one(ctx.st.db.pool())
-            .await;
-            match legacy {
+        if let EntryKind::Approval { id, .. } | EntryKind::ApprovalResolved { id, .. } = &mut kind {
+            // Provider request IDs are only unique within one agent process, so
+            // every runtime's approvals are scoped to the session. Runs that
+            // straddle an upgrade may still hold one under its unscoped ID.
+            match ctx.st.db.session_has_approval(ctx.sid, *id).await {
                 Ok(true) => {}
-                Ok(false) => *id = ApprovalId::from_provider(&format!("{}:{id}", ctx.sid)),
+                Ok(false) => *id = id.scoped(ctx.sid),
                 Err(e) => {
                     tracing::error!(target: "blazar::run", "读取审批失败，稍后重读: {e}");
                     return Line::Partial;
@@ -853,8 +853,21 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
             }
             _ => {}
         }
+        let seq = state.next_seq + entries.len() as u64;
+        match &kind {
+            EntryKind::Finished(_) => turn_done = true,
+            EntryKind::ToolResult { .. } | EntryKind::ApprovalResolved { .. } if turn_done => {
+                settled.push(seq);
+            }
+            EntryKind::AssistantMessage { .. }
+            | EntryKind::ToolUse { .. }
+            | EntryKind::Thinking { .. }
+            | EntryKind::InputConsumed { .. }
+            | EntryKind::UserMessage { .. } => turn_done = false,
+            _ => {}
+        }
         entries.push(NormalizedEntry {
-            seq: state.next_seq + entries.len() as u64,
+            seq,
             ts: Utc::now(),
             parent_tool_use_id: parent,
             kind,
@@ -864,7 +877,7 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
     if let Err(e) = ctx
         .st
         .db
-        .record_line(ctx.sid, ctx.ws, &entries, &approvals, next)
+        .record_line_settled(ctx.sid, ctx.ws, &entries, &approvals, next, &settled)
         .await
     {
         tracing::error!(target: "blazar::run", "落库失败，稍后重读: {e}");
@@ -1595,7 +1608,9 @@ pub(crate) async fn interject_guarded(
                 if !s.app.enabled && !s.app.acp {
                     for control in &target.controls {
                         let key = format!("c-{}", uuid::Uuid::now_v7());
-                        live.run.append(&key, &control_json(&key, control.clone())).await?;
+                        live.run
+                            .append(&key, &control_json(&key, control.clone()))
+                            .await?;
                     }
                 }
                 target.attempting();

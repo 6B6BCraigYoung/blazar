@@ -912,11 +912,19 @@ async fn shell_review_applies_one_confirmed_file_without_sending_source_to_claud
     std::fs::write(project.join("unit.txt"), "old text").unwrap();
     std::fs::write(project.join("second.txt"), "original").unwrap();
     sqlx::query("UPDATE sessions SET workspace_shell_writeback_allowed=1 WHERE id=?")
-        .bind(ctx.sid.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+        .bind(ctx.sid.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
     let grant = "1123456789abcdef0123456789abcdef";
     let profile = serde_json::json!({"image":format!("vm-sha256:{}","a".repeat(64)), "argv":["/bin/true"], "files":["unit.txt","second.txt"]});
     sqlx::query("UPDATE workspace_test_tasks SET profile=?,task_grant=? WHERE workspace_id=?")
-        .bind(profile.to_string()).bind(grant).bind(ctx.ws.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+        .bind(profile.to_string())
+        .bind(grant)
+        .bind(ctx.ws.to_string())
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
     fake.probes.lock().unwrap().extend(["alive"; 4]);
     crate::api::workspace_tests::verify_review_router(&ctx.st, ctx.sid, ctx.ws, grant).await;
     assert!(fake.inputs.lock().unwrap().is_empty());
@@ -1793,16 +1801,25 @@ async fn a_restarted_hub_rejoins_an_endpoint_session_writable_and_closes_its_fin
         .live
         .clone()
         .unwrap();
-    assert!(recovered.interactive, "an endpoint session must not be adopted read-only");
+    assert!(
+        recovered.interactive,
+        "an endpoint session must not be adopted read-only"
+    );
     assert!(recovered.run.accepts_input());
     {
         let s = recovered.state.lock().await;
-        assert!(s.eof_sent, "a finished turn with nothing in the background is closed");
+        assert!(
+            s.eof_sent,
+            "a finished turn with nothing in the background is closed"
+        );
         assert!(s.finished_at.is_some());
     }
     let _ = fake;
     let input = std::fs::read_to_string(run_dir.join("in.jsonl")).unwrap();
-    assert!(input.starts_with("EOF\t"), "the CLI's input was closed: {input:?}");
+    assert!(
+        input.starts_with("EOF\t"),
+        "the CLI's input was closed: {input:?}"
+    );
     if let Some(run) = ctx.st.running.write().await.remove(&ctx.sid) {
         run.task.abort();
     }
@@ -2049,6 +2066,143 @@ async fn codex_approval_ids_survive_upgrade_and_isolate_sessions() {
         let a = ctx.st.db.approval(id).await.unwrap().unwrap();
         assert_eq!(a.decision.as_deref(), Some("cancelled"));
     }
+}
+
+async fn new_session(ctx: &mut Ctx, kind: &str) {
+    ctx.sid = SessionId(uuid::Uuid::now_v7());
+    sqlx::query("INSERT INTO sessions (id, workspace_id, runtime_kind, created_at) VALUES (?1, ?2, ?3, '0')")
+        .bind(ctx.sid.to_string()).bind(ctx.ws.to_string()).bind(kind)
+        .execute(ctx.st.db.pool()).await.unwrap();
+}
+
+/// XiePhysics 2026-11-19: every Codex process numbers its first server request
+/// 0, so the second session's first approval collided with a long-aborted one
+/// from another workspace and was silently dropped.
+#[tokio::test]
+async fn first_approvals_of_two_sessions_both_show_for_every_runtime() {
+    let lines = [
+        (
+            "codex",
+            r#"{"method":"item/commandExecution/requestApproval","id":0,"params":{"command":"pwd"}}"#,
+        ),
+        (
+            "claude",
+            r#"{"type":"control_request","request_id":"req-0","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"pwd"}}}"#,
+        ),
+        (
+            "devin",
+            r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"call_1","title":"pwd"},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}"#,
+        ),
+    ];
+    for (kind, request) in lines {
+        let (_dir, mut ctx, fake) = fixture(String::new()).await;
+        ctx.runtime = Arc::new(CliRuntime::by_id(fake, kind).unwrap());
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            new_session(&mut ctx, kind).await;
+            for _ in 0..2 {
+                // A replayed line must land on the same row, not a new one.
+                assert!(matches!(
+                    process_line(&ctx, request, 0, &mut progress()).await,
+                    Line::Done
+                ));
+            }
+            let mine: Vec<_> = ctx
+                .st
+                .db
+                .pending_approvals(Some(ctx.ws))
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.session_id == ctx.sid)
+                .map(|a| a.id)
+                .collect();
+            assert_eq!(mine.len(), 1, "{kind}: each session shows its own approval");
+            assert!(
+                !seen.contains(&mine[0]),
+                "{kind}: approval IDs must not collide"
+            );
+            seen.push(mine[0]);
+        }
+        let activity: String = sqlx::query_scalar("SELECT activity FROM workspaces WHERE id = ?1")
+            .bind(ctx.ws.to_string())
+            .fetch_one(ctx.st.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(activity, "awaiting_approval", "{kind}");
+    }
+}
+
+/// Codex declines an interrupted turn's approval and aborts its MCP call only
+/// after `turn/completed`; neither may mark the workspace running again.
+#[tokio::test]
+async fn stragglers_after_a_finished_turn_leave_activity_alone() {
+    let (_dir, mut ctx, fake) = fixture(String::new()).await;
+    ctx.runtime = Arc::new(CliRuntime::by_id(fake, "codex").unwrap());
+    new_session(&mut ctx, "codex").await;
+    let activity = |ctx: &Ctx| {
+        let (pool, ws) = (ctx.st.db.pool().clone(), ctx.ws.to_string());
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT activity FROM workspaces WHERE id = ?1")
+                .bind(ws)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let started = r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"call-1","server":"blazar-fleet","tool":"memory_list","arguments":{},"status":"inProgress"}}}"#;
+    let completed = r#"{"method":"turn/completed","params":{"turn":{"id":"t1","status":"interrupted","items":[]}}}"#;
+    let resolved = r#"{"method":"serverRequest/resolved","params":{"requestId":0}}"#;
+    let aborted = r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"call-1","server":"blazar-fleet","tool":"memory_list","arguments":{},"status":"failed","error":{"message":"user cancelled MCP tool call"}}}}"#;
+    let mut p = progress();
+    process_line(&ctx, started, 0, &mut p).await;
+    assert_eq!(activity(&ctx).await, "running");
+    process_line(&ctx, completed, 1, &mut p).await;
+    assert!(p.saw_finished);
+    assert_eq!(activity(&ctx).await, "completed");
+    process_line(&ctx, resolved, 2, &mut p).await;
+    process_line(&ctx, aborted, 3, &mut p).await;
+    assert_eq!(activity(&ctx).await, "completed");
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.type') FROM events WHERE session_id = ?1 ORDER BY seq",
+    )
+    .bind(ctx.sid.to_string())
+    .fetch_all(ctx.st.db.pool())
+    .await
+    .unwrap();
+    assert!(
+        kinds.ends_with(&["approval_resolved".into(), "tool_result".into()]),
+        "{kinds:?}"
+    );
+
+    // A new turn still counts as activity.
+    process_line(&ctx, started, 4, &mut p).await;
+    assert_eq!(activity(&ctx).await, "running");
+}
+
+/// Codex confirms MCP tool calls through `mcpServer/elicitation/request`;
+/// Blazar has no card for it, so it must answer instead of letting Codex wait.
+#[tokio::test]
+async fn unsupported_codex_requests_are_declined_and_noted() {
+    let (_dir, mut ctx, fake) = fixture(String::new()).await;
+    ctx.runtime = Arc::new(CliRuntime::by_id(fake.clone(), "codex").unwrap());
+    let request = r#"{"method":"mcpServer/elicitation/request","id":0,"params":{"serverName":"blazar-fleet","threadId":"th","mode":"form","message":"Allow memory_list?","requestedSchema":{"type":"object","properties":{}}}}"#;
+    assert!(matches!(
+        process_line(&ctx, request, 0, &mut progress()).await,
+        Line::Done
+    ));
+    let inputs = fake.inputs.lock().unwrap().clone();
+    let reply: serde_json::Value = serde_json::from_str(&inputs.last().unwrap().1).unwrap();
+    assert_eq!(reply["id"], 0);
+    assert_eq!(reply["result"]["action"], "decline");
+    let notice: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.message') FROM events WHERE session_id = ?1",
+    )
+    .bind(ctx.sid.to_string())
+    .fetch_one(ctx.st.db.pool())
+    .await
+    .unwrap();
+    assert!(notice.contains("blazar-fleet") && notice.contains("Allow memory_list?"));
 }
 
 async fn devin_ctx(dir: &tempfile::TempDir, ctx: &Ctx, fake: &Arc<FakeTransport>) -> Ctx {

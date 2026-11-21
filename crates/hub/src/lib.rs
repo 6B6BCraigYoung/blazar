@@ -189,15 +189,21 @@ async fn reconcile_after_restart(db: &Db) -> Result<()> {
     .rows_affected();
     if n > 0 {
         tracing::info!(target: "blazar::hub", "重启前遗留的 {n} 个会话已标记为中断");
-
-        sqlx::query(
-            "UPDATE workspaces SET activity = 'idle'
-             WHERE activity IN ('running', 'awaiting_approval')
-               AND id NOT IN (SELECT workspace_id FROM sessions
-                              WHERE status = 'running' AND run_dir IS NOT NULL)",
-        )
-        .execute(db.pool())
-        .await?;
+    }
+    // Always, not only when sessions were just interrupted: an earlier run can
+    // leave a workspace "running" with nothing alive behind it (e.g. a late
+    // event after its last session ended), and only a restart clears it.
+    let w = sqlx::query(
+        "UPDATE workspaces SET activity = 'idle'
+         WHERE activity IN ('running', 'awaiting_approval')
+           AND id NOT IN (SELECT workspace_id FROM sessions
+                          WHERE status = 'running' AND run_dir IS NOT NULL)",
+    )
+    .execute(db.pool())
+    .await?
+    .rows_affected();
+    if w > 0 {
+        tracing::info!(target: "blazar::hub", "{w} 个工作区没有存活会话，活动状态已从运行中复位");
     }
     Ok(())
 }
@@ -377,5 +383,51 @@ async fn web(method: axum::http::Method, uri: axum::http::Uri) -> axum::response
             WEB.get_file("index.html").map_or(&[][..], |f| f.contents()),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_clears_running_workspaces_with_no_live_session() {
+        let db = Db::open_in_memory().await.unwrap();
+        let q = |sql: &'static str| sqlx::query(sql).execute(db.pool());
+        q("INSERT INTO nodes (id, name, transport, created_at) VALUES ('n', 'local', 'local', '0')")
+            .await
+            .unwrap();
+        // XiePhysics: its only session ended, yet a late event left it "running".
+        // `orphan` has no running session at all, so nothing gets interrupted.
+        for (ws, activity) in [
+            ("orphan", "running"),
+            ("asking", "awaiting_approval"),
+            ("live", "running"),
+        ] {
+            sqlx::query("INSERT INTO workspaces (id, node_id, name, path, created_at, activity) VALUES (?1, 'n', ?1, ?1, '0', ?2)")
+                .bind(ws).bind(activity).execute(db.pool()).await.unwrap();
+        }
+        q("INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at) VALUES ('s1', 'orphan', 'codex', 'interrupted', '0')")
+            .await
+            .unwrap();
+        q("INSERT INTO sessions (id, workspace_id, runtime_kind, status, run_dir, created_at) VALUES ('s2', 'live', 'codex', 'running', '/r', '0')")
+            .await
+            .unwrap();
+
+        reconcile_after_restart(&db).await.unwrap();
+
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, activity FROM workspaces ORDER BY id")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("asking".into(), "idle".into()),
+                ("live".into(), "running".into()),
+                ("orphan".into(), "idle".into()),
+            ]
+        );
     }
 }

@@ -62,6 +62,17 @@ impl ApprovalId {
         const NS: Uuid = Uuid::from_u128(0x6b0f_7a4e_1c2d_4e5f_9a8b_7c6d_5e4f_3a2b);
         Self(Uuid::new_v5(&NS, request_id.as_bytes()))
     }
+
+    /// Ties a provider-derived ID to one Blazar session.
+    ///
+    /// Provider request numbers are only unique inside one agent process
+    /// (Codex app-server starts every process at 0), so the unscoped ID of
+    /// two sessions' first approval is the same. Deterministic, so replaying
+    /// a line still yields the same ID.
+    #[must_use]
+    pub fn scoped(self, session: SessionId) -> Self {
+        Self::from_provider(&format!("{session}:{self}"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -426,6 +437,22 @@ mod tests {
         let a = WorkspaceId::new();
         let b = WorkspaceId::new();
         assert!(a < b, "v7 应按生成时间有序，利于索引局部性");
+    }
+
+    #[test]
+    fn scoped_approval_ids_differ_per_session_and_are_stable() {
+        let raw = ApprovalId::from_provider("codex:0");
+        // The ID every Codex session's first approval used to get.
+        assert_eq!(raw.to_string(), "bc5bb996-d7b1-537f-8d04-ddaa506e263c");
+        let (a, b) = (SessionId::new(), SessionId::new());
+        assert_ne!(raw.scoped(a), raw.scoped(b));
+        assert_ne!(raw.scoped(a), raw);
+        assert_eq!(raw.scoped(a), raw.scoped(a));
+        // Same rule the hub already used for Codex since 65fa4f7.
+        assert_eq!(
+            raw.scoped(a),
+            ApprovalId::from_provider(&format!("{a}:{raw}"))
+        );
     }
 
     #[test]
