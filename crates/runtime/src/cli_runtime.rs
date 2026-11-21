@@ -651,8 +651,21 @@ pub fn flag_settings(session: &SessionSpec) -> Option<serde_json::Value> {
     if session.thinking == Some(false) {
         m.insert("alwaysThinkingEnabled".into(), false.into());
     }
+    // A session limited to essential traffic also skips WebFetch's domain
+    // check against Anthropic, which that switch does not cover. The fetch
+    // itself then goes straight to the page like any other workspace request.
+    if session
+        .env
+        .get(NONESSENTIAL_OFF)
+        .is_some_and(|v| v.trim() == "1")
+    {
+        m.insert("skipWebFetchPreflight".into(), true.into());
+    }
     (!m.is_empty()).then_some(serde_json::Value::Object(m))
 }
+
+/// Claude Code's switch that limits it to essential traffic.
+pub const NONESSENTIAL_OFF: &str = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC";
 
 #[must_use]
 pub fn valid_style(s: &str) -> bool {
@@ -1278,6 +1291,13 @@ mod tests {
                 .iter()
                 .any(|a| a == "--settings")
         );
+        assert!(v.get("skipWebFetchPreflight").is_none());
+        let mut quiet = SessionSpec::new("/p", "hi");
+        quiet.env.insert(NONESSENTIAL_OFF.into(), "1".into());
+        let c = rt("claude").exec_spec(&quiet, None).args;
+        let i = c.iter().position(|a| a == "--settings").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&c[i + 1]).unwrap();
+        assert_eq!(v, serde_json::json!({"skipWebFetchPreflight": true}), "essential traffic only: no WebFetch preflight either");
         s.thinking = Some(true);
         s.fast_mode = None;
         s.output_style = Some("bad\nstyle".into());

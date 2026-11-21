@@ -29,15 +29,17 @@ const MAX_MODELS: usize = 24;
 
 const MAIN_ALIASES: [&str; 3] = ["FABLE", "OPUS", "SONNET"];
 
-/// The CLI's own background traffic, switched off one by one: update checks,
-/// telemetry, error reports, feedback prompts and the official plugin
-/// marketplace. With them off, an endpoint session's CLI only talks to its
-/// base URL. CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC would cover more, but it
-/// also switches off the Auto permission mode's safety check, after which every
-/// command and network request is refused, so it is not set. Feature-flag
-/// fetching (DISABLE_GROWTHBOOK / CLAUDE_CODE_DISABLE_FEATURE_FLAGS) stays on
-/// for the same reason. Names checked against Claude Code 2.1.323.
-pub const QUIET_ENV: [&str; 8] = [
+/// Endpoint sessions talk to Anthropic only through their base URL (the tunnel
+/// to the account's AMA). Everything else the CLI would send there on its own
+/// is switched off: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC stops the start-up
+/// bootstrap call and the other background requests, and the session also
+/// skips WebFetch's domain check (see blazar_runtime's flag_settings). Checked
+/// on a workspace with Claude Code 2.1.321 against the real tunnel: with it set
+/// the CLI opened no connection to Anthropic outside the base URL, and Auto
+/// mode decided exactly as without it; its safety check runs on the server,
+/// behind the base URL. The individual switches stay for older CLIs.
+pub const QUIET_ENV: [&str; 9] = [
+    blazar_runtime::cli_runtime::NONESSENTIAL_OFF,
     "DISABLE_AUTOUPDATER",
     "DISABLE_UPDATES",
     "DISABLE_TELEMETRY",

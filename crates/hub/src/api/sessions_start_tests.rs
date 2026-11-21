@@ -2573,4 +2573,8 @@ async fn a_loopback_endpoint_skips_the_workspace_proxy_but_keeps_it_for_everythi
     }
     assert!(cmd.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:7890"));
     assert!(cmd.contains("DISABLE_TELEMETRY=1") && cmd.contains("DISABLE_AUTOUPDATER=1"));
+    // Nothing goes to Anthropic outside the base URL: no bootstrap or other
+    // background calls, and no WebFetch domain check.
+    assert!(cmd.contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"));
+    assert!(cmd.contains(r#"{"skipWebFetchPreflight":true}"#), "{cmd}");
 }
