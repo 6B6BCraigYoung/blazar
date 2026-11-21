@@ -189,13 +189,6 @@ pub(super) fn AccountRow(
     let tok = a.kind == "token";
     let ep = a.kind == "endpoint";
     let pending = a.registration_needed();
-    let route = a.claude_ama().map(|node| {
-        if a.native_claude() {
-            format!("原生 CLI · {node}")
-        } else {
-            format!("签发环境 · {node}")
-        }
-    });
     let title = [
         a.email.clone().unwrap_or_else(|| {
             if a.builtin {
@@ -462,7 +455,6 @@ pub(super) fn AccountRow(
             </span>
             <span class="acc-state">
                 {status(&a)}
-                {route.map(|text| view! { <span class="muted small">{text}</span> })}
                 {pending.map(|hint| view! {
                     <span class="muted small">{hint}</span>
                     <button type="button" class="btn small" aria-haspopup="dialog"

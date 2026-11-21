@@ -117,7 +117,9 @@ async function intercept(route) {
         await dlg.getByText(/保存失败/).waitFor();
         assert.equal(await email.inputValue(), 'partial@example.test');
         await button('保存登记', dlg).click();
-        await page.getByText('原生 CLI · ama-1', {exact: true}).waitFor();
+        await page.locator('.acc-row').filter({hasText: 'Partial fixture'}).getByText('已登记', {exact: true}).waitFor();
+        // The status column says whether the account is usable; which AMA it runs on is not repeated there.
+        assert.equal(await page.getByText(/^(原生 CLI|签发环境) · ama-\d$/).count(), 0);
         await open('/w/fixture-ws');
         const picker = page.getByRole('button', {name: 'Agent and runtime'});
         await picker.click();
@@ -130,7 +132,8 @@ async function intercept(route) {
         await dir.fill('/srv/fixture/old');
         await email.fill('old@example.test');
         await button('保存登记', dlg).click();
-        await page.getByText('原生 CLI · ama-0', {exact: true}).waitFor();
+        await page.locator('.acc-row').filter({hasText: 'Old fixture'}).getByText('原生 CLI 登录邮箱 · old@example.test', {exact: true}).waitFor();
+        assert.equal(await page.getByText(/^(原生 CLI|签发环境) · ama-\d$/).count(), 0);
         // This imported record previously reported logged_out. Registering its existing
         // AMA identity must still leave recovery as a separate, explicit decision.
         await button('恢复使用…').click();
@@ -185,7 +188,8 @@ async function intercept(route) {
         await dir.fill('/srv/fixture/new');
         await email.fill('new@example.test');
         await button('保存登记', dlg).click();
-        await row.getByText('原生 CLI · ama-1', {exact: true}).waitFor();
+        await row.getByText('已登记', {exact: true}).waitFor();
+        assert.equal(await row.getByText(/^(原生 CLI|签发环境) · ama-\d$/).count(), 0);
         assert.equal(writes.filter(w => w.endpoint === '/api/accounts' && w.method === 'POST').length, 0);
         assert.equal(writes.filter(w => /\/login|\/token$|\/prompt$|\/install$|\/native-recovery$/.test(w.endpoint)).length, 0);
         assert.deepEqual(writes.filter(w => w.method === 'PUT' && w.endpoint !== '/api/accounts/mode').map(w => w.endpoint),
