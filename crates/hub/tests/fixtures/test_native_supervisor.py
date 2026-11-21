@@ -184,6 +184,21 @@ class NativeSupervisor(unittest.TestCase):
                 self.assertFalse((self.config / "model-received-input").exists())
                 path.unlink()
 
+    def test_the_cli_model_list_is_passed_on_as_is_before_its_output(self):
+        models = [{"value": "default", "displayName": "Default (recommended)", "description": "Opus 5.5"},
+                  {"value": "sonnet", "displayName": "Sonnet", "description": "Sonnet 5.5"},
+                  {"displayName": "no value"}, "junk"]
+        path = self.config / "override-initialize"
+        path.write_text(json.dumps({"account": {"apiProvider": "firstParty"}, "models": models}))
+        self.addCleanup(lambda: path.exists() and path.unlink())
+        proc = self.launch()
+        self.assertEqual(self.read(proc), {"ready": True})
+        self.assertEqual(self.read(proc), {"type": "blazar_models", "models": models[:2]})
+        self.send(proc, {"check": "after"})
+        self.assertEqual(self.read(proc), {"echo": {"check": "after"}})
+        self.send(proc, {"finish": True})
+        self.assertEqual(proc.wait(timeout=4), 0)
+
     def test_resume_session_lock_safe_settings_and_scoped_cwd(self):
         self.write_status(dict(self.status, email=None, authMethod="oauth_token"))
         first = self.launch()

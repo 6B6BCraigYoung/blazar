@@ -80,6 +80,11 @@ pub async fn list(State(st): State<Shared>) -> Response {
         v["running"] = json!(running.get(&a.id).copied().unwrap_or(0));
         v["last_used_at"] = json!(last.get(&a.id));
         v["last_ok_at"] = json!(last_ok.get(&a.id));
+        if a.provider == "claude"
+            && let Some(models) = super::quota::cli_models(&st, &a.id).await
+        {
+            v["cli_models"] = models;
+        }
         if a.kind == "endpoint" {
             v["balance"] = json!(super::endpoint::balance_of(&st, &a.id).await);
             v["route"] = json!(super::quota::route_of(&st, &a).await);

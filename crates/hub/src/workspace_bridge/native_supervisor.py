@@ -298,9 +298,11 @@ def verify_model(process, servers, denied, check):
                     and isinstance(reply.get("response"), dict), "Claude rejected initialization")
             return reply["response"]
 
-    account = response("initialize").get("account", {})
+    init = response("initialize")
+    account = init.get("account", {})
     require(isinstance(account, dict) and account.get("apiProvider", "firstParty") == "firstParty",
             "Invalid remote Claude provider")
+    models = models_frame(init.get("models"))
     while True:
         active = response("mcp_status").get("mcpServers")
         require(isinstance(active, list), "Claude did not report its tool servers")
@@ -331,7 +333,21 @@ def verify_model(process, servers, denied, check):
                     and isinstance(t.get("name"), str) and t["name"].removeprefix("mcp__blazar__") in allowed
                     for t in tools), "Claude reported unexpected workspace tools")
         break
-    return bytes(early + pending)
+    return models + bytes(early + pending)
+
+
+MAX_MODELS = 64
+
+
+def models_frame(models):
+    """The CLI's own model list, passed on as-is ahead of its output, so the
+    hub can show what this account's CLI offers without asking anywhere else."""
+    if not isinstance(models, list):
+        return b""
+    kept = [m for m in models[:MAX_MODELS] if isinstance(m, dict) and isinstance(m.get("value"), str)]
+    if not kept:
+        return b""
+    return json.dumps({"type": "blazar_models", "models": kept}, ensure_ascii=False).encode() + b"\n"
 
 
 def send_output(source, parent, first):

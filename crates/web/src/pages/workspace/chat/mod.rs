@@ -2,6 +2,7 @@ mod composer;
 mod dock;
 mod log;
 mod offline;
+pub mod model_source;
 pub mod queue_notes;
 mod shell_block;
 pub mod state;

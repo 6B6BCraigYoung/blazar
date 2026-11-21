@@ -177,6 +177,10 @@ async fn refresh_from_peer(
     let windows = peer_windows(remote);
     let route = peer_route(&src.node, remote);
     let _ = crate::office::kv_put(st, &route_key(&a.id), &json!(route)).await;
+    // The peer's CLI-reported model list rides along; no other request is made.
+    if remote["cli_models"]["models"].as_array().is_some_and(|m| !m.is_empty()) {
+        let _ = crate::office::kv_put(st, &cli_models_key(&a.id), &remote["cli_models"]).await;
+    }
     let mut tx = st.db.pool().begin().await.map_err(|e| e.to_string())?;
     sqlx::query("DELETE FROM rate_limit_snapshots WHERE account_id = ?1")
         .bind(&a.id)
@@ -200,6 +204,44 @@ async fn refresh_from_peer(
     tx.commit().await.map_err(|e| e.to_string())?;
     st.emit(ServerEvent::AccountsChanged);
     Ok(())
+}
+
+fn cli_models_key(account: &str) -> String {
+    format!("accounts.cli_models.{account}")
+}
+
+/// The model list this account's CLI reported about itself, as-is, with when
+/// it was seen. On the hub that runs the account's native sessions it comes
+/// from the supervisor's first frame; elsewhere it is copied from that hub.
+pub async fn cli_models(st: &Shared, account: &str) -> Option<Value> {
+    let v = crate::office::kv_get(st, &cli_models_key(account)).await;
+    v["models"].as_array().is_some_and(|m| !m.is_empty()).then_some(v)
+}
+
+/// Keep the list a native session's CLI reported at startup. Only a session on
+/// a subscription account bound to its AMA can report one: the frame is written
+/// by the AMA supervisor, never by the model.
+pub async fn note_cli_models(st: &Shared, sid: blazar_core_types::SessionId, models: &Value) {
+    let Some(list) = models.as_array().filter(|m| !m.is_empty()) else {
+        return;
+    };
+    let account: Option<String> = sqlx::query_scalar(
+        "SELECT a.id FROM sessions s JOIN accounts a ON a.id = s.account_id
+         WHERE s.id = ?1 AND a.provider = 'claude' AND a.auth_mode = 'token'
+           AND s.claude_execution_node IS NOT NULL",
+    )
+    .bind(sid.to_string())
+    .fetch_optional(st.db.pool())
+    .await
+    .ok()
+    .flatten();
+    let Some(account) = account else {
+        return;
+    };
+    let value = json!({ "models": list, "observed_at": Utc::now().to_rfc3339() });
+    if crate::office::kv_put(st, &cli_models_key(&account), &value).await.is_ok() {
+        st.emit(ServerEvent::AccountsChanged);
+    }
 }
 
 fn route_key(account: &str) -> String {
@@ -430,6 +472,52 @@ pub fn parse_oauth_usage(v: &Value) -> Quota {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn state() -> (tempfile::TempDir, Shared) {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::AppState::with_services(
+            blazar_db::Db::open_in_memory().await.unwrap(),
+            "local".into(),
+            None,
+            crate::mesh::MeshCtx::new(None, tmp.path().join("mesh")),
+            crate::services::Services::Isolated,
+        );
+        (tmp, st)
+    }
+
+    async fn session_on(st: &Shared, account: &str, auth: &str, execution_node: Option<&str>) -> blazar_core_types::SessionId {
+        let db = st.db.pool();
+        sqlx::query("INSERT OR IGNORE INTO nodes (id, name, transport, created_at) VALUES ('n','local','local','0')")
+            .execute(db).await.unwrap();
+        let ws = uuid::Uuid::now_v7().to_string();
+        sqlx::query("INSERT INTO workspaces (id, node_id, name, path, created_at) VALUES (?1,'n','w',?2,'0')")
+            .bind(&ws).bind(format!("/w/{ws}")).execute(db).await.unwrap();
+        sqlx::query("INSERT OR IGNORE INTO accounts (id, provider, display_name, auth_mode, status, created_at) VALUES (?1,'claude','x',?2,'ok','0')")
+            .bind(account).bind(auth).execute(db).await.unwrap();
+        let sid = blazar_core_types::SessionId(uuid::Uuid::now_v7());
+        sqlx::query("INSERT INTO sessions (id, workspace_id, runtime_kind, account_id, claude_execution_node, created_at) VALUES (?1,?2,'claude',?3,?4,'0')")
+            .bind(sid.to_string()).bind(&ws).bind(account).bind(execution_node).execute(db).await.unwrap();
+        sid
+    }
+
+    #[tokio::test]
+    async fn only_a_native_session_on_its_ama_reports_the_cli_model_list() {
+        let (_tmp, st) = state().await;
+        let models = json!([{"value": "opus", "displayName": "Opus", "description": "Opus 5.5"}]);
+        let foreign = session_on(&st, "ep", "endpoint", None).await;
+        note_cli_models(&st, foreign, &models).await;
+        assert!(cli_models(&st, "ep").await.is_none(), "an endpoint session has no supervisor");
+        let unbound = session_on(&st, "sub", "token", None).await;
+        note_cli_models(&st, unbound, &models).await;
+        assert!(cli_models(&st, "sub").await.is_none());
+        let native = session_on(&st, "sub", "token", Some("ama-1")).await;
+        note_cli_models(&st, native, &json!([])).await;
+        assert!(cli_models(&st, "sub").await.is_none(), "an empty list is not kept");
+        note_cli_models(&st, native, &models).await;
+        let kept = cli_models(&st, "sub").await.unwrap();
+        assert_eq!(kept["models"], models, "kept as the CLI said it");
+        assert!(kept["observed_at"].is_string());
+    }
 
     #[test]
     fn peer_routes_name_the_hop_and_the_ama() {

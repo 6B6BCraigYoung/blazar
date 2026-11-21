@@ -377,3 +377,37 @@ async fn an_endpoint_account_is_never_picked_by_auto_balance() {
     assert!(remote.token_file.is_none() && remote.env.is_none());
     assert!(remote.endpoint.is_some());
 }
+
+#[test]
+fn an_endpoint_prefers_the_list_its_ama_cli_reported() {
+    let e = crate::accounts::Endpoint {
+        base_url: "http://127.0.0.1:7890".into(),
+        models: vec!["claude-sonnet-5-5".into()],
+        default_model: "claude-sonnet-5-5".into(),
+        small_model: None,
+        preset: None,
+        images: true,
+        direct: true,
+        quota: None,
+    };
+    let configured = endpoint_answer("local", Some("ep".into()), &e, None);
+    assert_eq!(configured["source"], "endpoint");
+    assert_eq!(configured["models"][0]["desc"], "账号默认模型 · 由账号配置提供");
+
+    let cli = json!({"observed_at": "2026-11-21T04:00:00Z", "models": [
+        {"value": "default", "displayName": "Default (recommended)", "description": "Opus 5.5"},
+        {"value": "sonnet", "displayName": "Sonnet", "description": "Sonnet 5.5", "supportedEffortLevels": ["low", "high"]},
+        {"value": "  ", "displayName": "blank"},
+        {"displayName": "no value"},
+    ]});
+    let reported = endpoint_answer("local", Some("ep".into()), &e, Some(&cli));
+    assert_eq!(reported["source"], "ama_cli");
+    assert_eq!(reported["observed_at"], "2026-11-21T04:00:00Z");
+    let rows = reported["models"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], json!({"id": "default", "label": "Default (recommended)", "desc": "Opus 5.5", "efforts": []}));
+    assert_eq!(rows[1]["efforts"], json!(["low", "high"]));
+
+    let empty = json!({"models": []});
+    assert_eq!(endpoint_answer("local", None, &e, Some(&empty))["source"], "endpoint");
+}

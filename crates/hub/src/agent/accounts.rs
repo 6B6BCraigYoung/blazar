@@ -37,7 +37,7 @@ pub use probe::{
     FRESH_HOURS, Probe, check_on_start, fresh, parse_claude_status, parse_codex_status, probe,
 };
 pub use quota::{
-    Quota, note_quota_headers, parse_codex_rate_limits, parse_oauth_usage, parse_quota_headers,
+    Quota, cli_models, note_cli_models, note_quota_headers, parse_codex_rate_limits, parse_oauth_usage, parse_quota_headers,
     quota, quota_all,
 };
 pub use selection::{

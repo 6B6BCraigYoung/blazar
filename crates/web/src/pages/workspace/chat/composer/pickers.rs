@@ -381,8 +381,8 @@ pub(super) fn mode_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView 
 fn model_source(chat: Chat) -> Option<String> {
     let rt = chat.runtime();
     let list = chat.model_list(&rt)?;
-    if list.endpoint.is_some() {
-        return Some(" · 由账号配置提供".to_owned());
+    if let Some(note) = super::super::model_source::note(list.source.as_deref(), list.endpoint.is_some()) {
+        return Some(note.to_owned());
     }
     if list.source.as_deref() == Some("builtin") {
         return list

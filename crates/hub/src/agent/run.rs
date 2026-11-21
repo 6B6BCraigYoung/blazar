@@ -773,6 +773,12 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
     if t.contains(r#""type":"blazar_exit""#) {
         return Line::Exit;
     }
+    if t.starts_with(r#"{"type":"blazar_models""#) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+            crate::accounts::note_cli_models(&ctx.st, ctx.sid, &v["models"]).await;
+        }
+        return Line::Done;
+    }
 
     if t.starts_with('{') && serde_json::from_str::<serde_json::Value>(t).is_err() {
         let n = match p.partial_at {

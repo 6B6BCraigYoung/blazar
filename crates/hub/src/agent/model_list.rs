@@ -314,7 +314,23 @@ pub fn endpoint_answer(
     node: &str,
     account: Option<String>,
     e: &crate::accounts::Endpoint,
+    cli: Option<&Value>,
 ) -> Value {
+    // What the account's own CLI reported on its AMA, shown as it said it;
+    // without that, the models written in the account's configuration.
+    if let Some(rows) = cli.map(cli_rows).filter(|r| !r.is_empty()) {
+        return json!({
+            "runtime": "claude",
+            "source": "ama_cli",
+            "node": node,
+            "account": account,
+            "endpoint": e.host(),
+            "models": rows,
+            "observed_at": cli.and_then(|c| c["observed_at"].as_str()),
+            "stale": false,
+            "error": null,
+        });
+    }
     json!({
         "runtime": "claude",
         "source": "endpoint",
@@ -325,6 +341,28 @@ pub fn endpoint_answer(
         "stale": false,
         "error": null,
     })
+}
+
+/// Picker rows from a CLI-reported list: `value` is what the CLI accepts as
+/// `--model`, the rest is its own wording.
+#[must_use]
+pub fn cli_rows(cli: &Value) -> Vec<Value> {
+    cli["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["value"].as_str()?.trim();
+            (!id.is_empty()).then(|| {
+                json!({
+                    "id": id,
+                    "label": m["displayName"].as_str().unwrap_or(id),
+                    "desc": m["description"].as_str().unwrap_or_default(),
+                    "efforts": m["supportedEffortLevels"].as_array().cloned().unwrap_or_default(),
+                })
+            })
+        })
+        .collect()
 }
 
 fn failed(node: &str, account: Option<String>, error: &str) -> Value {
@@ -366,7 +404,8 @@ pub async fn claude_for(
         Err(message) => return failed(run_node, None, &message),
     };
     if let Some(endpoint) = &selected.endpoint {
-        return endpoint_answer(run_node, Some(selected.id), endpoint);
+        let cli = crate::accounts::cli_models(st, &selected.id).await;
+        return endpoint_answer(run_node, Some(selected.id), endpoint, cli.as_ref());
     }
     // Opening the model picker also sets refresh=true. Listing model aliases
     // must never issue a grant, open an SSH tunnel or start a subscription CLI.
