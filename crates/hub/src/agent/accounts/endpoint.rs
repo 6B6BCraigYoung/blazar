@@ -29,6 +29,25 @@ const MAX_MODELS: usize = 24;
 
 const MAIN_ALIASES: [&str; 3] = ["FABLE", "OPUS", "SONNET"];
 
+/// The CLI's own background traffic, switched off one by one: update checks,
+/// telemetry, error reports, feedback prompts and the official plugin
+/// marketplace. With them off, an endpoint session's CLI only talks to its
+/// base URL. CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC would cover more, but it
+/// also switches off the Auto permission mode's safety check, after which every
+/// command and network request is refused, so it is not set. Feature-flag
+/// fetching (DISABLE_GROWTHBOOK / CLAUDE_CODE_DISABLE_FEATURE_FLAGS) stays on
+/// for the same reason. Names checked against Claude Code 2.1.323.
+pub const QUIET_ENV: [&str; 8] = [
+    "DISABLE_AUTOUPDATER",
+    "DISABLE_UPDATES",
+    "DISABLE_TELEMETRY",
+    "DISABLE_ERROR_REPORTING",
+    "DISABLE_BUG_COMMAND",
+    "DISABLE_FEEDBACK_COMMAND",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+    "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub base_url: String,
@@ -331,6 +350,7 @@ pub fn run_env(e: &Endpoint, model: &str) -> Vec<(String, String)> {
             .iter()
             .map(|f| (format!("ANTHROPIC_DEFAULT_{f}_MODEL"), model.to_owned())),
     );
+    out.extend(QUIET_ENV.iter().map(|k| ((*k).to_owned(), "1".to_owned())));
     out
 }
 

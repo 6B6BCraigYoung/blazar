@@ -172,6 +172,15 @@ fn a_run_points_every_alias_at_the_endpoint_and_drops_other_credentials() {
         !env.contains_key("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
         "这个开关会关掉 Auto 模式的安全检查，命令和联网全被拒"
     );
+    for k in [
+        "DISABLE_AUTOUPDATER",
+        "DISABLE_TELEMETRY",
+        "DISABLE_ERROR_REPORTING",
+        "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
+    ] {
+        assert_eq!(env.get(k).map(String::as_str), Some("1"), "{k}: 端点会话的 CLI 只该访问 base_url");
+    }
+    assert!(!env.contains_key("DISABLE_GROWTHBOOK"), "功能开关可能控制 Auto 模式的分类器");
     assert_eq!(env["KEEP"], "1");
     assert!(
         !env.contains_key("ANTHROPIC_AUTH_TOKEN"),
