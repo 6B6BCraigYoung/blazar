@@ -628,6 +628,7 @@ fn card_view(
     let href = format!("/w/{}", subject.id);
     let title = fmt::ws_title(&row.ws.name, &row.ws.node);
     let child_title = row.child.as_ref().map(|c| fmt::ws_title(&c.name, &c.node));
+    let kids = kid_links(app, &row.active);
     let tone = match Failure::of_workspace(&subject).filter(|_| row.state == "errored") {
         Some(f) => f.tone(),
         None => crate::vocab::state(&row.state).1,
@@ -728,8 +729,47 @@ fn card_view(
                 </span>
                 {trailing}
             </span>
+            {kids}
         </a>
     }
+}
+
+/// The workspaces running or waiting further down, each its own link. The card
+/// is itself a link to the parent, so these are buttons that navigate and keep
+/// the click from reaching the card.
+fn kid_links(app: AppData, active: &[blazar_core_types::api::WorkspaceView]) -> Option<AnyView> {
+    if active.is_empty() {
+        return None;
+    }
+    let navigate = StoredValue::new_local(leptos_router::hooks::use_navigate());
+    let chips = active
+        .iter()
+        .map(|c| {
+            let href = format!("/w/{}", c.id);
+            let name = fmt::ws_title(&c.name, &c.node);
+            let state = app.shown_activity(c);
+            let tone = crate::vocab::state(&state).1.key();
+            let label = format!("{name}：{}", crate::vocab::state(&state).0);
+            view! {
+                <button
+                    type="button"
+                    class="home-kid"
+                    data-tone=tone
+                    title=label.clone()
+                    aria-label=format!("打开子工作区 {label}")
+                    on:click=move |e: ev::MouseEvent| {
+                        e.prevent_default();
+                        e.stop_propagation();
+                        navigate.with_value(|go| go(&href, Default::default()));
+                    }
+                >
+                    <span class="dot" data-tone=tone aria-hidden="true"></span>
+                    {name}
+                </button>
+            }
+        })
+        .collect_view();
+    Some(view! { <span class="home-kids">{chips}</span> }.into_any())
 }
 
 fn failure_menu(app: AppData, row: &Row) -> Vec<Vec<RowAction>> {

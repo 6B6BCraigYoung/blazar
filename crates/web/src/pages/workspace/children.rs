@@ -239,6 +239,11 @@ pub fn ChildrenPanel(id: String) -> impl IntoView {
     let open = use_context::<ChildrenOpen>().map_or_else(|| children_open(&id), |c| c.0);
     let wid = StoredValue::new(id);
     let kids = Memo::new(move |_| app.children_of(&wid.get_value()));
+    // Active children (or children with active work below) lead, highlighted.
+    let ordered = Memo::new(move |_| {
+        let all = app.workspaces();
+        crate::home_rows::hot_first(kids.get(), &all, &|w| app.shown_activity(w))
+    });
     let look = RwSignal::new(if storage::load_raw(LOOK_KEY).as_deref() == Some("graph") {
         Look::Graph
     } else {
@@ -290,8 +295,10 @@ pub fn ChildrenPanel(id: String) -> impl IntoView {
                         view! {
                             <div class="fl-cards">
                                 <div class="fl-track">
-                                    <For each=move || kids.get() key=|w| w.id.clone() let:w>
-                                        {card(app, w.id)}
+                                    <For each=move || ordered.get() key=|(w, hot)| (w.id.clone(), *hot) let:item>
+                                        <div class="fl-slot" data-hot=item.1.to_string()>
+                                            {card(app, item.0.id)}
+                                        </div>
                                     </For>
                                 </div>
                             </div>
@@ -301,6 +308,43 @@ pub fn ChildrenPanel(id: String) -> impl IntoView {
                     Look::Graph => graph(app, wid.get_value(), kids).into_any(),
                 }}
             </section>
+        </Show>
+    }
+}
+
+/// A bar at the top of a workspace naming the workspaces below it (any depth)
+/// that run or wait on you, so they are not hidden behind this workspace's own,
+/// possibly long-finished, conversation. Each entry opens that workspace.
+#[component]
+pub fn ActiveBelow(id: String) -> impl IntoView {
+    let app = use_app();
+    let wid = StoredValue::new(id);
+    let active = Memo::new(move |_| {
+        let all = app.workspaces();
+        all.iter()
+            .find(|w| w.id == wid.get_value())
+            .map(|me| crate::home_rows::active_descendants(me, &all, &|w| app.shown_activity(w)))
+            .unwrap_or_default()
+    });
+    view! {
+        <Show when=move || active.with(|a| !a.is_empty())>
+            <nav class="fl-active" aria-label="下面正在进行的工作区">
+                <b>"正在进行"</b>
+                <For each=move || active.get() key=|w| (w.id.clone(), w.activity.clone()) let:w>
+                    {
+                        let state = app.shown_activity(&w);
+                        let (label, tone) = crate::vocab::state(&state);
+                        let name = fmt::ws_title(&w.name, &w.node);
+                        view! {
+                            <a class="fl-active-item" href=format!("/w/{}", w.id) data-tone=tone.key()>
+                                <span class="dot" data-tone=tone.key() aria-hidden="true"></span>
+                                <span class="nm">{name}</span>
+                                <span class="muted small">{label}</span>
+                            </a>
+                        }
+                    }
+                </For>
+            </nav>
         </Show>
     }
 }

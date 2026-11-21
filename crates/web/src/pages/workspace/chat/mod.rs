@@ -151,6 +151,7 @@ pub fn ChatPane(
     let blank = Memo::new(move |_| log::blank(chat));
     view! {
         <div class="chat-body" data-blank=move || blank.get().to_string()>
+            <super::children::ActiveBelow id=chat.ws_id() />
             <super::children::ChildrenPanel id=chat.ws_id() />
             <Log chat tick log_h />
             <Composer chat tree_files log_h />

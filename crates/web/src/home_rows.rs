@@ -53,8 +53,13 @@ pub struct Row {
     pub ws: WorkspaceView,
     pub group: Group,
     pub state: String,
+    /// A workspace below that waits on you: the card acts on it directly
+    /// (approve, answer). `None` when the card stands for `ws` itself.
     pub child: Option<WorkspaceView>,
     pub urgency: u8,
+    /// Workspaces below `ws` (any depth) that are running or wait on you,
+    /// most pressing first. The card lists them as separate links.
+    pub active: Vec<WorkspaceView>,
 }
 
 impl Row {
@@ -104,6 +109,64 @@ pub fn family_needs_you(
     false
 }
 
+/// Workspaces below `w`, at any depth, that are running or wait on you, most
+/// pressing first (approval, question, failure, then running), newest first
+/// within each. Cycle-safe.
+#[must_use]
+pub fn active_descendants(
+    w: &WorkspaceView,
+    all: &[WorkspaceView],
+    shown: &impl Fn(&WorkspaceView) -> String,
+) -> Vec<WorkspaceView> {
+    let mut seen = vec![w.id.as_str()];
+    let mut queue = vec![w];
+    let mut found: Vec<(u8, &WorkspaceView)> = Vec::new();
+    while let Some(x) = queue.pop() {
+        for c in all.iter().filter(|c| c.parent.as_deref() == Some(x.id.as_str())) {
+            if seen.contains(&c.id.as_str()) {
+                continue;
+            }
+            seen.push(&c.id);
+            queue.push(c);
+            let state = shown(c);
+            if let Some(u) = needs(&state) {
+                found.push((u, c));
+            } else if running(&state) || running(&c.activity) {
+                found.push((3, c));
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| last_active(b.1).cmp(last_active(a.1)))
+    });
+    found.into_iter().map(|(_, c)| c.clone()).collect()
+}
+
+/// Child workspaces in display order: those that are active (themselves or
+/// through someone below them) first, in `active` order, then the rest as given.
+#[must_use]
+pub fn hot_first(
+    kids: Vec<WorkspaceView>,
+    all: &[WorkspaceView],
+    shown: &impl Fn(&WorkspaceView) -> String,
+) -> Vec<(WorkspaceView, bool)> {
+    let rank = |k: &WorkspaceView| -> Option<usize> {
+        let state = shown(k);
+        if needs(&state).is_some() || running(&state) || running(&k.activity) {
+            return Some(0);
+        }
+        (!active_descendants(k, all, shown).is_empty()).then_some(1)
+    };
+    let mut ranked: Vec<(Option<usize>, usize, WorkspaceView)> = kids
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| (rank(&k), i, k))
+        .collect();
+    ranked.sort_by_key(|(r, i, _)| (r.unwrap_or(usize::MAX), *i));
+    ranked.into_iter().map(|(r, _, k)| (k, r.is_some())).collect()
+}
+
 #[must_use]
 pub fn card_line(w: &WorkspaceView, state: &str, root: &str) -> StepText {
     if state == "asking"
@@ -131,6 +194,7 @@ fn classify(
     shown: &impl Fn(&WorkspaceView) -> String,
 ) -> Row {
     let state = shown(&w);
+    let active = active_descendants(&w, all, shown);
     let kids: Vec<&WorkspaceView> = all
         .iter()
         .filter(|c| c.parent.as_deref() == Some(w.id.as_str()))
@@ -144,9 +208,10 @@ fn classify(
             state,
             child: None,
             urgency: 0,
+            active,
         };
     }
-    let busy = running(&state) || kids.iter().any(|c| running(&c.activity));
+    let busy = running(&state) || active.iter().any(|c| running(&c.activity));
     let mut attention: Vec<(u8, &WorkspaceView, String)> = kids
         .iter()
         .filter_map(|c| {
@@ -165,6 +230,7 @@ fn classify(
             state: s,
             child: Some(c.clone()),
             urgency: u8::from(busy),
+            active,
         };
     }
     if running(&state) {
@@ -174,15 +240,19 @@ fn classify(
             state,
             child: None,
             urgency: 0,
+            active,
         };
     }
-    if let Some(c) = kids.iter().find(|c| running(&c.activity)) {
+    // Work running further down: the card stays the parent's (its name, its
+    // own summary, a click opens it) and lists what runs below as links.
+    if active.iter().any(|c| running(&c.activity)) {
         return Row {
             ws: w,
             group: Group::Running,
             state: "running".into(),
-            child: Some((*c).clone()),
+            child: None,
             urgency: 1,
+            active,
         };
     }
     Row {
@@ -191,6 +261,7 @@ fn classify(
         state,
         child: None,
         urgency: 0,
+        active,
     }
 }
 
@@ -625,8 +696,56 @@ mod tests {
         ];
         let rows = group_rows(vec![all[0].clone()], &all, shown);
         assert_eq!(rows[0].group, Group::Running);
-        assert_eq!(rows[0].child.as_ref().map(|c| c.id.as_str()), Some("kid"));
-        assert_eq!(rows[0].subject().id, "kid");
+        // The card stays the parent's; what runs below is listed on it.
+        assert!(rows[0].child.is_none());
+        assert_eq!(rows[0].subject().id, "parent");
+        assert_eq!(
+            rows[0].active.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["kid"]
+        );
+    }
+
+    #[test]
+    fn active_children_come_first_on_the_workspace_page() {
+        let all = vec![
+            ws("cad", "idle", None, None),
+            ws("old", "completed", None, Some("cad")),
+            ws("calm", "idle", None, Some("cad")),
+            ws("mid", "idle", None, Some("cad")),
+            ws("deep", "running", None, Some("mid")),
+            ws("l5", "running", None, Some("cad")),
+        ];
+        let kids: Vec<WorkspaceView> = all[1..].iter().filter(|w| w.parent.as_deref() == Some("cad")).cloned().collect();
+        let order = hot_first(kids, &all, &shown);
+        assert_eq!(
+            order.iter().map(|(w, hot)| (w.id.as_str(), *hot)).collect::<Vec<_>>(),
+            [("l5", true), ("mid", true), ("old", false), ("calm", false)],
+            "running itself, then active below, then the rest in their usual order"
+        );
+    }
+
+    #[test]
+    fn every_active_descendant_is_listed_most_pressing_first() {
+        let all = vec![
+            ws("cad", "idle", Some("2026-11-16T00:00:00+00:00"), None),
+            ws("l5", "running", Some("2026-11-21T03:00:00+00:00"), Some("cad")),
+            ws("cad-kid", "running", Some("2026-11-21T04:00:00+00:00"), Some("cad")),
+            ws("deep", "errored", Some("2026-11-21T02:00:00+00:00"), Some("l5")),
+            ws("quiet", "completed", Some("2026-11-21T05:00:00+00:00"), Some("cad")),
+            ws("loop-a", "running", None, Some("loop-b")),
+            ws("loop-b", "running", None, Some("loop-a")),
+        ];
+        let active = active_descendants(&all[0], &all, &shown);
+        assert_eq!(
+            active.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["deep", "cad-kid", "l5"],
+            "a failure two levels down first, then running ones newest first; idle ones left out"
+        );
+        let rows = group_rows(vec![all[0].clone()], &all, shown);
+        assert_eq!(rows[0].group, Group::Running);
+        assert_eq!(rows[0].ws.id, "cad");
+        assert_eq!(rows[0].active.len(), 3);
+        assert!(active_descendants(&all[5], &all, &shown).iter().all(|c| c.id == "loop-b"));
     }
 
     #[test]
