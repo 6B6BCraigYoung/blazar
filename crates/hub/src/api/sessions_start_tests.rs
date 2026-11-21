@@ -2483,10 +2483,11 @@ async fn a_message_reaches_a_session_whose_turn_is_over_and_only_has_background_
         .unwrap_or_else(|e| panic!("{}", e.message()));
     assert_eq!(r["interjected"], true, "{r}");
     assert_eq!(r["session_id"], sid.to_string());
-    let inputs = fake.inputs.lock().unwrap();
-    let (script, payload) = inputs.last().expect("message not written");
-    assert!(script.contains(&sid.to_string()) && payload.contains("are you there?"));
-    drop(inputs);
+    {
+        let inputs = fake.inputs.lock().unwrap();
+        let (script, payload) = inputs.last().expect("message not written");
+        assert!(script.contains(&sid.to_string()) && payload.contains("are you there?"));
+    }
     assert!(live.state.lock().await.finished_at.is_none());
 }
 

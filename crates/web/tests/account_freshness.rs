@@ -2,7 +2,7 @@
 mod freshness;
 
 use chrono::{DateTime, Utc};
-use freshness::{recent_ok, short_ago, window_expired, window_secs};
+use freshness::{now_from_ms, recent_ok, short_ago, window_expired, window_secs};
 
 fn t(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -61,4 +61,9 @@ fn only_a_recent_success_vouches_for_an_account() {
     assert_eq!(recent_ok(Some("not a time"), now), None);
     assert_eq!(short_ago(30), "刚刚");
     assert_eq!(short_ago(540), "9 分钟前");
+}
+
+#[test]
+fn browser_clock_milliseconds_become_utc_times() {
+    assert_eq!(now_from_ms(1_795_165_849_000.0), t("2026-11-20T09:10:49Z"));
 }
