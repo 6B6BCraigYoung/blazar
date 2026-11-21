@@ -34,6 +34,10 @@ pub struct Thread {
     /// Background tasks still running after the turn is over.
     #[serde(default)]
     pub background: u32,
+    /// The turn is over but its input is closed: the process only waits for
+    /// background work, and queued messages go out after it exits.
+    #[serde(default)]
+    pub input_closed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -29,6 +29,23 @@ impl Chat {
         });
     }
 
+    /// End the background tasks that keep a finished conversation's process
+    /// alive after its input closed; the hub then sends what is queued for it.
+    pub fn end_background(self, sid: String) {
+        self.spawn(async move {
+            match api::send::<Value>(
+                "POST",
+                &format!("/api/sessions/{sid}/end-background"),
+                &json!({}),
+            )
+            .await
+            {
+                Ok(_) => toast("Background tasks ended; queued messages are being sent"),
+                Err(e) => toast_error_en("Couldn't end the background tasks", &e),
+            }
+        });
+    }
+
     pub fn live(self, body: Value, what: &'static str) {
         if !self.running.get_untracked() || self.fresh.get_untracked() {
             return;

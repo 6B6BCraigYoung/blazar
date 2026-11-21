@@ -71,6 +71,12 @@ pub struct PromptRequest {
     #[serde(default)]
     pub interject: bool,
 
+    /// A session whose input is already closed and which only lives on for
+    /// background tasks can't take this message; end it (and its background
+    /// tasks) first so the message goes out now through a resumed process.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end_background_tasks: bool,
+
     #[serde(default)]
     pub retry_thread: Option<String>,
 
@@ -284,6 +290,55 @@ async fn beside(
     Some(admission)
 }
 
+/// Why a message wasn't admitted, said the way every send path says it. A
+/// session whose input is already closed is named with its background tasks
+/// rather than as an ordinary running turn.
+async fn refused(
+    st: &Shared,
+    ws: WorkspaceId,
+    preferred: Option<SessionId>,
+    fallback: String,
+) -> serde_json::Value {
+    let mut running: Vec<SessionId> = crate::run::sessions_in(st, ws)
+        .await
+        .into_iter()
+        .map(|(sid, _)| sid)
+        .collect();
+    if let Some(p) = preferred {
+        running.retain(|s| *s == p);
+    }
+    for sid in running {
+        let gate = crate::run::gate(st, sid).await;
+        match gate {
+            crate::run::Gate::Closed { background } => {
+                return serde_json::json!({
+                    "admitted": false,
+                    "reason": gate.refusal().unwrap_or(fallback),
+                    "input_closed": true,
+                    "background_tasks": background,
+                    "running_session_id": sid.to_string(),
+                    "running_interactive": false,
+                    "hint": "Queue the message, or send it again with end_background_tasks to end those tasks and send it now",
+                });
+            }
+            crate::run::Gate::MidTurn => {
+                return serde_json::json!({
+                    "admitted": false,
+                    "reason": format!("A turn is in progress in session {sid}; interject to add the message to it, or queue it for after the turn"),
+                    "running_session_id": sid.to_string(),
+                    "running_interactive": true,
+                });
+            }
+            _ => {}
+        }
+    }
+    serde_json::json!({
+        "admitted": false,
+        "reason": fallback,
+        "hint": "Interrupt the running session first, or wait for it to finish",
+    })
+}
+
 async fn prompt_inner(
     st: Shared,
     id: String,
@@ -368,6 +423,15 @@ async fn prompt_inner(
     } else {
         None
     };
+    if req.end_background_tasks {
+        for (sid, _) in crate::run::sessions_in(&st, workspace_id).await {
+            if matches!(crate::run::gate(&st, sid).await, crate::run::Gate::Closed { .. }) {
+                crate::run::end_background(&st, sid)
+                    .await
+                    .map_err(ApiError::bad_request)?;
+            }
+        }
+    }
     let _admit = match st.admit(workspace_id).await {
         Ok(g) => g,
         Err(reason) if req.job_target_session.is_some() => {
@@ -381,7 +445,7 @@ async fn prompt_inner(
             guard
         }
         Err(reason) if replay_binding.is_some() || req.queued_location_grant.is_some() => {
-            return Ok(Json(serde_json::json!({"admitted":false,"reason":reason})));
+            return Ok(Json(refused(&st, workspace_id, None, reason).await));
         }
         Err(reason) => {
             // An implicit follow-up belongs to the most recent turn. An older
@@ -507,13 +571,10 @@ async fn prompt_inner(
             match beside {
                 Some(guard) => guard,
                 None => {
-                    return Ok(Json(serde_json::json!({
-                        "admitted": false,
-                        "reason": reason,
-                        "hint": "Interrupt the running session first, or wait for it to finish",
-                        "running_session_id": running_session.map(|(sid, _)| sid.to_string()),
-                        "running_interactive": steer_target.is_some(),
-                    })));
+                    let mut v = refused(&st, workspace_id, running_session.map(|(sid, _)| sid), reason).await;
+                    v["running_session_id"] = serde_json::json!(running_session.map(|(sid, _)| sid.to_string()));
+                    v["running_interactive"] = serde_json::json!(steer_target.is_some());
+                    return Ok(Json(v));
                 }
             }
         }

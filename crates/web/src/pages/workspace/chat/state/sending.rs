@@ -516,7 +516,11 @@ impl Chat {
                     match q {
                         Ok(q) => {
                             self.queue.set(q);
-                            toast("Queued. Sends after this turn.");
+                            toast(if r["input_closed"] == json!(true) {
+                                "Queued. Sends when its background tasks finish (or end them to send now)."
+                            } else {
+                                "Queued. Sends after this turn."
+                            });
                         }
                         Err(e) => toast_error_en("Couldn't queue, message kept", &e),
                     }

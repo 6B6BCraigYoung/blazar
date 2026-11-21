@@ -2578,3 +2578,276 @@ async fn a_loopback_endpoint_skips_the_workspace_proxy_but_keeps_it_for_everythi
     assert!(cmd.contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"));
     assert!(cmd.contains(r#"{"skipWebFetchPreflight":true}"#), "{cmd}");
 }
+
+/// CLI stream-json for a turn that leaves `sleep 120` running in the background.
+fn turn_leaving_background(task: &str, moved_later: bool) -> Vec<String> {
+    let mut lines = vec![
+        r#"{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"sleep 120","run_in_background":true}}]},"parent_tool_use_id":null}"#.to_owned(),
+    ];
+    if moved_later {
+        lines.push(format!(r#"{{"type":"system","subtype":"task_started","task_id":"{task}","is_backgrounded":false,"task_type":"local_bash","description":"sleep 120"}}"#));
+        lines.push(format!(r#"{{"type":"system","subtype":"task_updated","task_id":"{task}","patch":{{"is_backgrounded":true}}}}"#));
+    } else {
+        lines.push(format!(r#"{{"type":"system","subtype":"task_started","task_id":"{task}","is_backgrounded":true,"task_type":"local_bash","description":"sleep 120"}}"#));
+    }
+    lines.push(format!(r#"{{"type":"user","message":{{"role":"user","content":[{{"tool_use_id":"toolu_bg","type":"tool_result","content":"Command running in background with ID: {task}"}}]}},"parent_tool_use_id":null}}"#));
+    lines.push(r#"{"type":"assistant","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"started it"}]},"parent_tool_use_id":null}"#.to_owned());
+    lines.push(r#"{"type":"result","subtype":"success","is_error":false,"result":"started it"}"#.to_owned());
+    lines
+}
+
+async fn started_session(
+    st: &Shared,
+    ws: WorkspaceId,
+    fake: &Arc<FakeTransport>,
+) -> (SessionId, Arc<crate::run::Live>) {
+    let Json(first) = prompt_fake(st.clone(), ws, fake.clone(), "claude")
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    let sid = SessionId(first["session_id"].as_str().unwrap().parse().unwrap());
+    pin_running(st, sid).await;
+    let live = st.running.read().await[&sid].live.clone().unwrap();
+    // The CLI has taken the first prompt.
+    live.state.lock().await.pending_user = 0;
+    (sid, live)
+}
+
+fn eof_written(fake: &FakeTransport) -> bool {
+    fake.inputs.lock().unwrap().iter().any(|(_, p)| p.starts_with("EOF\t"))
+}
+
+async fn send(
+    st: &Shared,
+    ws: WorkspaceId,
+    fake: &Arc<FakeTransport>,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let req = serde_json::from_value(body).unwrap();
+    let t = fake.clone();
+    let Json(r) = prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    r
+}
+
+#[tokio::test]
+async fn a_turn_that_leaves_a_background_task_keeps_input_open_for_send_interject_and_queue() {
+    for moved_later in [false, true] {
+        let (_dir, st, ws, fake) = fixture().await;
+        let (sid, live) = started_session(&st, ws, &fake).await;
+        let lines = turn_leaving_background("bsleep", moved_later);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        crate::run::feed_for_test(&st, sid, fake.clone(), &lines).await;
+        assert!(!eof_written(&fake), "moved_later={moved_later}: input closed with a task still running");
+        assert_eq!(live.state.lock().await.bg.len(), 1, "moved_later={moved_later}");
+        assert_eq!(crate::run::gate(&st, sid).await, crate::run::Gate::Open);
+
+        let t0 = std::time::Instant::now();
+        let sent = send(&st, ws, &fake, serde_json::json!({"text":"first: send","agent":"claude","resume":true})).await;
+        assert_eq!(sent["interjected"], true, "{sent}");
+        let joined = send(&st, ws, &fake, serde_json::json!({"text":"second: interject","agent":"claude","interject":true})).await;
+        assert_eq!(joined["interjected"], true, "{joined}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "{:?}", t0.elapsed());
+
+        // Written into the same process, in the order they were sent.
+        let payloads: Vec<String> = fake
+            .inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(script, p)| {
+                assert!(script.contains(&sid.to_string()), "wrong process");
+                p.clone()
+            })
+            .collect();
+        let at = |needle: &str| payloads.iter().position(|p| p.contains(needle)).unwrap();
+        assert!(at("first: send") < at("second: interject"));
+        let shown: Vec<String> = sqlx::query_scalar(
+            "SELECT payload FROM events WHERE session_id=? AND payload LIKE '{\"type\":\"user_message\"%' ORDER BY seq",
+        )
+        .bind(sid.to_string())
+        .fetch_all(st.db.pool())
+        .await
+        .unwrap();
+        let pos = |needle: &str| shown.iter().position(|p| p.contains(needle)).unwrap();
+        assert!(pos("first: send") < pos("second: interject"), "{shown:?}");
+        assert_eq!(running_rows(&st).await, 1, "no second process");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_queued_message_goes_straight_into_a_session_that_only_has_background_tasks() {
+    let (dir, st, ws, fake) = fixture().await;
+    // Like the AMA endpoint accounts the stuck sessions ran on.
+    let home = dir.path().join("accounts/claude/ep");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(crate::accounts::KEY_FILE), "blz-fixture-stand-in").unwrap();
+    let endpoint = serde_json::json!({"base_url": "http://127.0.0.1:7890", "models": ["claude-opus-5-5"],
+        "default_model": "claude-opus-5-5", "direct": true});
+    sqlx::query(
+        "INSERT INTO accounts (id, provider, display_name, auth_mode, status, config_dir, created_at, endpoint)
+         VALUES ('ep', 'claude', 'Endpoint', 'endpoint', 'ok', ?1, '0', ?2)",
+    )
+    .bind(home.display().to_string())
+    .bind(endpoint.to_string())
+    .execute(st.db.pool())
+    .await
+    .unwrap();
+    let first = send(&st, ws, &fake, serde_json::json!({"text":"start","agent":"claude","account":"ep"})).await;
+    let sid = SessionId(first["session_id"].as_str().unwrap().parse().unwrap());
+    pin_running(&st, sid).await;
+    st.running.read().await[&sid].live.clone().unwrap().state.lock().await.pending_user = 0;
+    let lines = turn_leaving_background("bsleep", false);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    crate::run::feed_for_test(&st, sid, fake.clone(), &lines).await;
+    let thread = crate::run::thread_of(&st, sid).await.unwrap().0;
+    let t0 = std::time::Instant::now();
+    let resp = crate::chat::put(
+        State(st.clone()),
+        Path(ws.to_string()),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "thread_id": thread,
+                "request": {"text":"queued while background runs","agent":"claude","account":"ep","resume":true,"resume_session":thread}
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    assert!(status.is_success(), "{status} {}", String::from_utf8_lossy(&body));
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if fake.inputs.lock().unwrap().iter().any(|(_, p)| p.contains("queued while background runs")) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let rows: Vec<(String, Option<String>)> = futures::executor::block_on(
+            sqlx::query_as("SELECT request, held FROM queued_messages").fetch_all(st.db.pool()),
+        )
+        .unwrap();
+        panic!("queued message not delivered within 1 s ({:?}): {rows:?}", t0.elapsed())
+    });
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queued_messages")
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // A message queued for a new conversation is not slipped into this one.
+    let _ = crate::chat::put(
+        State(st.clone()),
+        Path(ws.to_string()),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "request": {"text":"for a new conversation","agent":"claude","account":"ep"}
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !fake.inputs.lock().unwrap().iter().any(|(_, p)| p.contains("for a new conversation")),
+        "a new conversation's message went into the open one"
+    );
+}
+
+#[tokio::test]
+async fn closed_input_gets_the_same_reason_on_every_path_and_can_end_its_background_tasks() {
+    let (_dir, st, ws, fake) = fixture().await;
+    let (sid, live) = started_session(&st, ws, &fake).await;
+    let lines = turn_leaving_background("bsleep", false);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    crate::run::feed_for_test(&st, sid, fake.clone(), &lines).await;
+    {
+        // As the old Hub did: input closed although a task is still running.
+        let mut s = live.state.lock().await;
+        s.eof_sent = true;
+        s.bg.insert("bsleep".into());
+        s.finished_at = long_ago();
+    }
+    let sent = send(&st, ws, &fake, serde_json::json!({"text":"hello","agent":"claude","resume":true})).await;
+    let joined = send(&st, ws, &fake, serde_json::json!({"text":"hello","agent":"claude","interject":true})).await;
+    assert_eq!(sent["admitted"], false);
+    assert_eq!(joined["admitted"], false);
+    assert_eq!(sent["reason"], joined["reason"], "send and interject must agree");
+    let reason = sent["reason"].as_str().unwrap();
+    assert!(reason.contains("1 background task") && !reason.contains("already running"), "{reason}");
+    assert_eq!(sent["input_closed"], true);
+    assert_eq!(sent["background_tasks"], 1);
+    assert!(fake.inputs.lock().unwrap().is_empty());
+
+    // Ending the background tasks lets the message go out through a resumed process.
+    let watcher = {
+        let (st, fake) = (st.clone(), fake.clone());
+        tokio::spawn(async move {
+            while !fake.killed.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // The supervisor sees the exit and retires the session.
+            st.running.write().await.remove(&sid);
+            sqlx::query("UPDATE sessions SET status='done' WHERE id=?")
+                .bind(sid.to_string())
+                .execute(st.db.pool())
+                .await
+                .unwrap();
+        })
+    };
+    let r = send(
+        &st,
+        ws,
+        &fake,
+        serde_json::json!({"text":"after the tasks","agent":"claude","resume":true,"end_background_tasks":true}),
+    )
+    .await;
+    watcher.await.unwrap();
+    assert!(fake.killed.load(Ordering::SeqCst));
+    assert_ne!(r["admitted"], false, "{r}");
+    assert_ne!(r["session_id"], sid.to_string(), "a fresh process resumes the conversation");
+}
+
+#[tokio::test]
+async fn a_session_mid_turn_is_not_ended_for_background_tasks() {
+    let (_dir, st, ws, fake) = fixture().await;
+    let (sid, _live) = started_session(&st, ws, &fake).await;
+    let err = crate::run::end_background(&st, sid).await.unwrap_err();
+    assert!(err.contains("in progress"), "{err}");
+    assert!(!fake.killed.load(Ordering::SeqCst));
+}
+
+/// Real `claude` 2.1.323 output (haiku via the AMA endpoint): a turn that ends
+/// with a background task, once started there and once a foreground command
+/// moved to the background by its timeout (`task_updated` with only
+/// `is_backgrounded`). Neither may close the session's input.
+#[tokio::test]
+async fn recorded_cli_turns_with_background_work_keep_input_open() {
+    for (name, recorded) in [
+        (
+            "started in background",
+            include_str!("../../tests/fixtures/claude-2.1.323-turn-leaves-background-task.jsonl"),
+        ),
+        (
+            "moved to background",
+            include_str!("../../tests/fixtures/claude-2.1.323-turn-moves-command-to-background.jsonl"),
+        ),
+    ] {
+        let (_dir, st, ws, fake) = fixture().await;
+        let (sid, live) = started_session(&st, ws, &fake).await;
+        let lines: Vec<&str> = recorded.lines().filter(|l| !l.is_empty()).collect();
+        crate::run::feed_for_test(&st, sid, fake.clone(), &lines).await;
+        assert!(!eof_written(&fake), "{name}: input closed with a task still running");
+        assert_eq!(live.state.lock().await.bg.len(), 1, "{name}");
+        assert_eq!(crate::run::gate(&st, sid).await, crate::run::Gate::Open, "{name}");
+        let t0 = std::time::Instant::now();
+        let r = send(&st, ws, &fake, serde_json::json!({"text":"right after","agent":"claude","interject":true})).await;
+        assert_eq!(r["interjected"], true, "{name}: {r}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+    }
+}

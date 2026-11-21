@@ -15,18 +15,33 @@ pub(super) fn BackgroundBand(chat: Chat) -> impl IntoView {
             return None;
         }
         let view_id = chat.view.get()?;
-        let n = chat.threads.with(|t| {
+        let (n, closed, latest) = chat.threads.with(|t| {
             t.iter()
                 .find(|x| x.id == view_id)
-                .map_or(0, |x| x.background)
+                .map_or((0, false, None), |x| {
+                    (x.background, x.input_closed, x.latest.clone())
+                })
         });
-        super::super::queue_notes::background_note(n).map(|text| {
+        super::super::queue_notes::background_note(n, closed).map(|text| {
+            let end = latest.filter(|_| closed).map(|sid| {
+                view! {
+                    <span class="grow"></span>
+                    <button
+                        class="linkbtn"
+                        title="Stops the background tasks and the old process, then sends what is queued"
+                        on:click=move |_| chat.end_background(sid.clone())
+                    >
+                        "End background tasks"
+                    </button>
+                }
+            });
             view! {
                 <div class="cb-band queue">
                     <div class="cq-h">
                         <span class="cq-dot"></span>
                         <b>"Background"</b>
                         <span class="muted">{text}</span>
+                        {end}
                     </div>
                 </div>
             }
@@ -70,6 +85,10 @@ pub(super) fn QueueBand(chat: Chat) -> impl IntoView {
                 }
             });
         let running = chat.running.get();
+        let closed = chat.threads.with(|t| {
+            t.iter()
+                .any(|x| Some(&x.id) == view_id.as_ref() && x.input_closed)
+        });
         Some(match mine {
             Some(m) => {
                 let (m1, m2, m3) = (m.clone(), m.clone(), m.clone());
@@ -79,7 +98,12 @@ pub(super) fn QueueBand(chat: Chat) -> impl IntoView {
                             <span class="cq-dot" data-held=m.held.is_some().to_string()></span>
                             <b>{if m.held.is_some() { "Paused" } else { "Queued" }}</b>
                             <span class="muted">
-                                {m.held.clone().unwrap_or_else(|| "Sends after this turn".into())}
+                                {m
+                                    .held
+                                    .clone()
+                                    .unwrap_or_else(|| {
+                                        super::super::queue_notes::queued_when(closed).into()
+                                    })}
                             </span>
                             <span class="grow"></span>
                             {if running {

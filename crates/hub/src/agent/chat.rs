@@ -311,10 +311,18 @@ pub async fn send_now(
         return fail(StatusCode::BAD_REQUEST, "Invalid workspace id");
     };
     if busy(&st, ws).await {
+        for (sid, _) in crate::run::sessions_in(&st, ws).await {
+            if let gate @ crate::run::Gate::Closed { .. } = crate::run::gate(&st, sid).await {
+                return fail(StatusCode::CONFLICT, gate.refusal().unwrap_or_default());
+            }
+        }
         return fail(
             StatusCode::CONFLICT,
             "A turn is still in progress in this workspace; the message will go out when it finishes (or add it to the running turn instead)",
         );
+    }
+    if let Some(v) = deliver_to_open(&st, ws, &qid).await {
+        return Json(v).into_response();
     }
     match dispatch_one(&st, ws, &qid).await {
         Ok(v) => Json(v).into_response(),
@@ -326,14 +334,59 @@ pub async fn send_now(
 /// is over and which still reads its input is not: a message can go to it
 /// right away. One whose input is already closed still counts as busy.
 async fn busy(st: &Shared, ws: WorkspaceId) -> bool {
-    for (_, live) in crate::run::sessions_in(st, ws).await {
-        let Some(live) = live else { return true };
-        let s = live.state.lock().await;
-        if !(live.interactive && s.takes_input()) {
+    for (sid, _) in crate::run::sessions_in(st, ws).await {
+        if crate::run::gate(st, sid).await != crate::run::Gate::Open {
             return true;
         }
     }
     false
+}
+
+/// A queued message for a conversation whose process is between turns and
+/// still reads input goes straight into that process, with the same checks as
+/// "Send now" on the queue. Starting a new process instead would be refused
+/// while the old one lives, which kept messages waiting on background tasks.
+async fn deliver_to_open(st: &Shared, ws: WorkspaceId, qid: &str) -> Option<Value> {
+    // Only a follow-up in that same conversation; a message queued for a new
+    // conversation (no thread) must not land in whichever one is open.
+    let queued_thread: String =
+        sqlx::query_scalar("SELECT thread_id FROM queued_messages WHERE id = ?1 AND workspace_id = ?2")
+            .bind(qid)
+            .bind(ws.to_string())
+            .fetch_optional(st.db.pool())
+            .await
+            .ok()
+            .flatten()
+            .flatten()?;
+    for (sid, _) in crate::run::sessions_in(st, ws).await {
+        if crate::run::gate(st, sid).await != crate::run::Gate::Open {
+            continue;
+        }
+        let Some((thread, _)) = crate::run::thread_of(st, sid).await else {
+            continue;
+        };
+        if thread != queued_thread {
+            continue;
+        }
+        match steer::deliver(st.clone(), ws, qid.to_owned(), sid).await {
+            Ok(mut v) => {
+                v["session_id"] = json!(sid.to_string());
+                v["thread_id"] = json!(thread);
+                v["interjected"] = json!(true);
+                st.emit(ServerEvent::QueueSent {
+                    workspace_id: ws,
+                    queued_thread: Some(queued_thread),
+                    thread_id: thread,
+                    session_id: sid.to_string(),
+                });
+                return Some(v);
+            }
+            Err(e) => {
+                tracing::info!(target: "blazar::chat", "排队消息 {qid} 没能直接写进 {sid}：{e}");
+            }
+        }
+    }
+    None
 }
 
 fn dispatch_one<'a>(
@@ -474,9 +527,11 @@ pub(crate) async fn dispatch(st: Shared, ws: WorkspaceId, thread: Option<String>
     .await
     .ok()
     .flatten();
-    if let Some(qid) = qid
-        && let Err(e) = dispatch_one(&st, ws, &qid).await
-    {
+    let Some(qid) = qid else { return };
+    if deliver_to_open(&st, ws, &qid).await.is_some() {
+        return;
+    }
+    if let Err(e) = dispatch_one(&st, ws, &qid).await {
         tracing::info!(target: "blazar::chat", "排队消息 {qid} 这次没发出去：{e}");
     }
 }

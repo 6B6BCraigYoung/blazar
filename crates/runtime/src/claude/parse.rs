@@ -366,7 +366,19 @@ fn parse_task(subtype: &str, v: &Value) -> Option<EntryKind> {
             }
             "started".to_owned()
         }
-        "task_updated" => v.get("patch")?.get("status")?.as_str()?.to_owned(),
+        "task_updated" => {
+            let patch = v.get("patch")?;
+            match patch.get("status").and_then(Value::as_str) {
+                Some(status) => status.to_owned(),
+                // A foreground command that outlives its timeout is moved to the
+                // background with only this patch; from here on it keeps the
+                // process alive after the turn exactly like one started there.
+                None if patch.get("is_backgrounded").and_then(Value::as_bool) == Some(true) => {
+                    "started".to_owned()
+                }
+                None => return None,
+            }
+        }
         "task_notification" => v.get("status")?.as_str()?.to_owned(),
         _ => return None,
     };
@@ -750,6 +762,21 @@ mod tests {
         let fg =
             r#"{"type":"system","subtype":"task_started","task_id":"x","is_backgrounded":false}"#;
         assert!(parse_line(fg).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn a_foreground_command_moved_to_the_background_counts_as_a_background_task() {
+        // Real CLI 2.1.319 output: a Bash call past its 600 s timeout.
+        let started = r#"{"type":"system","subtype":"task_started","task_id":"b3siqm1if","is_backgrounded":false,"task_type":"local_bash","description":"push"}"#;
+        assert!(parse_line(started).unwrap().entries.is_empty());
+        let moved = r#"{"type":"system","subtype":"task_updated","task_id":"b3siqm1if","patch":{"is_backgrounded":true}}"#;
+        let entries = parse_line(moved).unwrap().entries;
+        assert!(
+            matches!(&entries[..], [EntryKind::BackgroundTask { task_id, status, .. }] if task_id == "b3siqm1if" && status == "started"),
+            "{entries:?}"
+        );
+        let other = r#"{"type":"system","subtype":"task_updated","task_id":"b3siqm1if","patch":{"end_time":1}}"#;
+        assert!(parse_line(other).unwrap().entries.is_empty());
     }
 
     #[test]

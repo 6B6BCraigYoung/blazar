@@ -199,6 +199,7 @@ pub async fn workspace_sessions(
             .unwrap_or_default()
     };
     let mut idle = std::collections::HashSet::new();
+    let mut closed = std::collections::HashSet::new();
     let mut background = std::collections::HashMap::new();
     for r in &rows {
         if let Ok(Some(sid)) = r.try_get::<Option<String>, _>("latest")
@@ -207,13 +208,23 @@ pub async fn workspace_sessions(
                 .flatten()
                 .as_deref()
                 == Some("running")
-            && crate::run::between_turns(&st, &sid).await
+            && let Ok(id) = sid.parse().map(SessionId)
         {
-            let n = crate::run::background_tasks(&st, &sid).await;
-            if n > 0 {
-                background.insert(sid.clone(), n);
+            if crate::run::gate(&st, id).await == crate::run::Gate::Open {
+                let n = crate::run::background_tasks(&st, &sid).await;
+                if n > 0 {
+                    background.insert(sid.clone(), n);
+                }
+                idle.insert(sid);
+            } else if let Some(n) = crate::run::lingering(&st, id).await {
+                // Turn over, input closed, process kept alive by background
+                // tasks: messages for it wait until they finish.
+                if n > 0 {
+                    background.insert(sid.clone(), n);
+                }
+                closed.insert(sid.clone());
+                idle.insert(sid);
             }
-            idle.insert(sid);
         }
     }
     Ok(Json(
@@ -244,6 +255,8 @@ pub async fn workspace_sessions(
                     "status": status,
                     // Background tasks still running after the turn is over.
                     "background": latest.as_ref().and_then(|l| background.get(l)).copied().unwrap_or(0),
+                    // Its input is closed: queued messages wait for those tasks.
+                    "input_closed": latest.as_ref().is_some_and(|l| closed.contains(l)),
                     "cause": r.try_get::<Option<String>, _>("cause").unwrap_or(None),
                     "handled": r.try_get::<Option<bool>, _>("handled").unwrap_or(None) == Some(true),
                     "auto": r.try_get::<Option<bool>, _>("routed").unwrap_or(None) == Some(true),

@@ -214,6 +214,20 @@ pub async fn interrupt(
     Ok(Json(serde_json::json!({ "interrupted": true })))
 }
 
+/// End a session that only lives on for background tasks after its input was
+/// closed. Its last turn is over; the queued message for it goes out through a
+/// resumed process as soon as it has exited.
+pub async fn end_background(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let sid = SessionId(id.parse()?);
+    let n = crate::run::end_background(&st, sid)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(serde_json::json!({ "ended": true, "background_tasks": n })))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ApprovalsQuery {
     pub workspace: Option<String>,

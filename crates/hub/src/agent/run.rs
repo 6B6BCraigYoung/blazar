@@ -392,23 +392,170 @@ fn settle_later(live: Arc<Live>) {
     });
 }
 
+/// Whether a message can be written into a running session right now. Every
+/// path that sends a message (a new prompt, an interjection, the queue) asks
+/// this one question, so they can't disagree about the same session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// No process for this session.
+    NotRunning,
+    /// Registered but not attached yet, or an agent that can't take input
+    /// while it runs.
+    Busy,
+    /// Between turns and still reading input: the message starts the next
+    /// turn in the same process right away.
+    Open,
+    /// Mid-turn and still reading input: the message can join the turn.
+    MidTurn,
+    /// An interrupt is on its way; the message has to start a new turn.
+    Interrupting,
+    /// Input is already closed but the process lives on, normally for
+    /// background tasks. Nothing can be written to it; a second `--resume`
+    /// process beside it would interleave two writers on one conversation, so
+    /// messages wait for it to exit (or for [`end_background`]).
+    Closed { background: usize },
+}
+
+impl Gate {
+    #[must_use]
+    pub fn of(live: &Live, s: &LiveState) -> Self {
+        if !live.interactive {
+            return Self::Busy;
+        }
+        if s.eof_sent {
+            return Self::Closed {
+                background: s.bg.len(),
+            };
+        }
+        if s.interrupt_requested {
+            return Self::Interrupting;
+        }
+        if s.takes_input() {
+            Self::Open
+        } else {
+            Self::MidTurn
+        }
+    }
+
+    /// The reason a message can't go into this session now, in the same words
+    /// whichever way it was sent.
+    #[must_use]
+    pub fn refusal(self) -> Option<String> {
+        match self {
+            Self::Open | Self::MidTurn => None,
+            Self::NotRunning => Some("Session is not running".into()),
+            Self::Busy => Some("This agent doesn't support messages mid-turn".into()),
+            Self::Interrupting => {
+                Some("This turn is being interrupted; the message will start a new turn".into())
+            }
+            Self::Closed { background: 0 } => Some(
+                "This session's turn is over and its input is closed; the message is sent once its process exits"
+                    .into(),
+            ),
+            Self::Closed { background } => Some(format!(
+                "This session's turn is over and its input is closed; its process only waits for {background} background task{} to finish. \
+                 The message is sent once they finish, or end the background tasks to send it now",
+                if background == 1 { "" } else { "s" }
+            )),
+        }
+    }
+}
+
+pub async fn gate(st: &Shared, sid: SessionId) -> Gate {
+    let entry = {
+        let r = st.running.read().await;
+        r.get(&sid).map(|x| x.live.clone())
+    };
+    match entry {
+        None => Gate::NotRunning,
+        Some(None) => Gate::Busy,
+        Some(Some(live)) => {
+            let s = live.state.lock().await;
+            Gate::of(&live, &s)
+        }
+    }
+}
+
+/// A session whose turn ended a while ago and whose input is closed, yet whose
+/// process hasn't exited: something it started in the background keeps it
+/// alive. Returns how many of those tasks the Hub knows about (possibly 0 when
+/// the CLI never reported them).
+pub async fn lingering(st: &Shared, sid: SessionId) -> Option<usize> {
+    let live = {
+        let r = st.running.read().await;
+        r.get(&sid).and_then(|x| x.live.clone())
+    }?;
+    let s = live.state.lock().await;
+    match Gate::of(&live, &s) {
+        Gate::Closed { background } if background > 0 || s.settled() => Some(background),
+        _ => None,
+    }
+}
+
 pub async fn between_turns(st: &Shared, sid: &str) -> bool {
     let Ok(sid) = sid.parse().map(SessionId) else {
         return false;
     };
+    gate(st, sid).await == Gate::Open
+}
+
+/// A session whose input closed while background tasks still keep its
+/// process alive can never take another message. Ending it (and so its
+/// background tasks) lets queued messages go out through a fresh `--resume`
+/// process. Only allowed once its last turn has finished, so no turn is cut.
+pub async fn end_background(st: &Shared, sid: SessionId) -> Result<usize, String> {
     let live = {
         let r = st.running.read().await;
         r.get(&sid).and_then(|x| x.live.clone())
     };
     let Some(live) = live else {
-        return false;
+        return Err("Session is not running".into());
     };
-    let s = live.state.lock().await;
-    // Only a process that still reads its input can take a message now. One
-    // whose input is closed keeps the message queued until it exits: starting
-    // a second --resume process beside it could interleave two writers on the
-    // same Claude session, and that path was never verified on the real CLI.
-    live.interactive && s.takes_input()
+    let n = {
+        let s = live.state.lock().await;
+        match Gate::of(&live, &s) {
+            Gate::Closed { background } => background,
+            Gate::Open => {
+                return Err(
+                    "This session still reads input; send the message instead of ending its background tasks"
+                        .into(),
+                );
+            }
+            _ => return Err("A turn is still in progress in this session".into()),
+        }
+    };
+    if !last_event_is_finished(st, sid).await {
+        return Err("A turn is still in progress in this session".into());
+    }
+    live.run
+        .hard_kill()
+        .await
+        .map_err(|e| format!("Couldn't end the background tasks: {e}"))?;
+    // The supervisor notices the exit, records the session as done and sends
+    // what is queued; wait for that so the caller can send right after.
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while st.running.read().await.contains_key(&sid) {
+        if tokio::time::Instant::now() >= until {
+            return Err("The process was told to stop but hasn't exited yet".into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(n)
+}
+
+async fn last_event_is_finished(st: &Shared, sid: SessionId) -> bool {
+    sqlx::query_scalar::<_, String>(
+        "SELECT payload FROM events WHERE session_id = ?1
+           AND (payload LIKE '{\"type\":\"finished\"%' OR payload LIKE '{\"type\":\"user_message\"%'
+                OR payload LIKE '{\"type\":\"assistant_message\"%' OR payload LIKE '{\"type\":\"tool_use\"%')
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(sid.to_string())
+    .fetch_optional(st.db.pool())
+    .await
+    .ok()
+    .flatten()
+    .is_some_and(|p| p.starts_with(r#"{"type":"finished""#))
 }
 
 /// Whether the session is in the middle of a turn: its process is alive and
@@ -1554,11 +1701,8 @@ pub(crate) async fn interject_guarded(
     let seq = {
         let mut s = live.state.lock().await;
 
-        if s.eof_sent {
-            return Err("This turn has already finished; start a new one".into());
-        }
-        if s.interrupt_requested {
-            return Err("This turn is being interrupted; the message will start a new turn".into());
+        if let Some(why) = Gate::of(&live, &s).refusal() {
+            return Err(why);
         }
         // An inserted queue entry retains its original running process and native authority through the append.
         let registry;
@@ -2369,3 +2513,44 @@ pub fn parse_approval_id(s: &str) -> Option<ApprovalId> {
 #[cfg(test)]
 #[path = "run_tests.rs"]
 mod tests;
+
+/// Feed CLI output lines to a registered session as its supervisor would.
+#[cfg(test)]
+pub(crate) async fn feed_for_test(
+    st: &Shared,
+    sid: SessionId,
+    transport: Arc<dyn blazar_transport::NodeTransport>,
+    lines: &[&str],
+) {
+    let (ws, live) = {
+        let r = st.running.read().await;
+        let x = &r[&sid];
+        (x.workspace_id, x.live.clone().expect("attached"))
+    };
+    let ctx = Ctx {
+        st: st.clone(),
+        sid,
+        ws,
+        node: "local".into(),
+        live,
+        runtime: Arc::new(CliRuntime::by_id(transport, "claude").expect("claude runtime")),
+        host_automation: None,
+    };
+    let mut p = Progress {
+        started: None,
+        saw_finished: false,
+        partial_at: None,
+    };
+    let mut at = sqlx::query_scalar::<_, i64>("SELECT out_offset FROM sessions WHERE id = ?1")
+        .bind(sid.to_string())
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap_or(0) as u64;
+    for line in lines {
+        assert!(
+            matches!(process_line(&ctx, line, at, &mut p).await, Line::Done),
+            "line not taken: {line}"
+        );
+        at += line.len() as u64 + 1;
+    }
+}

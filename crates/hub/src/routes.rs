@@ -344,6 +344,7 @@ pub fn build_router(st: Arc<AppState>) -> Router {
         .route("/api/workspaces/{id}/context/{kind}", put(api::put_context))
         .route("/api/sessions/{id}/events", get(api::session_events))
         .route("/api/sessions/{id}/interrupt", post(api::interrupt))
+        .route("/api/sessions/{id}/end-background", post(api::end_background))
         .route("/api/usage", get(api::usage))
         .route("/api/accounts", get(accounts::list).post(accounts::create))
         .route("/api/accounts/mode", put(accounts::set_mode))

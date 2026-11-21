@@ -276,6 +276,8 @@ pub const TOOLS: &[Tool] = &[
                         "description": "等 agent 真的开始干活的秒数，最多 50。送达不等于开工 —— 建议填 15，否则 agent 起不来时你会以为成功了" },
                     "interject": { "type": "boolean",
                         "description": "对方正在跑一轮时，把这段话插进它正在跑的这一轮（像在 CLI 里边跑边打字）。不填时对方在忙会返回 admitted=false" },
+                    "end_background_tasks": { "type": "boolean",
+                        "description": "仅当返回过 input_closed=true（对方这一轮已结束、输入已关，进程只在等后台任务）时使用：先结束对方的后台任务和进程，再续接对话把这段话发出去。后台任务会被终止" },
                 }),
                 &["workspace_id", "text"],
             )

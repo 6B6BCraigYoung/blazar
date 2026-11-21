@@ -17,7 +17,7 @@ fn the_send_toast_names_the_reason() {
 
 #[test]
 fn says_how_many_background_tasks_are_running() {
-    assert_eq!(background_note(0), None);
-    assert!(background_note(1).unwrap().starts_with("1 background task is"));
-    assert!(background_note(3).unwrap().starts_with("3 background tasks are"));
+    assert_eq!(background_note(0, false), None);
+    assert!(background_note(1, false).unwrap().starts_with("1 background task is"));
+    assert!(background_note(3, false).unwrap().starts_with("3 background tasks are"));
 }

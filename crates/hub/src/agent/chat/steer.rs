@@ -127,7 +127,12 @@ pub async fn steer(
     }
 }
 
-async fn deliver(st: Shared, ws: WorkspaceId, qid: String, sid: SessionId) -> Result<Value> {
+pub(super) async fn deliver(
+    st: Shared,
+    ws: WorkspaceId,
+    qid: String,
+    sid: SessionId,
+) -> Result<Value> {
     let live = st
         .running
         .read()
