@@ -7,6 +7,13 @@ use crate::state::ServerEvent;
 
 const SLOW_MS: u32 = 2000;
 
+/// What a workspace machine's link reads: it never talks to Anthropic itself.
+pub const AMA_ROUTE: &str = "使用账号绑定的 AMA 出口";
+
+fn is_ama(node: &str) -> bool {
+    matches!(node, "ama-0" | "ama-1")
+}
+
 const PROBE: &str = r#"PX="${https_proxy:-${HTTPS_PROXY:-${ALL_PROXY:-${all_proxy:-}}}}"
 echo "proxy=$PX"
 if ! command -v curl >/dev/null 2>&1; then echo nocurl; exit 0; fi
@@ -148,10 +155,10 @@ fn parse(raw: &str, ssh_ok: bool) -> ClaudeLink {
 }
 
 async fn run(st: &Shared, node: &str) -> ClaudeLink {
-    if !matches!(node, "ama-0" | "ama-1") {
+    if !is_ama(node) {
         return ClaudeLink {
             state: ClaudeLinkState::Unknown,
-            route: "使用账号绑定的 AMA 出口".into(),
+            route: AMA_ROUTE.into(),
             detail: Some("工作区机器不直接探测 Claude".into()),
             latency_ms: None,
             loss: 0.0,
@@ -207,6 +214,12 @@ pub fn stored(caps: &Value) -> Option<ClaudeLink> {
     serde_json::from_value(caps.get("claude_link")?.clone()).ok()
 }
 
+/// The stored reading for `node`, leaving out what an older version measured
+/// on a workspace machine (a direct or proxied path it no longer uses).
+pub fn stored_for(node: &str, caps: &Value) -> Option<ClaudeLink> {
+    stored(caps).filter(|l| is_ama(node) || l.route == AMA_ROUTE)
+}
+
 pub async fn check(st: &Shared, node: &str) -> ClaudeLink {
     let link = run(st, node).await;
     store(st, node, &link).await;
@@ -245,6 +258,19 @@ pub async fn sweep(st: Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_machines_drop_links_measured_by_older_versions() {
+        let caps = |route: &str| serde_json::json!({"claude_link": {
+            "state": "degraded", "route": route, "loss": 0.6, "latency_ms": 5992,
+        }});
+        let legacy = caps("经代理 10.126.126.198:7897");
+        assert!(stored_for("5090x2", &legacy).is_none());
+        assert!(stored_for("moer", &caps("直连")).is_none());
+        assert!(stored_for("ama-0", &legacy).is_some(), "AMAs still show their own probe");
+        assert_eq!(stored_for("local", &caps(AMA_ROUTE)).unwrap().route, AMA_ROUTE);
+        assert!(stored_for("5090x2", &serde_json::json!({})).is_none());
+    }
 
     fn probe(lines: &[&str]) -> ClaudeLink {
         parse(&lines.join("\n"), true)

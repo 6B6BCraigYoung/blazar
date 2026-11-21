@@ -190,8 +190,10 @@ pub(crate) async fn snapshot_with(st: &AppState, archived: bool) -> anyhow::Resu
             .flatten()
             .and_then(|c| serde_json::from_str(&c).ok())
             .unwrap_or_default();
+        let name: String = r.try_get("name").unwrap_or_default();
         NodeView {
-            name: r.try_get("name").unwrap_or_default(),
+            claude_link: crate::link::stored_for(&name, &caps),
+            name,
             transport: r.try_get("transport").unwrap_or_default(),
             ipv4: r.try_get::<Option<String>, _>("endpoint").unwrap_or(None),
             status: r.try_get("status").unwrap_or_default(),
@@ -204,7 +206,6 @@ pub(crate) async fn snapshot_with(st: &AppState, archived: bool) -> anyhow::Resu
             network: r.try_get::<Option<String>, _>("network").unwrap_or(None),
             role: r.try_get::<Option<String>, _>("role").unwrap_or(None),
             last_seen_at: r.try_get::<Option<String>, _>("last_seen_at").unwrap_or(None),
-            claude_link: crate::link::stored(&caps),
         }
     })
     .collect();
