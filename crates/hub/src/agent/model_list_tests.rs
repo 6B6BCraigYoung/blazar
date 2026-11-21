@@ -333,7 +333,9 @@ async fn an_endpoint_account_lists_its_own_models_without_asking_the_cli() {
         .iter()
         .filter_map(|m| m["id"].as_str())
         .collect();
-    assert_eq!(ids, vec!["", "deepseek-v4-pro", "deepseek-flash"]);
+    // The configured default is listed once under the empty id; no synthetic "Default" row.
+    assert_eq!(ids, vec!["", "deepseek-flash"]);
+    assert_eq!(v["models"][0]["label"], "deepseek-v4-pro");
     assert!(!v.to_string().contains("sk-sekret"), "密钥不能出现在回复里");
 
     let remote = claude_for(&st, "ws", "gpu-box", None, Some(&id), false).await;

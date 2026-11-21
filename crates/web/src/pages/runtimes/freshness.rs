@@ -65,3 +65,24 @@ pub fn short_ago(secs: i64) -> String {
         format!("{} 分钟前", secs / 60)
     }
 }
+
+/// Utilization (0.0–1.0) as a whole percentage clamped to 0–100.
+#[must_use]
+pub fn percent(utilization: f64) -> f64 {
+    (utilization * 100.0).round().clamp(0.0, 100.0)
+}
+
+/// Bar tone for a quota window: an expired record dims regardless of how full
+/// it was; otherwise ≥100% is "bad" and ≥90% is "warn".
+#[must_use]
+pub fn bar_level(pct: f64, expired: bool) -> &'static str {
+    if expired {
+        "stale"
+    } else if pct >= 100.0 {
+        "bad"
+    } else if pct >= 90.0 {
+        "warn"
+    } else {
+        "ok"
+    }
+}

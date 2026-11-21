@@ -347,17 +347,23 @@ pub fn apply(
     env.extend(run_env(e, model));
 }
 
+/// Picker rows for an endpoint account. The list comes from the account's
+/// configuration, not from a CLI, so there is no CLI-reported "Default" row:
+/// the configured default model is listed first under the empty id (what a
+/// session without an explicit model gets, see [`model_for`]) and the rest
+/// follow in configured order.
 #[must_use]
 pub fn rows(e: &Endpoint) -> Vec<Value> {
     let mut out = vec![serde_json::json!({
         "id": "",
-        "label": "Default",
-        "desc": format!("Uses {}", e.default_model),
+        "label": e.default_model,
+        "desc": "账号默认模型 · 由账号配置提供",
         "efforts": [],
     })];
     out.extend(
         e.models
             .iter()
+            .filter(|m| **m != e.default_model)
             .map(|m| serde_json::json!({ "id": m, "label": m, "desc": "", "efforts": [] })),
     );
     out

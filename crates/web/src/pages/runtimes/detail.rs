@@ -283,7 +283,7 @@ pub(super) fn RuntimeDetail(id: String) -> impl IntoView {
                         view! {
                             <PrefGroup
                                 title="账号"
-                                note="每个账号是一份独立的登录身份。有多个账号时，可以在这里切换用哪一个；每个对话也可以单独换。"
+                                note="每个账号是一份独立的登录身份。对话时按额度和可用性自动挑选，也可以在对话里单独指定。"
                             >
                                 <div class="pref-list acc-list">
                                     <AccountsSection

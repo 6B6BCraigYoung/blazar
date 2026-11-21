@@ -342,6 +342,10 @@
 .cp-t span { font-size: var(--font-size-caption-readable); color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; }
 .cp-t .hint { display: inline; font: var(--font-size-caption-readable) var(--font-mono); color: var(--fg-4); }
 .cp-r { font-size: var(--font-size-caption-readable); color: var(--fg-4); white-space: nowrap; }
+.cp-t .runtime-quota-bars { display: grid; gap: var(--space-2xs); margin-top: var(--space-xs); }
+.cp-t .qbar { grid-template-columns: 4.5rem minmax(3rem, 1fr) 2.5rem 6rem; white-space: nowrap; }
+.cp-t .qbar .l, .cp-t .qbar .r { overflow: hidden; text-overflow: ellipsis; }
+.cp-t .qbar .r { text-align: right; }
 .cp-ok { color: var(--accent); }
 .cp-ico { width: 16px; height: 16px; color: var(--fg-3); flex: 0 0 auto; }
 .cp-ico svg { width: 16px; height: 16px; }

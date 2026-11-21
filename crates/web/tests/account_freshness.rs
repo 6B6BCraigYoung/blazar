@@ -2,7 +2,9 @@
 mod freshness;
 
 use chrono::{DateTime, Utc};
-use freshness::{now_from_ms, recent_ok, short_ago, window_expired, window_secs};
+use freshness::{
+    bar_level, now_from_ms, percent, recent_ok, short_ago, window_expired, window_secs,
+};
 
 fn t(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -66,4 +68,22 @@ fn only_a_recent_success_vouches_for_an_account() {
 #[test]
 fn browser_clock_milliseconds_become_utc_times() {
     assert_eq!(now_from_ms(1_795_165_849_000.0), t("2026-11-20T09:10:49Z"));
+}
+
+#[test]
+fn utilization_rounds_to_a_clamped_percentage() {
+    assert_eq!(percent(0.0), 0.0);
+    assert_eq!(percent(0.304), 30.0);
+    assert_eq!(percent(0.996), 100.0);
+    assert_eq!(percent(1.7), 100.0);
+    assert_eq!(percent(-0.2), 0.0);
+}
+
+#[test]
+fn an_expired_record_dims_however_full_it_was() {
+    assert_eq!(bar_level(100.0, true), "stale");
+    assert_eq!(bar_level(12.0, true), "stale");
+    assert_eq!(bar_level(100.0, false), "bad");
+    assert_eq!(bar_level(90.0, false), "warn");
+    assert_eq!(bar_level(89.0, false), "ok");
 }

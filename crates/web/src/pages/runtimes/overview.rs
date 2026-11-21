@@ -40,7 +40,6 @@ fn CliQuotaRow(a: Account) -> impl IntoView {
     .join(" · ");
     view! {
         <div class="acc-row">
-            <span class="acc-check"></span>
             <span class="name">
                 <b>"本机登录"</b>
                 {(!sub.is_empty()).then(|| view! { <div class="acc-sub">{sub}</div> })}

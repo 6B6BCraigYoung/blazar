@@ -121,32 +121,32 @@ pub(crate) fn quota(a: &Account) -> AnyView {
         }
         .into_any();
     }
+    quota_bars(a).unwrap_or_else(|| ().into_any())
+}
+
+/// The 5-hour / 7-day bars, shared by the accounts page and the chat account
+/// picker. `None` when the account has no quota windows. A record whose window
+/// has rolled over dims and reads 「已过期」 instead of a reset time; fresh
+/// records carry no caption — only their hover text says when they were seen.
+pub(crate) fn quota_bars(a: &Account) -> Option<AnyView> {
+    if a.windows.is_empty() {
+        return None;
+    }
+    let from_sessions = a.provider == "claude" && (a.kind == "token" || a.mirrors_quota());
     let now = super::freshness::now_from_ms(js_sys::Date::now());
-    let expired = |w: &api::QuotaWindow| {
-        from_sessions
-            && super::freshness::window_expired(
-                &w.name,
-                w.observed_at.as_deref(),
-                w.resets_at.as_deref(),
-                now,
-            )
-    };
-    let all_expired = a.windows.iter().all(expired);
     let bars = a
         .windows
         .iter()
         .map(|w| {
-            let old = expired(w);
-            let pct = (w.utilization * 100.0).round().clamp(0.0, 100.0);
-            let lvl = if old {
-                "stale"
-            } else if pct >= 100.0 {
-                "bad"
-            } else if pct >= 90.0 {
-                "warn"
-            } else {
-                "ok"
-            };
+            let old = from_sessions
+                && super::freshness::window_expired(
+                    &w.name,
+                    w.observed_at.as_deref(),
+                    w.resets_at.as_deref(),
+                    now,
+                );
+            let pct = super::freshness::percent(w.utilization);
+            let lvl = super::freshness::bar_level(pct, old);
             let recorded = w.observed_at.as_deref().filter(|_| from_sessions).map(|at| {
                 if old {
                     format!("{}记录（{at}），已超过这个窗口的时长，现在的用量未知", fmt::ago(at))
@@ -168,40 +168,12 @@ pub(crate) fn quota(a: &Account) -> AnyView {
             }
         })
         .collect_view();
-    // Newest record across windows, so the caption tells how fresh the bars are.
-    let newest = a
-        .windows
-        .iter()
-        .filter_map(|w| w.observed_at.as_deref())
-        .max()
-        .map(str::to_owned);
-    let caption = newest.filter(|_| from_sessions).map(|at| {
-        let when = fmt::ago(&at);
-        let text = if all_expired {
-            format!("记录已过期 · {when}")
-        } else if when == "刚刚" {
-            "刚刚更新".to_owned()
-        } else {
-            format!("{when}更新")
-        };
-        view! {
-            <span class="muted small" style="grid-column: 1 / -1" title=format!("最近一次额度记录：{at}")>
-                {text}
-            </span>
-        }
-    });
-    view! {
-        <div class="runtime-quota-bars">
-            {caption}
-            {bars}
-        </div>
-    }.into_any()
+    Some(view! { <div class="runtime-quota-bars">{bars}</div> }.into_any())
 }
 
 #[component]
 pub(super) fn AccountRow(
     a: Account,
-    active: bool,
     menu: RwSignal<Option<String>>,
     form: RwSignal<Option<Form>>,
 ) -> impl IntoView {
@@ -214,7 +186,6 @@ pub(super) fn AccountRow(
             let _ = button.focus();
         }
     });
-    let usable = a.usable();
     let tok = a.kind == "token";
     let ep = a.kind == "endpoint";
     let pending = a.registration_needed();
@@ -257,35 +228,6 @@ pub(super) fn AccountRow(
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join(" · ");
-    let a_use = a.clone();
-    let on_use = move |_| {
-        if busy.get_untracked() {
-            return;
-        }
-        let a = a_use.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match api::use_account(&a).await {
-                Ok(r) => toast(match (r["global"].as_bool(), r["global_error"].as_str()) {
-                    (_, Some(e)) => {
-                        crate::vocab::lead(
-                            &format!("Blazar 已换成「{}」，但终端没跟上", a.label),
-                            crate::vocab::explain(e, None),
-                        )
-                        .0
-                    }
-                    (Some(true), _) => format!(
-                        "{} 现在用「{}」，终端里的 Codex 已同步",
-                        provider_label(&a.provider),
-                        a.label
-                    ),
-                    _ => format!("{} 现在用「{}」", provider_label(&a.provider), a.label),
-                }),
-                Err(e) => toast_error("换不过去", &e),
-            }
-            let _ = busy.try_set(false);
-        });
-    };
     let open_menu = {
         let id = a.id.clone();
         move |_| {
@@ -408,22 +350,7 @@ pub(super) fn AccountRow(
     };
     let blocks = a.model_blocks.clone();
     let aid = a.id.clone();
-    // Endpoint accounts show the path a request takes and the model a session
-    // gets when nothing more specific was chosen. The raw base URL (often a
-    // loopback tunnel) only goes in the hover text.
-    let (email, email_title) = match a.endpoint.as_ref() {
-        Some(e) => {
-            let route = a.route.clone().unwrap_or_else(|| e.host());
-            (
-                Some(format!("{route} · 账号默认模型 {}", model_label(&e.default_model))),
-                Some(format!(
-                    "接口地址 {}\n没有指定模型的会话用 {}（会话、工作区或全局里选了模型时以那里为准）",
-                    e.base_url, e.default_model
-                )),
-            )
-        }
-        None => (a.email.clone().filter(|e| !e.is_empty()), None),
-    };
+    let email = a.email.clone().filter(|e| !e.is_empty() && a.endpoint.is_none());
     let off = a.disabled;
     let signed_out = !a.disabled && pending.is_none() && a.status == "logged_out";
     let expired = signed_out && a.checked_at.is_some();
@@ -468,20 +395,10 @@ pub(super) fn AccountRow(
         }
     };
     view! {
-        <div class="acc-row" class:on=active class:off=off>
-            <span class="acc-check">
-                {active
-                    .then(|| {
-                        view! {
-                            <span role="img" aria-label="当前使用">
-                                "✓"
-                            </span>
-                        }
-                    })}
-            </span>
+        <div class="acc-row" class:off=off>
             <span class="name">
                 <b title=title>{a.label.clone()}</b>
-                {email.map(|e| view! { <div class="acc-sub" title=email_title>{e}</div> })}
+                {email.map(|e| view! { <div class="acc-sub">{e}</div> })}
                 {a.native_config_dir.clone().map(|path| {
                     let label = format!("CLI 配置目录 · {path}");
                     view! { <div class="acc-sub" title=label.clone()>{label.clone()}</div> }
@@ -575,19 +492,7 @@ pub(super) fn AccountRow(
                 {(!off).then(|| a.last_used_at.as_deref().map_or_else(|| "—".to_owned(), fmt::ago))}
             </span>
             <span class="act">
-                {(!active)
-                    .then(|| {
-                        view! {
-                            <button
-                                class="btn small"
-                                on:click=on_use
-                                disabled=move || busy.get() || !usable
-                                title=(!usable).then_some(pending.unwrap_or("请先核对账号状态"))
-                            >
-                                {move || if busy.get() { "切换中…" } else { "使用" }}
-                            </button>
-                        }
-                    })} <span class="more">
+                <span class="more">
                     <button
                         class="btn ghost"
                         node_ref=menu_button

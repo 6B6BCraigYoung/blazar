@@ -186,9 +186,21 @@ fn a_run_points_every_alias_at_the_endpoint_and_drops_other_credentials() {
 fn the_menu_lists_only_the_endpoint_models() {
     let rows = rows(&deepseek());
     let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
-    assert_eq!(ids, vec!["", "deepseek-v4-pro", "deepseek-flash"]);
-    assert_eq!(rows[0]["desc"], "Uses deepseek-v4-pro");
+    // The configured default sits first under the empty id, once; no synthetic "Default".
+    assert_eq!(ids, vec!["", "deepseek-flash"]);
+    assert_eq!(rows[0]["label"], "deepseek-v4-pro");
+    assert_eq!(rows[0]["desc"], "账号默认模型 · 由账号配置提供");
+    assert!(rows.iter().all(|r| r["label"] != "Default"));
     assert!(rows.iter().all(|r| r["efforts"] == json!([])));
+}
+
+#[test]
+fn the_default_row_is_the_model_a_session_without_a_pick_gets() {
+    let e = deepseek();
+    let rows = rows(&e);
+    assert_eq!(rows[0]["id"], "");
+    assert_eq!(model_for(&e, Some("")), rows[0]["label"].as_str().unwrap());
+    assert_eq!(model_for(&e, None), rows[0]["label"].as_str().unwrap());
 }
 
 #[test]

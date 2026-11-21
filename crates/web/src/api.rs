@@ -471,16 +471,6 @@ impl Accounts {
     }
 }
 
-pub async fn use_account(a: &Account) -> Result<serde_json::Value, ApiError> {
-    let mode = if a.builtin { "" } else { a.id.as_str() };
-    send(
-        "PUT",
-        "/api/accounts/mode",
-        &serde_json::json!({ "provider": a.provider, "mode": mode }),
-    )
-    .await
-}
-
 pub async fn refresh_quota(id: &str) -> Result<serde_json::Value, ApiError> {
     send(
         "POST",

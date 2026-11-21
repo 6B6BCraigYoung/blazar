@@ -381,8 +381,8 @@ pub(super) fn mode_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView 
 fn model_source(chat: Chat) -> Option<String> {
     let rt = chat.runtime();
     let list = chat.model_list(&rt)?;
-    if let Some(host) = list.endpoint {
-        return Some(format!(" · {host}"));
+    if list.endpoint.is_some() {
+        return Some(" · 由账号配置提供".to_owned());
     }
     if list.source.as_deref() == Some("builtin") {
         return list
@@ -596,24 +596,6 @@ fn toggle_thinking(chat: Chat) {
     }
 }
 
-fn usage_note<'a>(windows: impl Iterator<Item = (&'a str, f64)>) -> String {
-    windows
-        .filter(|(name, _)| *name != "blocked")
-        .map(|(name, u)| {
-            format!(
-                "{} {}%",
-                match name {
-                    "five_hour" => "5h",
-                    "seven_day" => "7d",
-                    n => n,
-                },
-                (u * 100.0).round()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
 pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView {
     let cur = chat.agent.get_untracked();
     let profiles = chat.profiles.get_untracked();
@@ -737,14 +719,21 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
                     } else {
                         "Logged out".to_owned()
                     }
+                } else if !a.windows.is_empty() {
+                    // The bars below carry the usage.
+                    String::new()
                 } else if let Some(e) = &a.endpoint {
                     match &a.balance {
                         Some(b) => format!("{} · {} left", e.host(), b.money()),
                         None => e.host(),
                     }
                 } else {
-                    usage_note(a.windows.iter().map(|w| (w.name.as_str(), w.utilization)))
+                    String::new()
                 };
+                // Same bars and staleness as the Accounts page.
+                let bars = (!off)
+                    .then(|| crate::pages::runtimes::accounts::quota_bars(&a))
+                    .flatten();
                 let route = a
                     .claude_ama()
                     .zip(a.native_login_email.as_ref())
@@ -761,6 +750,7 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
                         <span class="cp-t">
                             <b>{a.label.clone()}</b>
                             {route.map(|text| view! { <span>{text}</span> })}
+                            {bars}
                         </span>
                         {(!note.is_empty()).then(|| view! { <span class="cp-r">{note}</span> })}
                         {on.then(|| view! { <span class="cp-ok">"✓"</span> })}

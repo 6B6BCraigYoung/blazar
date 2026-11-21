@@ -15,6 +15,7 @@ use super::agents;
 mod account_form;
 pub(crate) mod accounts;
 pub(crate) mod freshness;
+mod listing;
 mod detail;
 mod global_sync;
 mod overview;
@@ -271,12 +272,12 @@ pub fn AccountsSection(
     let params = use_params_map();
     let query = use_query_map();
     let p2 = provider.clone();
+    let p3 = provider.clone();
     view! {
         {head
             .then(|| {
                 view! {
                     <div class="acc-row head">
-                        <span></span>
                         <span>"账号"</span>
                         <span>"状态"</span>
                         <span>"额度"</span>
@@ -300,7 +301,6 @@ pub fn AccountsSection(
                 }
                 Some(Ok(a)) => a,
             };
-            let on = a.active(&p2);
             let original = if p2 == "claude" && params.with(|p| p.get("id")).as_deref() == Some("claude") {
                 query.with(|q| q.get("account")).filter(|id| !id.is_empty())
             } else {
@@ -309,6 +309,17 @@ pub fn AccountsSection(
             let list = a.accounts.into_iter()
                 .filter(|x| x.provider == p2 && original.as_ref().is_none_or(|id| x.id == *id))
                 .collect::<Vec<_>>();
+            // Disabled accounts stay out of the list; the footer menu re-enables them.
+            let (list, off) = listing::split_disabled(list, |x| x.disabled, original.is_some());
+            if list.is_empty() && !off.is_empty() {
+                return view! {
+                    <EmptyState
+                        title="账号都已停用"
+                        detail="在下方「⋯」里重新启用。"
+                    />
+                }
+                    .into_any();
+            }
             if list.is_empty() && original.is_some() {
                 return view! {
                     <EmptyState
@@ -326,34 +337,33 @@ pub fn AccountsSection(
                 }
                     .into_any();
             }
-            // Disabled accounts sink to the bottom; they render dimmed.
-            let mut list = list;
-            list.sort_by_key(|x| x.disabled);
             list.into_iter()
-                .map(|x| {
-                    let active = on.as_deref() == Some(x.id.as_str());
-                    view! { <AccountRow a=x active menu form /> }
-                })
+                .map(|x| view! { <AccountRow a=x menu form /> })
                 .collect_view()
                 .into_any()
         }}
-        {head
-            .then(|| {
+        {move || {
+            let off = disabled_of(accounts, &p3);
+            (head || !off.is_empty()).then(|| {
                 view! {
                     <div class="pref-bar">
-                        <button
-                            type="button"
-                            class="pref-bar-btn"
-                            aria-label="添加账号"
-                            title="添加账号"
-                            aria-haspopup="dialog"
-                            on:click=move |_| form.set(Some(Form::Add))
-                        >
-                            "+"
-                        </button>
+                        {head.then(|| view! {
+                            <button
+                                type="button"
+                                class="pref-bar-btn"
+                                aria-label="添加账号"
+                                title="添加账号"
+                                aria-haspopup="dialog"
+                                on:click=move |_| form.set(Some(Form::Add))
+                            >
+                                "+"
+                            </button>
+                        })}
+                        {(!off.is_empty()).then(|| view! { <DisabledMenu off /> })}
                     </div>
                 }
-            })}
+            })
+        }}
         {move || {
             form.get()
                 .map(|f| {
@@ -372,6 +382,97 @@ pub fn AccountsSection(
                     }
                 })
         }}
+    }
+}
+
+fn disabled_of(
+    accounts: LocalResource<Result<Accounts, api::ApiError>>,
+    provider: &str,
+) -> Vec<Account> {
+    accounts.with(|r| {
+        r.as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|a| {
+                a.accounts
+                    .iter()
+                    .filter(|x| x.provider == provider && x.disabled)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// 「⋯」menu in the list footer that brings a disabled account back.
+#[component]
+fn DisabledMenu(off: Vec<Account>) -> impl IntoView {
+    let open = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let root = NodeRef::<leptos::html::Div>::new();
+    let button = NodeRef::<leptos::html::Button>::new();
+    let close = Callback::new(move |_| {
+        open.set(false);
+        if let Some(b) = button.get_untracked() {
+            let _ = b.focus();
+        }
+    });
+    let n = off.len();
+    let off = StoredValue::new(off);
+    let items = move || off.get_value()
+        .into_iter()
+        .map(|a| {
+            let label = format!("启用「{}」", a.label);
+            view! {
+                <button
+                    role="menuitem"
+                    disabled=move || busy.get()
+                    on:click=move |_| {
+                        close.run(());
+                        let a = a.clone();
+                        busy.set(true);
+                        spawn_local(async move {
+                            if let Err(e) = patch(&a, json!({ "disabled": false })).await {
+                                toast_error("没启用成", &e);
+                            }
+                            let _ = busy.try_set(false);
+                        });
+                    }
+                >
+                    {label}
+                </button>
+            }
+        })
+        .collect_view();
+    view! {
+        <span class="more">
+            <button
+                type="button"
+                class="pref-bar-btn"
+                node_ref=button
+                aria-label=format!("已停用的账号（{n} 个）")
+                title=format!("已停用的账号（{n} 个）")
+                aria-haspopup="menu"
+                aria-expanded=move || open.get()
+                on:click=move |_| open.update(|o| *o = !*o)
+            >
+                "⋯"
+            </button>
+            <Show when=move || open.get()>
+                <div
+                    class="menu"
+                    node_ref=root
+                    role="menu"
+                    aria-label="已停用的账号"
+                    on:keydown=move |event| {
+                        if let Some(r) = root.get_untracked() {
+                            crate::components::menu::menu_keydown(&event, wasm_bindgen::JsCast::unchecked_ref(&*r), close);
+                        }
+                    }
+                >
+                    {items}
+                </div>
+            </Show>
+        </span>
     }
 }
 
@@ -462,3 +563,4 @@ pub fn RuntimeDetailPage() -> impl IntoView {
         view! { <RuntimeDetail id /> }
     }
 }
+

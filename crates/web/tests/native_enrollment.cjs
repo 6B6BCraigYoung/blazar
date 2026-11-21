@@ -179,7 +179,8 @@ async function intercept(route) {
         await page.evaluate(() => window.dispatchEvent(new FocusEvent('focus')));
         const row = page.locator('.acc-row').filter({hasText: 'New fixture'}).first();
         await row.getByText('已导入 · 待登记', {exact: true}).waitFor();
-        assert.equal(await button('使用', row).isDisabled(), true);
+        // No per-row "use this account" control any more: accounts are picked per conversation.
+        assert.equal(await row.getByRole('button', {name: '使用', exact: true}).count(), 0);
         await button('登记原 AMA 账号…', row).click();
         await dir.fill('/srv/fixture/new');
         await email.fill('new@example.test');
