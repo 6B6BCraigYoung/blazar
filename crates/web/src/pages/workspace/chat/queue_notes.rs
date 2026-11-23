@@ -43,6 +43,9 @@ pub fn background_note(n: u32, input_closed: bool) -> Option<String> {
     })
 }
 
+/// Shown while a remote conversation's blazar-fleet tools can't reach Blazar.
+pub const FLEET_DOWN_NOTE: &str = "The tunnel back to Blazar from this machine dropped and couldn't be restored on the port this conversation was started with · Blazar keeps retrying; a new conversation gets a working connection";
+
 /// The queued-message note: when it will actually go out.
 #[must_use]
 pub fn queued_when(input_closed: bool) -> &'static str {

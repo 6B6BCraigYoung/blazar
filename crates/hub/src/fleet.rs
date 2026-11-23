@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::Json;
@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use blazar_core_types::SessionId;
 use blazar_runtime::McpServerSpec;
+use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -20,10 +21,20 @@ use crate::api::Shared;
 use crate::bots::Caller;
 
 pub const PATH: &str = "/mcp/fleet";
+/// Answered by the relay with this hub's nonce, so a probe through the remote
+/// port proves it reaches this very instance and not a tunnel left behind.
+const PROBE_PATH: &str = "/mcp/fleet/probe";
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(25);
 const WATCHDOG_EVERY: Duration = Duration::from_secs(20);
+/// How long a successful probe vouches for a tunnel.
+const HEALTH_TTL: Duration = Duration::from_secs(45);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(not(test))]
+const REOPEN_RETRY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const REOPEN_RETRY: Duration = Duration::from_millis(10);
 
 const WORKER_WRITE_TOOLS: &[&str] = &[
     "send_prompt",
@@ -78,18 +89,71 @@ pub struct Grant {
     pub session: SessionId,
     pub node: String,
     pub caller: Option<Caller>,
+    /// The remote port written into this session's MCP config.
+    pub port: Option<u16>,
 }
 
-struct Tunnel {
+pub(crate) struct Tunnel {
     port: u16,
     child: Option<tokio::process::Child>,
+    /// When a probe last got this hub's nonce back through the remote port.
+    checked: Option<Instant>,
+    /// Kept apart: `Child::id` is gone once the exit has been reaped.
+    pid: Option<u32>,
 }
 
 impl Tunnel {
+    fn new(port: u16, child: Option<tokio::process::Child>) -> Self {
+        Self {
+            port,
+            pid: child.as_ref().and_then(tokio::process::Child::id),
+            child,
+            checked: None,
+        }
+    }
+
     fn alive(&mut self) -> bool {
         self.child
             .as_mut()
             .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        crate::ssh_tunnels::forget(self.pid);
+    }
+}
+
+/// Opening a reverse tunnel and checking it from the far end. The real one
+/// drives ssh; tests stand in a node whose ports can be occupied.
+pub(crate) trait TunnelOps: Send + Sync {
+    fn open<'a>(
+        &'a self,
+        node: &'a str,
+        relay_port: u16,
+        wanted: Option<u16>,
+    ) -> BoxFuture<'a, anyhow::Result<Tunnel>>;
+
+    /// Connects to `127.0.0.1:port` on the node and reads [`PROBE_PATH`];
+    /// true only if the answer carries `nonce`.
+    fn probe<'a>(&'a self, node: &'a str, port: u16, nonce: &'a str) -> BoxFuture<'a, bool>;
+}
+
+struct Ssh;
+
+impl TunnelOps for Ssh {
+    fn open<'a>(
+        &'a self,
+        node: &'a str,
+        relay_port: u16,
+        wanted: Option<u16>,
+    ) -> BoxFuture<'a, anyhow::Result<Tunnel>> {
+        Box::pin(open_tunnel(node, relay_port, wanted))
+    }
+
+    fn probe<'a>(&'a self, node: &'a str, port: u16, nonce: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(probe_tunnel(node, port, nonce))
     }
 }
 
@@ -107,7 +171,15 @@ impl Drop for Relay {
 fn relay_router(st: &Shared) -> axum::Router {
     axum::Router::new()
         .route(PATH, axum::routing::post(remote_mcp))
+        .route(PROBE_PATH, axum::routing::get(relay_probe))
         .with_state(Arc::downgrade(st))
+}
+
+async fn relay_probe(State(st): State<Weak<crate::state::AppState>>) -> Response {
+    match st.upgrade() {
+        Some(st) => st.fleet.nonce.clone().into_response(),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn remote_mcp(
@@ -124,18 +196,32 @@ async fn remote_mcp(
     mcp_reply(&st, Some(&grant), &body).await
 }
 
-#[derive(Default)]
 pub struct FleetState {
     relay: tokio::sync::OnceCell<Relay>,
     grants: Mutex<HashMap<String, Grant>>,
     tunnels: tokio::sync::Mutex<HashMap<String, Tunnel>>,
+    /// Tunnels on ports that sessions started before a move still have in
+    /// their config, kept up beside the node's main tunnel.
+    extras: tokio::sync::Mutex<HashMap<(String, u16), Tunnel>>,
+    /// Whether the last check of (node, remote port) got through to this hub.
+    /// Kept apart from the tunnels so readers never wait behind an ssh call.
+    health: Mutex<HashMap<(String, u16), bool>>,
+    nonce: String,
+    ops: Arc<dyn TunnelOps>,
+}
+
+impl Default for FleetState {
+    fn default() -> Self {
+        Self::with_ops(Arc::new(Ssh))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn digest(token: &str) -> String {
-    Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(&Sha256::digest(token.as_bytes()))
 }
 
 fn tunnel_key(node: &str) -> String {
@@ -143,10 +229,34 @@ fn tunnel_key(node: &str) -> String {
 }
 
 impl FleetState {
+    pub(crate) fn with_ops(ops: Arc<dyn TunnelOps>) -> Self {
+        let mut bytes = [0u8; 16];
+        let _ = getrandom::fill(&mut bytes);
+        Self {
+            relay: tokio::sync::OnceCell::new(),
+            grants: Mutex::default(),
+            tunnels: tokio::sync::Mutex::default(),
+            extras: tokio::sync::Mutex::default(),
+            health: Mutex::default(),
+            nonce: format!("blazar-fleet-{}", hex(&bytes)),
+            ops,
+        }
+    }
+
     pub fn issue(
         &self,
         session: SessionId,
         node: &str,
+        caller: Option<Caller>,
+    ) -> anyhow::Result<String> {
+        self.issue_on(session, node, None, caller)
+    }
+
+    fn issue_on(
+        &self,
+        session: SessionId,
+        node: &str,
+        port: Option<u16>,
         caller: Option<Caller>,
     ) -> anyhow::Result<String> {
         let mut bytes = [0u8; 32];
@@ -161,6 +271,7 @@ impl FleetState {
                 session,
                 node: node.to_owned(),
                 caller,
+                port,
             },
         );
         Ok(token)
@@ -208,6 +319,11 @@ impl FleetState {
             && node != "local"
         {
             self.tunnels.lock().await.remove(&node);
+            self.extras.lock().await.retain(|(n, _), _| n != &node);
+            self.health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(n, _), _| n != &node);
         }
     }
 
@@ -231,52 +347,245 @@ impl FleetState {
 
     async fn tunnel_port(&self, st: &Shared, node: &str) -> anyhow::Result<u16> {
         let relay_port = self.relay_port(st).await?;
-        let mut tunnels = self.tunnels.lock().await;
-        let wanted = if let Some(tunnel) = tunnels.get_mut(node) {
-            if tunnel.alive() {
-                return Ok(tunnel.port);
-            }
-            Some(tunnel.port)
-        } else {
-            None
-        };
-        let tunnel = open_tunnel(node, relay_port, wanted).await?;
-        let port = tunnel.port;
-        tunnels.insert(node.to_owned(), tunnel);
-        Ok(port)
+        self.working_port(node, relay_port).await
     }
 
+    fn note(&self, node: &str, port: u16, ok: bool) {
+        self.health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((node.to_owned(), port), ok);
+    }
+
+    /// Whether `tunnel` still carries traffic from the node to this hub.
+    /// A probe is an ssh round trip, so a success is trusted for a while.
+    async fn healthy(&self, node: &str, tunnel: &mut Tunnel) -> bool {
+        if !tunnel.alive() {
+            tunnel.checked = None;
+            return false;
+        }
+        if tunnel.checked.is_some_and(|at| at.elapsed() < HEALTH_TTL) {
+            return true;
+        }
+        let ok = self.ops.probe(node, tunnel.port, &self.nonce).await;
+        tunnel.checked = ok.then(Instant::now);
+        ok
+    }
+
+    /// Opens a tunnel and only hands it back once a probe from the node's side
+    /// of the port reaches this hub. An ssh that holds the port but forwards
+    /// to a dead hub, or one that lost the port to such a leftover, fails here.
+    async fn establish(
+        &self,
+        node: &str,
+        relay_port: u16,
+        wanted: Option<u16>,
+    ) -> anyhow::Result<Tunnel> {
+        let mut tunnel = self.ops.open(node, relay_port, wanted).await?;
+        if self.ops.probe(node, tunnel.port, &self.nonce).await {
+            tunnel.checked = Some(Instant::now());
+            return Ok(tunnel);
+        }
+        let port = tunnel.port;
+        drop(tunnel);
+        anyhow::bail!(
+            "{node} 上的 127.0.0.1:{port} 没有通到这个 Blazar（可能被之前留下的隧道占着）"
+        )
+    }
+
+    /// A remote port that verifiably reaches this hub, for a session about to
+    /// start. Keeps the current port when it works or can be rebuilt; else
+    /// moves to a fresh one, and the caller writes that one into the config.
+    async fn working_port(&self, node: &str, relay_port: u16) -> anyhow::Result<u16> {
+        let mut tunnels = self.tunnels.lock().await;
+        let current = match tunnels.get_mut(node) {
+            Some(tunnel) => {
+                if self.healthy(node, tunnel).await {
+                    let port = tunnel.port;
+                    self.note(node, port, true);
+                    return Ok(port);
+                }
+                Some(tunnel.port)
+            }
+            None => None,
+        };
+        let attempts: Vec<Option<u16>> = match current {
+            Some(port) => vec![Some(port), None, None],
+            None => vec![None, None],
+        };
+        let mut errors = Vec::new();
+        for wanted in attempts {
+            match self.establish(node, relay_port, wanted).await {
+                Ok(tunnel) => {
+                    let port = tunnel.port;
+                    if let Some(old) = current
+                        && old != port
+                    {
+                        tracing::warn!(target: "blazar::fleet", "{node} 的调度回程端口 {old} 用不了，新会话改用 {port}");
+                    }
+                    tunnels.insert(node.to_owned(), tunnel);
+                    self.note(node, port, true);
+                    return Ok(port);
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        if let Some(port) = current {
+            self.note(node, port, false);
+        }
+        anyhow::bail!("到 {node} 的调度回程建不起来：{}", errors.join("；"))
+    }
+
+    /// Restores the tunnel on the port running sessions already have in their
+    /// config. Only that port helps them, so this never moves it; if the port
+    /// can't be had, the node is marked down and the watchdog keeps trying.
     async fn reopen(&self, node: &str, relay_port: u16, port: u16) -> anyhow::Result<()> {
         let mut tunnels = self.tunnels.lock().await;
         let tunnel = tunnels
             .entry(node.to_owned())
-            .or_insert(Tunnel { port, child: None });
-        if !tunnel.alive() {
-            *tunnel = open_tunnel(node, relay_port, Some(tunnel.port)).await?;
+            .or_insert_with(|| Tunnel::new(port, None));
+        if self.healthy(node, tunnel).await {
+            self.note(node, tunnel.port, true);
+            return Ok(());
         }
-        Ok(())
-    }
-
-    async fn repair_tunnels(&self, relay_port: u16) -> Vec<(String, Result<u16, String>)> {
-        let mut tunnels = self.tunnels.lock().await;
-        let mut dead: Vec<(String, u16)> = Vec::new();
-        for (n, t) in tunnels.iter_mut() {
-            if !t.alive() {
-                dead.push((n.clone(), t.port));
+        let port = tunnel.port;
+        let mut last = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                // A leftover just ended needs a moment before sshd frees the port.
+                tokio::time::sleep(REOPEN_RETRY).await;
+            }
+            match self.establish(node, relay_port, Some(port)).await {
+                Ok(fresh) => {
+                    *tunnel = fresh;
+                    self.note(node, port, true);
+                    return Ok(());
+                }
+                Err(error) => last = Some(error),
             }
         }
+        *tunnel = Tunnel::new(port, None);
+        self.note(node, port, false);
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("没能重建")))
+    }
+
+    /// Checks every tunnel from the node's side and rebuilds the ones that no
+    /// longer reach this hub, on the same port.
+    async fn repair_tunnels(&self, relay_port: u16) -> Vec<(String, Result<u16, String>)> {
+        let mut tunnels = self.tunnels.lock().await;
         let mut out = Vec::new();
-        for (node, port) in dead {
-            match open_tunnel(&node, relay_port, Some(port)).await {
-                Ok(t) => {
-                    let got = t.port;
-                    tunnels.insert(node.clone(), t);
-                    out.push((node, Ok(got)));
+        let nodes: Vec<String> = tunnels.keys().cloned().collect();
+        for node in nodes {
+            let Some(tunnel) = tunnels.get_mut(&node) else {
+                continue;
+            };
+            let port = tunnel.port;
+            if self.healthy(&node, tunnel).await {
+                self.note(&node, port, true);
+                continue;
+            }
+            match self.establish(&node, relay_port, Some(port)).await {
+                Ok(fresh) => {
+                    tunnels.insert(node.clone(), fresh);
+                    self.note(&node, port, true);
+                    out.push((node, Ok(port)));
                 }
-                Err(e) => out.push((node, Err(e.to_string()))),
+                Err(e) => {
+                    tunnels.insert(node.clone(), Tunnel::new(port, None));
+                    self.note(&node, port, false);
+                    out.push((node, Err(e.to_string())));
+                }
+            }
+        }
+        let main: Vec<(String, u16)> = tunnels.iter().map(|(n, t)| (n.clone(), t.port)).collect();
+        drop(tunnels);
+        out.extend(self.repair_extras(relay_port, &main).await);
+        out
+    }
+
+    /// Keeps a tunnel on every port a running session was given, after the
+    /// node's main tunnel had to move (its old port was held by something
+    /// else). Once the port is free again those sessions reconnect.
+    async fn repair_extras(
+        &self,
+        relay_port: u16,
+        main: &[(String, u16)],
+    ) -> Vec<(String, Result<u16, String>)> {
+        let mut wanted: Vec<(String, u16)> = self
+            .grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|g| g.node != "local")
+            .filter_map(|g| Some((g.node.clone(), g.port?)))
+            .filter(|key| !main.contains(key))
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        let mut extras = self.extras.lock().await;
+        extras.retain(|key, _| wanted.contains(key));
+        let mut out = Vec::new();
+        for (node, port) in wanted {
+            let key = (node.clone(), port);
+            if let Some(tunnel) = extras.get_mut(&key)
+                && self.healthy(&node, tunnel).await
+            {
+                self.note(&node, port, true);
+                continue;
+            }
+            match self.establish(&node, relay_port, Some(port)).await {
+                Ok(fresh) => {
+                    extras.insert(key, fresh);
+                    self.note(&node, port, true);
+                    out.push((node, Ok(port)));
+                }
+                Err(e) => {
+                    extras.remove(&key);
+                    self.note(&node, port, false);
+                    out.push((node, Err(e.to_string())));
+                }
             }
         }
         out
+    }
+
+    /// The session runs on a remote node whose fleet tunnel doesn't reach this
+    /// hub on the port in its config: its blazar-fleet tools won't answer.
+    #[must_use]
+    pub fn fleet_down(&self, session: SessionId) -> bool {
+        let wanted = {
+            let grants = self.grants.lock().unwrap_or_else(PoisonError::into_inner);
+            grants
+                .values()
+                .find(|g| g.session == session && g.node != "local")
+                .map(|g| (g.node.clone(), g.port))
+        };
+        let Some((node, port)) = wanted else {
+            return false;
+        };
+        let Some(port) = port else {
+            return false;
+        };
+        let health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        // Not checked yet since this hub started: don't cry wolf.
+        health.get(&(node, port)).is_some_and(|ok| !ok)
+    }
+
+    fn down_sessions(&self) -> Vec<SessionId> {
+        let sessions: Vec<SessionId> = self
+            .grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|g| g.session)
+            .collect();
+        let mut down: Vec<SessionId> = sessions
+            .into_iter()
+            .filter(|s| self.fleet_down(*s))
+            .collect();
+        down.sort_by_key(|s| s.0);
+        down.dedup();
+        down
     }
 
     #[must_use]
@@ -297,7 +606,8 @@ fn allocated_port(line: &str) -> Option<u16> {
 async fn open_tunnel(node: &str, relay_port: u16, wanted: Option<u16>) -> anyhow::Result<Tunnel> {
     blazar_transport::validate_ssh_target(node).map_err(|error| anyhow::anyhow!("{error}"))?;
     let remote_port = wanted.unwrap_or(0);
-    let mut child = tokio::process::Command::new("ssh")
+    let forward = format!("127.0.0.1:{remote_port}:127.0.0.1:{relay_port}");
+    let child = tokio::process::Command::new("ssh")
         .args([
             "-o",
             "ConnectTimeout=10",
@@ -318,7 +628,7 @@ async fn open_tunnel(node: &str, relay_port: u16, wanted: Option<u16>) -> anyhow
             "-N",
             "-R",
         ])
-        .arg(format!("127.0.0.1:{remote_port}:127.0.0.1:{relay_port}"))
+        .arg(&forward)
         .arg("--")
         .arg(node)
         .stdin(Stdio::null())
@@ -327,7 +637,9 @@ async fn open_tunnel(node: &str, relay_port: u16, wanted: Option<u16>) -> anyhow
         .kill_on_drop(true)
         .spawn()
         .context("起不了 ssh")?;
-    let stderr = child.stderr.take().context("拿不到 ssh 的输出")?;
+    crate::ssh_tunnels::record(&child, &forward, node);
+    let mut child = Recorded(Some(child));
+    let stderr = child.get().stderr.take().context("拿不到 ssh 的输出")?;
     let mut lines = BufReader::new(stderr).lines();
     if let Some(port) = wanted {
         let settled = tokio::time::timeout(Duration::from_secs(8), async {
@@ -342,19 +654,16 @@ async fn open_tunnel(node: &str, relay_port: u16, wanted: Option<u16>) -> anyhow
             last
         })
         .await;
-        return match (settled, child.try_wait()) {
-            (Err(_), Ok(None)) | (Ok(_), Ok(None)) => {
+        // ssh closes stderr only when it exits; with ExitOnForwardFailure that
+        // means the port was refused (often held by a leftover tunnel). The
+        // process may not be reaped yet, so never read EOF as success.
+        return match settled {
+            Err(_) if matches!(child.get().try_wait(), Ok(None)) => {
                 tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-                Ok(Tunnel {
-                    port,
-                    child: Some(child),
-                })
+                Ok(Tunnel::new(port, child.take()))
             }
-            (Ok(last), _) => anyhow::bail!("ssh 没能按原端口 {port} 重建反向转发：{last}"),
-            (Err(_), Ok(Some(status))) => {
-                anyhow::bail!("ssh 重建反向转发时退出了：{status}")
-            }
-            (Err(_), Err(e)) => anyhow::bail!("ssh 状态读不到：{e}"),
+            Err(_) => anyhow::bail!("ssh 按原端口 {port} 重建反向转发时退出了"),
+            Ok(last) => anyhow::bail!("ssh 没能按原端口 {port} 重建反向转发：{last}"),
         };
     }
     let port = tokio::time::timeout(TUNNEL_TIMEOUT, async {
@@ -372,10 +681,98 @@ async fn open_tunnel(node: &str, relay_port: u16, wanted: Option<u16>) -> anyhow
     .await
     .map_err(|_| anyhow::anyhow!("等 {node} 分配回程端口超时"))??;
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    Ok(Tunnel {
-        port,
-        child: Some(child),
-    })
+    Ok(Tunnel::new(port, child.take()))
+}
+
+/// A tunnel process that hasn't been handed to a [`Tunnel`] yet; dropping it
+/// on an error path ends the process and drops it from the record.
+struct Recorded(Option<tokio::process::Child>);
+
+impl Recorded {
+    fn get(&mut self) -> &mut tokio::process::Child {
+        self.0.as_mut().expect("child taken")
+    }
+
+    fn take(&mut self) -> Option<tokio::process::Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        // Still unreaped here: only error paths before any wait drop it.
+        if let Some(child) = &self.0 {
+            crate::ssh_tunnels::forget(child.id());
+        }
+    }
+}
+
+/// Reaches the remote port from the node's side with `ssh -W`, which needs
+/// nothing installed there, and asks it for this hub's nonce.
+async fn probe_tunnel(node: &str, port: u16, nonce: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if blazar_transport::validate_ssh_target(node).is_err() {
+        return false;
+    }
+    let Ok(mut child) = tokio::process::Command::new("ssh")
+        .args([
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "NumberOfPasswordPrompts=0",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-W",
+        ])
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("--")
+        .arg(node)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return false;
+    };
+    let (Some(mut input), Some(mut output)) = (child.stdin.take(), child.stdout.take()) else {
+        return false;
+    };
+    let exchange = async {
+        let request = format!(
+            "GET {PROBE_PATH} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        input.write_all(request.as_bytes()).await.ok()?;
+        input.flush().await.ok()?;
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while reply.len() < 8192 {
+            let n = output.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            reply.extend_from_slice(&chunk[..n]);
+            if probe_answered(&reply, nonce) {
+                break;
+            }
+        }
+        Some(reply)
+    };
+    let reply = tokio::time::timeout(PROBE_TIMEOUT, exchange)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    drop(input);
+    let _ = child.start_kill();
+    probe_answered(&reply, nonce)
+}
+
+fn probe_answered(reply: &[u8], nonce: &str) -> bool {
+    let text = String::from_utf8_lossy(reply);
+    text.starts_with("HTTP/1.") && text.contains(" 200 ") && text.contains(nonce)
 }
 
 pub async fn watchdog(st: Shared) {
@@ -387,6 +784,7 @@ pub async fn watchdog(st: Shared) {
         let Some(relay) = st.fleet.relay.get() else {
             continue;
         };
+        let before = st.fleet.down_sessions();
         for (node, result) in st.fleet.repair_tunnels(relay.port).await {
             match result {
                 Ok(p) => {
@@ -396,6 +794,10 @@ pub async fn watchdog(st: Shared) {
                     tracing::warn!(target: "blazar::fleet", "{node} 的调度回程断了，重建失败：{e}")
                 }
             }
+        }
+        if st.fleet.down_sessions() != before {
+            // Chat threads carry `fleet_down`; let the UI reload them.
+            st.emit(blazar_core_types::api::ServerEvent::WorkspacesChanged);
         }
     }
 }
@@ -488,15 +890,16 @@ pub async fn mcp_spec(
     if !force && !enabled(st).await {
         return Ok(None);
     }
-    let url = if node == "local" {
+    let (url, port) = if node == "local" {
         let base = crate::office::HUB_URL.get().context("hub 地址还没就绪")?;
-        format!("{base}{PATH}")
+        (format!("{base}{PATH}"), None)
     } else {
+        // Only a port a probe just got through goes into the config.
         let port = st.fleet.tunnel_port(st, node).await?;
         let _ = crate::office::kv_put(st, &tunnel_key(node), &json!(port)).await;
-        format!("http://127.0.0.1:{port}{PATH}")
+        (format!("http://127.0.0.1:{port}{PATH}"), Some(port))
     };
-    let token = st.fleet.issue(session, node, caller)?;
+    let token = st.fleet.issue_on(session, node, port, caller)?;
     remember(st, &token).await;
     Ok(Some(McpServerSpec {
         name: blazar_mcp::fleet::SERVER_NAME.into(),
@@ -568,10 +971,23 @@ pub async fn restore(st: &Shared) {
             .fetch_all(pool)
             .await
             .unwrap_or_default();
+    let mut ports: HashMap<String, Option<u16>> = HashMap::new();
     for (digest, session, node, caller) in rows {
         let Ok(id) = session.parse() else {
             continue;
         };
+        if !ports.contains_key(&node) {
+            let saved = crate::office::kv_get(st, &tunnel_key(&node))
+                .await
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok());
+            ports.insert(node.clone(), saved);
+        }
+        let port = ports
+            .get(&node)
+            .copied()
+            .flatten()
+            .filter(|_| node != "local");
         let Ok(caller) = caller.as_deref().map(serde_json::from_str).transpose() else {
             tracing::warn!(target: "blazar::fleet", "会话 {id} 的调度权限记录损坏，跳过恢复");
             continue;
@@ -582,6 +998,7 @@ pub async fn restore(st: &Shared) {
                 session: SessionId(id),
                 node,
                 caller,
+                port,
             },
         );
     }
@@ -613,9 +1030,12 @@ pub async fn reopen_tunnels(st: Shared) {
                 tracing::info!(target: "blazar::fleet", "{node} 的调度回程已按端口 {port} 恢复")
             }
             Err(error) => {
-                tracing::warn!(target: "blazar::fleet", "{node} 的调度回程没能按端口 {port} 恢复: {error}")
+                tracing::warn!(target: "blazar::fleet", "{node} 的调度回程没能按端口 {port} 恢复，那台机器上在跑的会话暂时用不了调度工具: {error}")
             }
         }
+    }
+    if !st.fleet.down_sessions().is_empty() {
+        st.emit(blazar_core_types::api::ServerEvent::WorkspacesChanged);
     }
 }
 
@@ -944,6 +1364,214 @@ mod tests {
             assert!(attempts[0].1.is_err());
             assert_eq!(fleet.tunnels.lock().await["-invalid"].port, 30000);
         }
+    }
+
+    /// A node whose remote ports may still be held by a tunnel the previous
+    /// hub left behind: such a port takes connections and forwards them to a
+    /// local port nobody listens on any more.
+    #[derive(Default)]
+    struct Node {
+        /// Remote port -> the local port it forwards to.
+        ports: Mutex<HashMap<u16, u16>>,
+        /// Ports a leftover tunnel holds; ssh can't bind them.
+        leftovers: Mutex<Vec<u16>>,
+        /// Like the old race: report the old port as rebuilt even though ssh
+        /// lost it to the leftover.
+        claims_success: bool,
+        next: Mutex<u16>,
+        /// The local port this hub's relay listens on now.
+        relay: u16,
+    }
+
+    impl Node {
+        fn leftover(&self, remote: u16, dead_local: u16) {
+            self.ports.lock().unwrap().insert(remote, dead_local);
+            self.leftovers.lock().unwrap().push(remote);
+        }
+
+        fn leftover_ends(&self, remote: u16) {
+            self.ports.lock().unwrap().remove(&remote);
+            self.leftovers.lock().unwrap().retain(|p| *p != remote);
+        }
+    }
+
+    fn waiting_child() -> tokio::process::Child {
+        tokio::process::Command::new("sleep")
+            .arg("600")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    impl TunnelOps for Node {
+        fn open<'a>(
+            &'a self,
+            _node: &'a str,
+            relay_port: u16,
+            wanted: Option<u16>,
+        ) -> BoxFuture<'a, anyhow::Result<Tunnel>> {
+            Box::pin(async move {
+                let port = match wanted {
+                    Some(p) => p,
+                    None => {
+                        let mut next = self.next.lock().unwrap();
+                        *next += 1;
+                        40000 + *next
+                    }
+                };
+                if self.leftovers.lock().unwrap().contains(&port) {
+                    if !self.claims_success {
+                        anyhow::bail!("remote port forwarding failed for listen port {port}");
+                    }
+                } else {
+                    self.ports.lock().unwrap().insert(port, relay_port);
+                }
+                Ok(Tunnel::new(port, Some(waiting_child())))
+            })
+        }
+
+        fn probe<'a>(&'a self, _node: &'a str, port: u16, nonce: &'a str) -> BoxFuture<'a, bool> {
+            Box::pin(async move {
+                !nonce.is_empty() && self.ports.lock().unwrap().get(&port) == Some(&self.relay)
+            })
+        }
+    }
+
+    fn running_on(fleet: &FleetState, node: &str, port: u16) -> SessionId {
+        let session = SessionId::new();
+        fleet.issue_on(session, node, Some(port), None).unwrap();
+        session
+    }
+
+    /// 2026-11-23, sim-pro6000x8-1: the desktop restarted while the old ssh
+    /// still held remote 46177 → 57251 (dead). The new hub kept writing
+    /// 46177 into new sessions' MCP config and every one failed.
+    #[tokio::test]
+    async fn after_a_restart_a_leftover_tunnels_port_is_never_handed_out() {
+        for claims_success in [true, false] {
+            let node = Arc::new(Node {
+                claims_success,
+                relay: 51650,
+                ..Node::default()
+            });
+            node.leftover(46177, 57251);
+            let fleet = FleetState::with_ops(node.clone());
+            let before = running_on(&fleet, "sim", 46177);
+
+            // Restoring the running sessions' port fails instead of pretending.
+            assert!(fleet.reopen("sim", 51650, 46177).await.is_err());
+            assert!(fleet.fleet_down(before), "the UI flags the running session");
+
+            // A new session gets a port that verifiably reaches this hub.
+            let port = fleet.working_port("sim", 51650).await.unwrap();
+            assert_ne!(port, 46177);
+            assert!(node.probe("sim", port, &fleet.nonce).await);
+            let after = running_on(&fleet, "sim", port);
+            assert!(!fleet.fleet_down(after));
+            assert!(fleet.fleet_down(before));
+
+            // Once the leftover is gone the old port comes back for the
+            // sessions that were started on it.
+            node.leftover_ends(46177);
+            fleet.repair_tunnels(51650).await;
+            assert!(!fleet.fleet_down(before), "claims_success={claims_success}");
+            assert!(!fleet.fleet_down(after));
+        }
+    }
+
+    /// With the leftover ended at start (see `ssh_tunnels::reap`), the port
+    /// the running sessions were given is restored and nothing is flagged.
+    #[tokio::test]
+    async fn after_a_restart_the_old_port_is_restored_once_the_leftover_is_ended() {
+        let node = Arc::new(Node {
+            relay: 51650,
+            ..Node::default()
+        });
+        let fleet = FleetState::with_ops(node.clone());
+        let before = running_on(&fleet, "sim", 46177);
+        fleet.reopen("sim", 51650, 46177).await.unwrap();
+        assert!(!fleet.fleet_down(before));
+        assert_eq!(fleet.working_port("sim", 51650).await.unwrap(), 46177);
+    }
+
+    /// A tunnel that is up but forwards somewhere else (the relay moved, the
+    /// far end got rebound) is caught by the probe and rebuilt.
+    #[tokio::test]
+    async fn a_live_tunnel_that_no_longer_reaches_this_hub_is_rebuilt() {
+        let node = Arc::new(Node {
+            relay: 51650,
+            ..Node::default()
+        });
+        let fleet = FleetState::with_ops(node.clone());
+        let port = fleet.working_port("sim", 51650).await.unwrap();
+        let session = running_on(&fleet, "sim", port);
+        node.ports.lock().unwrap().insert(port, 57251);
+        // Pretend the last good probe has gone stale.
+        fleet.tunnels.lock().await.get_mut("sim").unwrap().checked = None;
+        fleet.repair_tunnels(51650).await;
+        assert_eq!(node.ports.lock().unwrap()[&port], 51650);
+        assert!(!fleet.fleet_down(session));
+    }
+
+    /// Live check of the real ssh path against a node in `~/.ssh/config`:
+    /// `BLAZAR_TEST_SSH_NODE=host cargo test -p blazar-hub -- --ignored live_`.
+    /// A leftover tunnel (forwarding to a dead local port) holds a remote
+    /// port; the hub must not hand that port out and must move to one that a
+    /// probe from the node proves reaches its relay.
+    #[tokio::test]
+    #[ignore = "needs an ssh host"]
+    async fn live_leftover_tunnel_is_detected_over_ssh() {
+        let Ok(node) = std::env::var("BLAZAR_TEST_SSH_NODE") else {
+            return;
+        };
+        let fleet = Arc::new(FleetState::default());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let relay = listener.local_addr().unwrap().port();
+        let nonce = fleet.nonce.clone();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                PROBE_PATH,
+                axum::routing::get(move || {
+                    let n = nonce.clone();
+                    async move { n }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        // The leftover: forwards to a local port nobody listens on.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let leftover = open_tunnel(&node, dead_port, None).await.unwrap();
+        let held = leftover.port;
+        assert!(!probe_tunnel(&node, held, &fleet.nonce).await);
+        // ssh can't take the held port, and says so instead of pretending.
+        assert!(open_tunnel(&node, relay, Some(held)).await.is_err());
+        assert!(fleet.reopen(&node, relay, held).await.is_err());
+        let port = fleet.working_port(&node, relay).await.unwrap();
+        assert_ne!(port, held);
+        assert!(probe_tunnel(&node, port, &fleet.nonce).await);
+        // With the leftover gone, the held port is restored for old sessions.
+        let old = running_on(&fleet, &node, held);
+        drop(leftover);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        fleet.repair_tunnels(relay).await;
+        assert!(!fleet.fleet_down(old));
+        assert!(probe_tunnel(&node, held, &fleet.nonce).await);
+    }
+
+    #[test]
+    fn a_probe_only_counts_with_this_hubs_nonce() {
+        let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\nblazar-fleet-abc";
+        assert!(probe_answered(ok, "blazar-fleet-abc"));
+        assert!(!probe_answered(ok, "blazar-fleet-def"));
+        assert!(!probe_answered(b"", "blazar-fleet-abc"));
+        assert!(!probe_answered(
+            b"HTTP/1.1 405 Method Not Allowed\r\n\r\nblazar-fleet-abc",
+            "blazar-fleet-abc"
+        ));
     }
 
     #[test]

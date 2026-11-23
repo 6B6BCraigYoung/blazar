@@ -20,6 +20,7 @@ pub mod mesh;
 pub mod office;
 mod routes;
 pub mod sims;
+pub mod ssh_tunnels;
 mod skills;
 pub mod transfer;
 mod work;
@@ -131,6 +132,7 @@ pub async fn build_state_with_services(
     )?;
     let _ = st.auth.set(auth);
 
+    services.local(|| ssh_tunnels::start(&cfg.db_path));
     fleet::restore(&st).await;
     services.spawn(fleet::reopen_tunnels(st.clone()));
     let rejoin = st.clone();

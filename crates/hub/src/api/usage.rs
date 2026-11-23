@@ -257,6 +257,9 @@ pub async fn workspace_sessions(
                     "background": latest.as_ref().and_then(|l| background.get(l)).copied().unwrap_or(0),
                     // Its input is closed: queued messages wait for those tasks.
                     "input_closed": latest.as_ref().is_some_and(|l| closed.contains(l)),
+                    // Running remotely, but its fleet tunnel no longer reaches this hub.
+                    // (Grants only exist while a session runs.)
+                    "fleet_down": latest.as_ref().and_then(|l| l.parse().ok()).is_some_and(|id| st.fleet.fleet_down(SessionId(id))),
                     "cause": r.try_get::<Option<String>, _>("cause").unwrap_or(None),
                     "handled": r.try_get::<Option<bool>, _>("handled").unwrap_or(None) == Some(true),
                     "auto": r.try_get::<Option<bool>, _>("routed").unwrap_or(None) == Some(true),

@@ -846,6 +846,18 @@ pub(super) fn mcp_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView {
                     .unwrap_or_default()
             });
         }
+        // The init event said connected, but the tunnel has since broken.
+        let view_id = chat.view.get();
+        if chat
+            .threads
+            .with(|t| t.iter().any(|x| Some(&x.id) == view_id.as_ref() && x.fleet_down))
+        {
+            for m in &mut list {
+                if m.name == "blazar-fleet" {
+                    m.status = "failed".into();
+                }
+            }
+        }
         let order = |s: &str| match s {
             "failed" => 0,
             "needs-auth" => 1,

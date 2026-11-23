@@ -38,6 +38,10 @@ pub struct Thread {
     /// background work, and queued messages go out after it exits.
     #[serde(default)]
     pub input_closed: bool,
+    /// Runs remotely, but the hub's fleet tunnel no longer reaches it on the
+    /// port in its config: its blazar-fleet tools don't answer.
+    #[serde(default)]
+    pub fleet_down: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

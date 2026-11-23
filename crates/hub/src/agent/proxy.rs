@@ -44,6 +44,14 @@ pub fn claude_upstream_client() -> Result<reqwest::Client, String> {
 struct Tunnel {
     port: u16,
     child: tokio::process::Child,
+    /// Kept apart: `Child::id` is gone once the exit has been reaped.
+    pid: Option<u32>,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        crate::ssh_tunnels::forget(self.pid);
+    }
 }
 
 type NetEnv = Vec<(String, String)>;
@@ -634,6 +642,7 @@ async fn open_tunnel(node: &str, remote: u16, local: u16) -> Result<tokio::proce
     use std::process::Stdio;
     blazar_transport::validate_ssh_target(node).map_err(|e| e.to_string())?;
     let resolved = blazar_transport::ssh_opts_without_forwards(node).await;
+    let forward = format!("127.0.0.1:{remote}:127.0.0.1:{local}");
     let mut child = tokio::process::Command::new("ssh")
         .args([
             "-N",
@@ -650,7 +659,7 @@ async fn open_tunnel(node: &str, remote: u16, local: u16) -> Result<tokio::proce
             "-o",
             "ControlPath=none",
             "-R",
-            &format!("127.0.0.1:{remote}:127.0.0.1:{local}"),
+            &forward,
         ])
         .args(&resolved)
         .arg("--")
@@ -661,9 +670,12 @@ async fn open_tunnel(node: &str, remote: u16, local: u16) -> Result<tokio::proce
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("起不了 ssh：{e}"))?;
+    crate::ssh_tunnels::record(&child, &forward, node);
+    let pid = child.id();
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         if let Ok(Some(_)) = child.try_wait() {
+            crate::ssh_tunnels::forget(pid);
             let mut err = String::new();
             if let Some(mut e) = child.stderr.take() {
                 use tokio::io::AsyncReadExt;
@@ -732,11 +744,13 @@ pub async fn ensure_tunnel(st: &Shared, node: &str) -> Result<u16, String> {
         match open_tunnel(node, port, local).await {
             Ok(child) => {
                 if !tunnel_works(st, node, port).await {
+                    crate::ssh_tunnels::forget(child.id());
                     last = "隧道建好了但在远端访问不到".into();
                     continue;
                 }
                 let _ = crate::office::kv_put(st, &port_key(node), &json!(port)).await;
-                tunnels.insert(node.to_owned(), Tunnel { port, child });
+                let pid = child.id();
+                tunnels.insert(node.to_owned(), Tunnel { port, child, pid });
                 drop(tunnels);
                 watch(st, node).await;
                 if i > 0 {

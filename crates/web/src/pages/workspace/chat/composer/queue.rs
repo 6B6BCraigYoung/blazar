@@ -49,6 +49,31 @@ pub(super) fn BackgroundBand(chat: Chat) -> impl IntoView {
     }
 }
 
+/// The open conversation's fleet tunnel broke (for instance across a desktop
+/// restart) and couldn't be rebuilt on the port it was started with.
+#[component]
+pub(super) fn FleetBand(chat: Chat) -> impl IntoView {
+    move || {
+        let view_id = chat.view.get()?;
+        let down = chat
+            .threads
+            .with(|t| t.iter().any(|x| x.id == view_id && x.fleet_down));
+        down.then(|| {
+            view! {
+                <div class="cb-band queue">
+                    <div class="cq-h">
+                        <span class="cq-dot" data-held="true"></span>
+                        <b>"Fleet tools unavailable"</b>
+                        <span class="muted">
+                            {super::super::queue_notes::FLEET_DOWN_NOTE}
+                        </span>
+                    </div>
+                </div>
+            }
+        })
+    }
+}
+
 #[component]
 pub(super) fn QueueBand(chat: Chat) -> impl IntoView {
     move || {
