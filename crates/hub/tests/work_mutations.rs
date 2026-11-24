@@ -304,3 +304,63 @@ async fn the_inbox_total_counts_read_and_archived_items_too() {
     assert_eq!(v["unread"], 0);
     assert_eq!(v["total"], 1);
 }
+
+#[tokio::test]
+async fn only_entries_that_block_a_run_count_as_needing_you() {
+    let (_dir, state, app) = fixture().await;
+    // Rows shaped like the ones earlier versions wrote: nothing about the split is stored.
+    for (id, kind, ref_id, resolved) in [
+        ("appr", "approval", Some("ap-1"), None),
+        ("card", "question", Some("ask:s1"), None),
+        ("held", "denied", Some("toolu_1"), None),
+        ("late", "alert", Some("rule:job_overdue:j1"), None),
+        ("lost", "alert", Some("job-lost:j2"), None),
+        ("fail", "run_failed", None, None),
+        ("note", "report", None, None),
+        ("done", "question", Some("ask:s2"), Some("1")),
+    ] {
+        sqlx::query(
+            "INSERT INTO inbox (id, kind, title, body, ref_id, created_at, resolved_at, archived_at)
+             VALUES (?1, ?2, '标准件资产·8 族 236 件重算', '', ?3, '0', ?4, ?4)",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(ref_id)
+        .bind(resolved)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    }
+    let get = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let res = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = http_body_util::BodyExt::collect(res.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+    let v = get("/api/inbox?filter=all").await;
+    let bucket = |id: &str| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["id"] == id)
+            .map(|it| (it["bucket"].clone(), it["waiting_for"].is_string()))
+            .unwrap()
+    };
+    for id in ["appr", "card", "held"] {
+        assert_eq!(bucket(id), (json!("needs"), true), "{id}");
+    }
+    for id in ["late", "lost", "fail", "note"] {
+        assert_eq!(bucket(id), (json!("notice"), false), "{id}");
+    }
+    assert_eq!(v["needs"], 3);
+    assert_eq!(get("/api/inbox/count").await["needs"], 3);
+}

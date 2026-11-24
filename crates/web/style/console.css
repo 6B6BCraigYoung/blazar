@@ -121,6 +121,8 @@
 }
 /* The same approval is already in the open conversation: quiet the card and let the
    conversation be the one place to answer it. */
+.inbox-wait { display: block; margin-top: var(--space-xs); color: var(--fg-2); font-size: var(--font-size-label); }
+.needs-body > .rail-title { margin-top: var(--space-xl); }
 .inbox-here { display: none; margin-top: var(--space-xs); color: var(--fg-3); font-size: var(--font-size-label); }
 .inbox-row[data-here="true"] :is(.inbox-main strong, .inbox-say, .inbox-src, .inbox-line time) { color: var(--fg-3); font-weight: var(--font-weight-regular); }
 .inbox-row[data-here="true"] .inbox-act { display: none; }

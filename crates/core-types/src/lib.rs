@@ -4,6 +4,7 @@ pub mod connection;
 pub mod denial;
 pub mod failure;
 pub mod http;
+pub mod inbox;
 pub mod keymap;
 pub mod place;
 #[cfg(not(target_arch = "wasm32"))]

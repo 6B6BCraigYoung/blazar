@@ -36,12 +36,8 @@ pub fn Pulse(rail_mode: Callback<bool>) -> impl IntoView {
                 .filter(|it| it.needs_you() && it.kind == k)
                 .count()
         };
-        let (a, q, d, f) = (
-            count("approval"),
-            count("question"),
-            count("denied"),
-            count("run_failed"),
-        );
+        let (a, q, d) = (count("approval"), count("question"), count("denied"));
+        let f = items.iter().filter(|it| it.open_failure()).count();
         let parts: Vec<String> = [("批准", a), ("提问", q), ("被拦", d)]
             .into_iter()
             .filter(|(_, n)| *n > 0)
@@ -53,7 +49,7 @@ pub fn Pulse(rail_mode: Callback<bool>) -> impl IntoView {
         let items = app.inbox_items();
         let handled = items
             .iter()
-            .filter(|it| it.kind == "run_failed" && !it.needs_you())
+            .filter(|it| it.kind == "run_failed" && !it.open_failure())
             .count();
         if handled > 0 {
             format!("已处理 {handled}")

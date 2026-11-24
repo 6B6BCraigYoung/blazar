@@ -3,6 +3,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use blazar_core_types::api::Ask;
+use blazar_core_types::failure::FailureCause;
+use blazar_core_types::inbox::{Bucket, bucket_of, waiting_for};
 use blazar_core_types::{EntryKind, Outcome, denial};
 use chrono::Utc;
 use serde::Deserialize;
@@ -555,6 +557,13 @@ pub async fn list(State(st): State<Shared>, Query(q): Query<ListQuery>) -> Respo
         .iter()
         .map(|r| {
             let s = |k: &str| r.try_get::<Option<String>, _>(k).ok().flatten();
+            let (kind, ref_id) = (s("kind").unwrap_or_default(), s("ref_id").unwrap_or_default());
+            let bucket = classify(
+                &kind,
+                &ref_id,
+                s("failure_cause").as_deref(),
+                s("body").as_deref(),
+            );
             json!({
                 "id": s("id"), "kind": s("kind"), "title": s("title"), "body": s("body"),
                 "workspace_id": s("workspace_id"), "workspace_name": s("workspace_name"),
@@ -568,10 +577,54 @@ pub async fn list(State(st): State<Shared>, Query(q): Query<ListQuery>) -> Respo
                 "ask": crate::brief::ask_from_row(r, "card_ask"),
                 "anchor_seq": r.try_get::<Option<i64>, _>("anchor_seq").ok().flatten(),
                 "anchor_tool": s("anchor_tool"),
+                "bucket": bucket.as_str(),
+                "waiting_for": (bucket == Bucket::Needs).then(|| waiting_for(&kind, &ref_id)).flatten(),
             })
         })
         .collect();
-    Json(json!({ "unread": unread, "total": total, "items": items })).into_response()
+    let needs = needs(&st).await;
+    Json(json!({ "unread": unread, "needs": needs, "total": total, "items": items }))
+        .into_response()
+}
+
+/// The list an entry goes in, from what it is rather than anything stored with it, so rows
+/// written before the split are sorted the same way.
+#[must_use]
+pub fn classify(kind: &str, ref_id: &str, cause: Option<&str>, body: Option<&str>) -> Bucket {
+    let cause = (kind == "run_failed").then(|| {
+        cause
+            .and_then(FailureCause::parse)
+            .unwrap_or_else(|| FailureCause::of(body.unwrap_or_default(), true))
+    });
+    bucket_of(kind, ref_id, cause)
+}
+
+/// Open entries that wait on the user: the number on the 「需要你处理」 badge. Reminders
+/// (timeouts, failures, alerts) are left out even while they are open.
+pub async fn needs(st: &Shared) -> i64 {
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT i.kind, i.ref_id, s.failure_cause, i.body FROM inbox i
+         LEFT JOIN sessions s ON s.id = i.session_id
+         WHERE i.archived_at IS NULL AND i.resolved_at IS NULL
+           AND i.kind IN ('approval', 'question', 'denied', 'run_failed')
+           AND (i.kind != 'run_failed' OR s.handled_at IS NULL)",
+    )
+    .fetch_all(st.db.pool())
+    .await
+    .unwrap_or_default();
+    let n = rows
+        .iter()
+        .filter(|(k, r, c, b)| {
+            classify(
+                k,
+                r.as_deref().unwrap_or_default(),
+                c.as_deref(),
+                b.as_deref(),
+            ) == Bucket::Needs
+        })
+        .count();
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 pub async fn unread(st: &Shared) -> i64 {
@@ -582,7 +635,7 @@ pub async fn unread(st: &Shared) -> i64 {
 }
 
 pub async fn count(State(st): State<Shared>) -> Response {
-    Json(json!({ "unread": unread(&st).await })).into_response()
+    Json(json!({ "unread": unread(&st).await, "needs": needs(&st).await })).into_response()
 }
 
 #[derive(Deserialize, Default)]

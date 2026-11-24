@@ -38,6 +38,13 @@ pub fn NeedsSheet() -> impl IntoView {
             .filter(Item::needs_you)
             .collect::<Vec<Item>>()
     });
+    // Timeouts, failures and alerts still open: listed under the to-dos, never counted.
+    let notices = Signal::derive(move || {
+        app.inbox_items()
+            .into_iter()
+            .filter(Item::open_notice)
+            .collect::<Vec<Item>>()
+    });
     view! {
         <Show when=move || app.needs_open.get()>
             <div class="needs-scrim" on:click=move |_| close()></div>
@@ -82,6 +89,10 @@ pub fn NeedsSheet() -> impl IntoView {
                             compact=true
                             open_first=true
                         />
+                    </Show>
+                    <Show when=move || notices.with(|l| !l.is_empty())>
+                        <h3 class="rail-title">"运行提醒"</h3>
+                        <InboxCards items=notices rev label="运行提醒" compact=true />
                     </Show>
                 </div>
             </section>

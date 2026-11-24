@@ -11,6 +11,8 @@ use crate::pages::workspaces::retry_workspace;
 use crate::{api, app_state::use_app, fmt, storage};
 use blazar_core_types::api::{Ask, DEFAULT_ASK_OPTIONS};
 use blazar_core_types::failure::FailureCause;
+use crate::inbox_sort::{self, Entry, Shelf};
+use blazar_core_types::inbox::{Bucket, waiting_for};
 use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
@@ -63,37 +65,54 @@ pub struct Item {
     pub handled: bool,
     pub place: String,
     pub ask: Option<Ask>,
+    /// 「需要你处理」 or 「运行提醒」, as the hub sorted it (older hubs: sorted here the same way).
+    pub bucket: Bucket,
+    /// For an entry that waits on you, what it waits for.
+    pub waiting: Option<String>,
 }
 
 impl Item {
+    fn entry(&self) -> Entry<'_> {
+        Entry {
+            kind: &self.kind,
+            ref_id: &self.ref_id,
+            session: &self.session,
+            archived: self.archived,
+            resolved: !self.resolved.is_empty(),
+            handled: self.handled,
+        }
+    }
+
     pub fn asking(&self) -> bool {
         self.ref_id.starts_with("ask:") && self.open_request()
     }
 
     pub fn open_request(&self) -> bool {
-        matches!(self.kind.as_str(), "approval" | "question")
-            && !self.archived
-            && self.resolved.is_empty()
-            && !self.ref_id.is_empty()
+        self.entry().open_request()
     }
 
     pub fn open_denial(&self) -> bool {
-        self.kind == "denied"
-            && !self.archived
-            && self.resolved.is_empty()
-            && !self.ref_id.is_empty()
-            && !self.session.is_empty()
+        self.entry().open_denial()
     }
 
     pub fn open_alert(&self) -> bool {
-        self.kind == "alert" && !self.archived && self.resolved.is_empty()
+        self.entry().open_alert()
     }
 
+    pub fn open_failure(&self) -> bool {
+        self.entry().open_failure()
+    }
+
+    /// Open and blocking: an approval, a choice card or question, a held command, or a run
+    /// that can't go on until you sign in again. Only these count toward the badge.
     pub fn needs_you(&self) -> bool {
-        self.open_request()
-            || self.open_denial()
-            || self.open_alert()
-            || (self.kind == "run_failed" && !self.handled && !self.archived)
+        self.entry().shelf(self.bucket) == Shelf::Needs
+    }
+
+    /// A reminder with something still to act on (an alert that hasn't cleared, a failure not
+    /// yet handled). It shows under 「运行提醒」 but is not a to-do.
+    pub fn open_notice(&self) -> bool {
+        self.entry().shelf(self.bucket) == Shelf::Notice
     }
 
     /// The dot colour in the console rail and the pop-up cards: requests are orange, failures
@@ -205,6 +224,20 @@ pub fn item_of(it: &Value, assistant: Option<&str>) -> Item {
         }
     };
     let ask = serde_json::from_value::<Ask>(it["ask"].clone()).ok();
+    let ref_id = s(it, "ref_id");
+    let bucket = inbox_sort::bucket(
+        &s(it, "bucket"),
+        &k,
+        &ref_id,
+        failure.as_ref().map(|f| f.cause),
+    );
+    let waiting = (bucket == Bucket::Needs)
+        .then(|| {
+            Some(s(it, "waiting_for"))
+                .filter(|w| !w.is_empty())
+                .or_else(|| waiting_for(&k, &ref_id).map(str::to_owned))
+        })
+        .flatten();
     Item {
         id: s(it, "id"),
         workspace: ws.clone(),
@@ -223,14 +256,21 @@ pub fn item_of(it: &Value, assistant: Option<&str>) -> Item {
         read: it["read"].as_bool() == Some(true),
         archived: it["archived"].as_bool() == Some(true),
         resolved: s(it, "resolved_at"),
-        ref_id: s(it, "ref_id"),
+        ref_id,
         created: s(it, "created_at"),
         kind: k,
         failure,
         handled,
         place,
         ask,
+        bucket,
+        waiting,
     }
+}
+
+/// Splits a list into what waits on you and the reminders, the order kept within each.
+pub fn split(items: &[Item]) -> (Vec<Item>, Vec<Item>) {
+    items.iter().cloned().partition(Item::needs_you)
 }
 
 pub fn resolve_item(id: String, done: impl Fn() + 'static) {
@@ -700,10 +740,38 @@ pub fn InboxAll() -> impl IntoView {
                         }
                             .into_any();
                     }
+                    let (needs, rest) = split(&list);
+                    if needs.is_empty() {
+                        return view! {
+                            <ListGroup>
+                                <InboxCards items=Signal::from(items) rev label="通知" />
+                            </ListGroup>
+                        }
+                            .into_any();
+                    }
+                    let (n, m) = (needs.len(), rest.len());
+                    let needs = Signal::derive(move || split(&items.get()).0);
+                    let rest = Signal::derive(move || split(&items.get()).1);
                     view! {
-                        <ListGroup>
-                            <InboxCards items=Signal::from(items) rev label="通知" />
+                        <ListGroup
+                            title="需要你处理"
+                            count=Signal::derive(move || n)
+                            key="needs"
+                        >
+                            <InboxCards items=needs rev label="需要你处理" />
                         </ListGroup>
+                        {(m > 0)
+                            .then(|| {
+                                view! {
+                                    <ListGroup
+                                        title="运行提醒"
+                                        count=Signal::derive(move || m)
+                                        key="notice"
+                                    >
+                                        <InboxCards items=rest rev label="运行提醒" />
+                                    </ListGroup>
+                                }
+                            })}
                     }
                         .into_any()
                 }
@@ -1154,6 +1222,11 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
     };
     let denied = denial.then(|| denied_panel(ctx, &it));
     let asking = it.asking().then(|| ask_panel(ctx, &it));
+    let wait = it.needs_you().then(|| it.waiting.clone()).flatten().map(|w| {
+        let place = it.place.split('（').next().unwrap_or_default();
+        let at = if place.is_empty() { "这里".to_owned() } else { format!("「{place}」") };
+        view! { <span class="inbox-wait">{format!("{at}在等你：{w}")}</span> }
+    });
     let place = it.place.clone();
     let meta = move |label: &str, created: &str| {
         let place = (!place.is_empty()).then(|| format!("{place} · "));
@@ -1302,6 +1375,7 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
             data-unread=(!read).to_string()
             data-archived=it.archived.to_string()
             data-needs=it.needs_you().to_string()
+            data-bucket=it.bucket.as_str()
             data-sel=move || (ctx.sel.get() == i).to_string()
             data-menu=move || ctx.menu.with(|m| m.is_some_and(|m| m.index == i)).to_string()
             tabindex=move || if ctx.sel.get() == i { "0" } else { "-1" }
@@ -1330,6 +1404,7 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
                     {(!it.body.is_empty() && !body_in_panel)
                         .then(|| view! { <span class="inbox-body">{it.body.clone()}</span> })}
                 </a>
+                {wait}
                 {panel}
                 {open_request
                     .then(|| view! { <span class="inbox-here">"在当前对话里"</span> })}

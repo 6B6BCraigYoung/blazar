@@ -27,14 +27,18 @@ pub fn Rail(all: Signal<bool>, rail_mode: Callback<bool>) -> impl IntoView {
         let mark = cleared.get();
         let console = app.chats.with(|a| a.id.clone()).unwrap_or_default();
         items.with(|l| {
-            l.iter()
-                .filter(|it| !it.needs_you() && !it.archived && it.created > mark)
+            // Alerts and failures still open stay on top until they clear; the rest is the
+            // recent feed, which 「清理」 hides.
+            let open = l.iter().filter(|it| it.open_notice());
+            let recent = l
+                .iter()
+                .filter(|it| !it.needs_you() && !it.open_notice())
+                .filter(|it| !it.archived && it.created > mark)
                 .filter(|it| {
                     !(it.kind == "run_done" && !console.is_empty() && it.workspace == console)
                 })
-                .take(FEED_MAX)
-                .cloned()
-                .collect::<Vec<Item>>()
+                .take(FEED_MAX);
+            open.chain(recent).cloned().collect::<Vec<Item>>()
         })
     });
     let busy = RwSignal::new(false);
@@ -105,9 +109,9 @@ pub fn Rail(all: Signal<bool>, rail_mode: Callback<bool>) -> impl IntoView {
                                 />
                             </Show>
                         </section>
-                        <section class="rail-feed" aria-label="汇报">
+                        <section class="rail-feed" aria-label="运行提醒">
                             <h3 class="rail-title">
-                                "汇报" <span class="grow"></span>
+                                "运行提醒" <span class="grow"></span>
                                 <Show when=move || feed.with(|l| !l.is_empty())>
                                     <button type="button" class="linkbtn" on:click=clear_feed>
                                         "清理"
@@ -126,9 +130,11 @@ pub fn Rail(all: Signal<bool>, rail_mode: Callback<bool>) -> impl IntoView {
                             </h3>
                             <Show
                                 when=move || feed.with(|l| !l.is_empty())
-                                fallback=|| view! { <p class="rail-empty">"还没有汇报。"</p> }
+                                fallback=|| {
+                                    view! { <p class="rail-empty">"没有运行提醒。"</p> }
+                                }
                             >
-                                <InboxCards items=feed rev label="汇报" compact=true />
+                                <InboxCards items=feed rev label="运行提醒" compact=true />
                             </Show>
                         </section>
                     }
