@@ -91,9 +91,18 @@ pub fn mcp_servers(session: &SessionSpec) -> Vec<Value> {
         .collect()
 }
 
+/// What Blazar writes first: only `initialize`. ACP forbids `session/new` and
+/// `session/load` before initialize has answered, and agents that serve
+/// requests concurrently (Devin ≥ 3000.15) reject them, so the hub sends
+/// [`open_session`] once [`Ids::initialized`] arrives.
 #[must_use]
-pub fn first_input(session: &SessionSpec, resume: Option<&str>) -> String {
-    let init = request(
+pub fn first_input(_session: &SessionSpec, _resume: Option<&str>) -> String {
+    line("init", &initialize())
+}
+
+#[must_use]
+pub fn initialize() -> Value {
+    request(
         INIT_ID,
         "initialize",
         json!({
@@ -104,7 +113,13 @@ pub fn first_input(session: &SessionSpec, resume: Option<&str>) -> String {
             },
             "clientInfo": { "name": "blazar", "title": "Blazar", "version": env!("CARGO_PKG_VERSION") },
         }),
-    );
+    )
+}
+
+/// The `session/new` (or `session/load` when resuming) request, as the input
+/// id and JSON line to append after initialize has succeeded.
+#[must_use]
+pub fn open_session(session: &SessionSpec, resume: Option<&str>) -> (String, String) {
     let cwd = session.cwd.display().to_string();
     let servers = mcp_servers(session);
     let open = match resume {
@@ -119,7 +134,7 @@ pub fn first_input(session: &SessionSpec, resume: Option<&str>) -> String {
             json!({ "cwd": cwd, "mcpServers": servers }),
         ),
     };
-    [line("init", &init), line("session", &open)].join("\n")
+    ("session".to_owned(), open.to_string())
 }
 
 #[must_use]
@@ -257,6 +272,11 @@ pub struct Ids {
     pub session: Option<String>,
     pub prompt_done: bool,
     pub request: bool,
+    /// `initialize` answered: the session can be opened now.
+    pub initialized: bool,
+    /// `initialize`, `session/new` or `session/load` failed: there is no
+    /// session to talk to, so the agent process should go.
+    pub start_failed: bool,
 }
 
 #[must_use]
@@ -273,7 +293,10 @@ pub fn ids(line: &str) -> Ids {
     let Some(id) = id else {
         return out;
     };
+    let starting = id == INIT_ID || id == NEW_ID || id.starts_with(LOAD_PREFIX);
+    out.start_failed = starting && v.get("error").is_some();
     if v.get("error").is_none() {
+        out.initialized = id == INIT_ID;
         if id == NEW_ID {
             out.session = v["result"]["sessionId"].as_str().map(str::to_owned);
         } else if let Some(s) = id.strip_prefix(LOAD_PREFIX) {

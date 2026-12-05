@@ -66,14 +66,17 @@ fn a_new_session_starts_with_the_handshake_and_blazars_tools() {
         },
     ];
     let sent = lines(&first_input(&s, None));
-    assert_eq!(sent.len(), 2);
+    assert_eq!(sent.len(), 1, "initialize 回复之前不能发 session/new");
     assert_eq!(sent[0].1["method"], "initialize");
     assert_eq!(sent[0].1["params"]["protocolVersion"], 1);
     assert_eq!(
         sent[0].1["params"]["clientCapabilities"]["terminal"], false,
         "Devin 用自己的工具跑命令"
     );
-    let new = &sent[1].1;
+    let (open_id, new) = open_session(&s, None);
+    assert_eq!(open_id, "session");
+    let new: Value = serde_json::from_str(&new).unwrap();
+    let new = &new;
     assert_eq!(new["id"], NEW_ID);
     assert_eq!(new["method"], "session/new");
     assert_eq!(new["params"]["cwd"], "/repo");
@@ -102,10 +105,13 @@ fn a_new_session_starts_with_the_handshake_and_blazars_tools() {
     );
     assert_eq!(&args[5..], ["notes-mcp", "--stdio"]);
 
-    let load = lines(&first_input(&s, Some("perfect-surgeon")));
-    assert_eq!(load[1].1["id"], "blazar-load:perfect-surgeon");
-    assert_eq!(load[1].1["method"], "session/load");
-    assert_eq!(load[1].1["params"]["sessionId"], "perfect-surgeon");
+    let resumed = lines(&first_input(&s, Some("perfect-surgeon")));
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].1["method"], "initialize");
+    let load: Value = serde_json::from_str(&open_session(&s, Some("perfect-surgeon")).1).unwrap();
+    assert_eq!(load["id"], "blazar-load:perfect-surgeon");
+    assert_eq!(load["method"], "session/load");
+    assert_eq!(load["params"]["sessionId"], "perfect-surgeon");
 }
 
 #[test]
@@ -671,6 +677,29 @@ fn the_hub_learns_the_session_and_the_end_of_each_prompt() {
             .to_string(),
     );
     assert!(failed.session.is_none());
+    assert!(failed.start_failed);
+    assert!(!new.start_failed && !new.initialized);
+    let init = ids(
+        &json!({ "jsonrpc": "2.0", "id": INIT_ID, "result": { "protocolVersion": 1 } }).to_string(),
+    );
+    assert!(init.initialized && !init.start_failed && init.session.is_none());
+    let early = ids(
+        &json!({ "jsonrpc": "2.0", "id": NEW_ID, "error": { "code": -32600,
+            "message": "ACP initialization must complete before `session/new` can be used" } })
+        .to_string(),
+    );
+    assert!(early.start_failed && early.session.is_none());
+    let init_err =
+        ids(&json!({ "jsonrpc": "2.0", "id": INIT_ID, "error": { "message": "no" } }).to_string());
+    assert!(init_err.start_failed && !init_err.initialized);
+    assert!(
+        !ids(
+            &json!({ "jsonrpc": "2.0", "id": "blazar-prompt-u-1", "error": { "message": "x" } })
+                .to_string()
+        )
+        .start_failed,
+        "一轮失败不等于启动失败，进程留着接下一轮"
+    );
     assert!(
         ids(&json!({ "jsonrpc": "2.0", "id": "blazar-prompt-u-3", "result": { "stopReason": "end_turn" } }).to_string())
             .prompt_done

@@ -1512,15 +1512,12 @@ mod tests {
         assert_eq!(plan.spec.args, ["acp"], "型号和档位在会话里设，不走参数");
         let first = plan.first_input.unwrap();
         assert!(first.contains("\"method\":\"initialize\""));
-        assert!(first.contains("\"method\":\"session/new\""));
-        assert!(!first.contains("session/prompt"), "等会话建好再发第一轮");
-        let resumed = r.detached_plan(&s, Some(&ProviderSessionId("perfect-surgeon".into())), None);
         assert!(
-            resumed
-                .first_input
-                .unwrap()
-                .contains("\"id\":\"blazar-load:perfect-surgeon\"")
+            !first.contains("session/new") && !first.contains("session/prompt"),
+            "等 initialize 回复后再开会话，会话建好再发第一轮"
         );
+        let resumed = r.detached_plan(&s, Some(&ProviderSessionId("perfect-surgeon".into())), None);
+        assert!(!resumed.first_input.unwrap().contains("session/load"));
     }
 
     #[test]

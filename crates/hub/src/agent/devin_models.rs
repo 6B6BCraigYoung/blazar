@@ -132,6 +132,49 @@ async fn version(program: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// `initialize`, then — only once it has answered, as ACP requires —
+/// `session/new`. Returns the `session/new` response (result or error).
+pub(crate) async fn handshake<W, R>(
+    stdin: &mut W,
+    lines: &mut tokio::io::Lines<R>,
+    cwd: &str,
+) -> Result<Value, String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let gone = || "Devin isn't installed on this Mac".to_owned();
+    let init = format!("{}\n", blazar_runtime::acp::initialize());
+    stdin.write_all(init.as_bytes()).await.map_err(|_| gone())?;
+    let mut initialized = false;
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v.get("method").is_some() {
+            continue;
+        }
+        if v["id"] == blazar_runtime::acp::INIT_ID && !initialized {
+            if v.get("error").is_some() {
+                return Err(v["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Devin couldn't start")
+                    .to_owned());
+            }
+            initialized = true;
+            let open = request(
+                blazar_runtime::acp::NEW_ID,
+                "session/new",
+                &json!({ "cwd": cwd, "mcpServers": [] }),
+            );
+            stdin.write_all(open.as_bytes()).await.map_err(|_| gone())?;
+        } else if initialized && v["id"] == blazar_runtime::acp::NEW_ID {
+            return Ok(v);
+        }
+    }
+    Err(gone())
+}
+
 async fn probe(program: &str) -> Result<Listing, String> {
     let dir = std::env::temp_dir().join("blazar-devin-models");
     std::fs::create_dir_all(&dir)
@@ -156,41 +199,7 @@ async fn probe(program: &str) -> Result<Listing, String> {
     };
     let mut lines = BufReader::new(stdout).lines();
     let cwd = dir.display().to_string();
-    let opening = request(
-        blazar_runtime::acp::INIT_ID,
-        "initialize",
-        &json!({
-            "protocolVersion": 1,
-            "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
-            "clientInfo": { "name": "blazar", "title": "Blazar", "version": env!("CARGO_PKG_VERSION") },
-        }),
-    ) + &request(
-        blazar_runtime::acp::NEW_ID,
-        "session/new",
-        &json!({ "cwd": cwd, "mcpServers": [] }),
-    );
-    stdin
-        .write_all(opening.as_bytes())
-        .await
-        .map_err(|_| "Devin isn't installed on this Mac".to_owned())?;
-    let wait = async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if v["id"] == blazar_runtime::acp::NEW_ID && v.get("method").is_none() {
-                return Ok(v);
-            }
-            if v["id"] == blazar_runtime::acp::INIT_ID && v.get("error").is_some() {
-                return Err(v["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Devin couldn't start")
-                    .to_owned());
-            }
-        }
-        Err("Devin isn't installed on this Mac".to_owned())
-    };
-    let opened = tokio::time::timeout(PROBE_TIMEOUT, wait)
+    let opened = tokio::time::timeout(PROBE_TIMEOUT, handshake(&mut stdin, &mut lines, &cwd))
         .await
         .map_err(|_| "Devin didn't answer in time".to_owned())??;
     if let Some(e) = opened.get("error") {

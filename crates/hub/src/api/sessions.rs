@@ -1478,6 +1478,7 @@ async fn prompt_inner(
                     enabled: app_server,
                     acp,
                     first: (app_server || acp).then(|| (first_text.clone(), first_images.clone())),
+                    open: acp.then(|| blazar_runtime::acp::open_session(&spec, resume_id.as_deref())),
                     mode: spec.permission_mode.clone().filter(|_| acp),
                     model: spec.model.clone().filter(|_| acp),
                     ..crate::run::AppTurn::default()

@@ -2509,3 +2509,114 @@ async fn queued_steer_delivers_once_to_the_original_live_and_quarantines_lost_ac
         true
     );
 }
+
+async fn hold_open(ctx: &Ctx) {
+    ctx.live.state.lock().await.app.open = Some((
+        "session".into(),
+        serde_json::json!({ "jsonrpc": "2.0", "id": "blazar-new", "method": "session/new",
+            "params": { "cwd": "/home/me/repo", "mcpServers": [] } })
+        .to_string(),
+    ));
+}
+
+#[tokio::test]
+async fn devin_opens_its_session_only_after_initialize_answers() {
+    let (dir, base, fake) = fixture(String::new()).await;
+    let ctx = devin_ctx(&dir, &base, &fake).await;
+    hold_open(&ctx).await;
+    running(&ctx).await;
+    let mut p = progress();
+    let mut at = 0;
+    let mut feed = async |ctx: &Ctx, v: serde_json::Value| {
+        let l = v.to_string();
+        let r = process_line(ctx, &l, at, &mut p).await;
+        at += l.len() as u64 + 1;
+        assert!(matches!(r, Line::Done));
+    };
+    assert!(fake.inputs.lock().unwrap().is_empty());
+    feed(
+        &ctx,
+        serde_json::json!({ "jsonrpc": "2.0", "id": "blazar-init", "result": { "protocolVersion": 1 } }),
+    )
+    .await;
+    {
+        let inputs = fake.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 1, "initialize 回复后才开会话");
+        assert_eq!(inputs[0].0, "session");
+        assert!(inputs[0].1.contains("\"method\":\"session/new\""));
+    }
+    assert!(ctx.live.state.lock().await.app.open.is_none());
+    feed(
+        &ctx,
+        serde_json::json!({ "jsonrpc": "2.0", "id": "blazar-new", "result": { "sessionId": "maddening-mallet" } }),
+    )
+    .await;
+    let ids: Vec<String> = fake
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(ids, ["session", "mode", "model", "blazar-prompt-u-1"]);
+    assert_eq!(kinds(&ctx, "finished").await, 0);
+}
+
+#[tokio::test]
+async fn a_devin_that_refuses_to_start_is_ended_and_frees_the_workspace() {
+    // Devin ≥ 3000.15 rejects a session/new that beats initialize; whatever
+    // makes the start fail, the run must not stay "running" with a live agent.
+    let log = [
+        serde_json::json!({ "jsonrpc": "2.0", "id": "blazar-init", "result": { "protocolVersion": 1 } }),
+        serde_json::json!({ "jsonrpc": "2.0", "id": "blazar-new", "error": { "code": -32600,
+            "message": "ACP initialization must complete before `session/new` can be used" } }),
+    ]
+    .iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+    let (dir, base, fake) = fixture(log).await;
+    let ctx = devin_ctx(&dir, &base, &fake).await;
+    hold_open(&ctx).await;
+    running(&ctx).await;
+    fake.probes.lock().unwrap().extend(["alive", "exited=137"]);
+    tokio::time::timeout(Duration::from_secs(10), supervise(ctx.clone(), 0, None))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fake.group_cleared.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        fake.group_cleared.load(Ordering::SeqCst),
+        "启动失败要结束 devin acp 进程"
+    );
+    assert_eq!(session_state(&ctx).await.0, "failed");
+    assert_eq!(kinds(&ctx, "finished").await, 1);
+    assert!(!ctx.st.running.read().await.contains_key(&ctx.sid));
+    let ids: Vec<String> = fake
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(ids, ["session"], "没有会话就不发 mode/model/prompt");
+}
+
+#[tokio::test]
+async fn a_failed_devin_turn_keeps_the_agent_for_the_next_one() {
+    let (dir, base, fake) = fixture(String::new()).await;
+    let ctx = devin_ctx(&dir, &base, &fake).await;
+    running(&ctx).await;
+    let l = serde_json::json!({ "jsonrpc": "2.0", "id": "blazar-prompt-u-1", "error": { "message": "rate limited" } })
+        .to_string();
+    ctx.live.state.lock().await.app.outstanding = 1;
+    assert!(matches!(
+        process_line(&ctx, &l, 0, &mut progress()).await,
+        Line::Done
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fake.group_cleared.load(Ordering::SeqCst));
+}

@@ -97,6 +97,8 @@ pub struct AppTurn {
     pub thread: Option<String>,
     pub turn: Option<String>,
     pub first: Option<(String, Vec<ImageInput>)>,
+    /// ACP: the `session/new`/`session/load` line, held until `initialize` answers.
+    pub open: Option<(String, String)>,
     pub steers: std::collections::HashMap<String, (String, Vec<ImageInput>)>,
     pub mode: Option<String>,
     pub model: Option<String>,
@@ -182,6 +184,27 @@ async fn drive_acp(ctx: &Ctx, line: &str) -> bool {
                 tracing::warn!(target: "blazar::run", "回不了 Devin 的请求：{e}");
             }
         }
+        return true;
+    }
+    if ids.initialized {
+        let open = ctx.live.state.lock().await.app.open.take();
+        if let Some((id, json)) = open
+            && let Err(e) = ctx.live.run.append(&id, &json).await
+        {
+            tracing::warn!(target: "blazar::run", "开不了 Devin 会话：{e}");
+        }
+        return true;
+    }
+    if ids.start_failed {
+        // No session came up, so nothing will ever reach this process again:
+        // end it, or the run stays "running" and blocks the workspace.
+        let live = ctx.live.clone();
+        let sid = ctx.sid;
+        tokio::spawn(async move {
+            if let Err(e) = live.run.hard_kill().await {
+                tracing::warn!(target: "blazar::run", "{sid} 启动失败后结束进程失败：{e}");
+            }
+        });
         return true;
     }
     if let Some(session) = ids.session {
