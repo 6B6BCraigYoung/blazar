@@ -109,7 +109,7 @@
 .cc-go { display: inline-flex; align-self: center; color: var(--fg-4); }
 .cc-go svg { width: 12px; height: 12px; }
 .cc-turn[data-current="true"] .cc-go { display: none; }
-.cc-turn[data-current="false"] .cc-tool[data-path] :is(.cc-diff, .cc-new, .cc-more) { display: none; }
+.cc-turn[data-current="false"] .cc-tool[data-path] :is(.cc-diff, .cc-new, .cc-more:not(.cc-result-toggle)) { display: none; }
 .cc-turn[data-current="false"] .cc-tool[data-path] .cc-head { cursor: pointer; }
 .cc-turn[data-current="false"] .cc-tool[data-path] .cc-head:hover :is(.cc-arg, .cc-go) { color: var(--fg); }
 .cc-tool .cc-diff, .cc-tool .cc-new { cursor: pointer; }

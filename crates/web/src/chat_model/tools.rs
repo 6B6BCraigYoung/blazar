@@ -392,17 +392,32 @@ pub fn edit_diff(input: &Value, root: &str) -> Extra {
     }
 }
 
+// A log may be one line of JSON or an encoded image. Bound the text sent to
+// the DOM, including the summary and ellipsis, without touching the full output.
+const PREVIEW_CHARS: usize = 384;
+
+impl Res {
+    pub fn expansion_label(&self) -> Option<String> {
+        if self.shown != self.full && self.full.chars().nth(PREVIEW_CHARS).is_some() {
+            Some(format!("Show full output · {} bytes", self.full.len()))
+        } else if self.more > 0 {
+            Some(format!("Show {} more lines", self.more))
+        } else {
+            None
+        }
+    }
+}
+
 fn res(text: &str, cls: &'static str, max: usize) -> Res {
-    let lines: Vec<&str> = text.split('\n').collect();
+    let mut breaks = text.match_indices('\n');
+    let (preview, more) = match breaks.nth(max - 1) {
+        Some((at, _)) => (&text[..at], 1 + breaks.count()),
+        None => (text, 0),
+    };
     Res {
-        shown: lines
-            .iter()
-            .take(max)
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n"),
+        shown: short(preview, PREVIEW_CHARS),
         full: text.to_owned(),
-        more: lines.len().saturating_sub(max),
+        more,
         cls,
         wss: Vec::new(),
     }
@@ -759,14 +774,14 @@ pub(super) fn shell_result(ok: bool, content: &str, ms: Option<u64>) -> Res {
         (false, Some(c)) => format!("Exit code {c}"),
         (false, None) => "Failed".to_owned(),
     } + took.as_deref().unwrap_or("");
-    let shown = match first_line(&output) {
-        line if !ok && !line.is_empty() => format!("{status}\n{line}"),
-        _ => status,
-    };
     let full = if output.is_empty() {
-        shown.clone()
+        status.clone()
     } else {
-        format!("{}\n{output}", shown.lines().next().unwrap_or_default())
+        format!("{status}\n{output}")
+    };
+    let shown = match first_line(&output) {
+        line if !ok && !line.is_empty() => short(&format!("{status}\n{line}"), PREVIEW_CHARS),
+        _ => status,
     };
     Res {
         more: if output.is_empty() { 0 } else { n },
@@ -910,6 +925,50 @@ mod tests {
             result_of("job_spawn", false, "没有这个工作区").map(|r| (r.shown, r.cls)),
             Some(("没有这个工作区".into(), "err"))
         );
+    }
+
+    #[test]
+    fn single_line_results_are_bounded_and_expand_to_the_original() {
+        let image = "data:image/png;base64,".to_owned() + &"YWJj".repeat(4096);
+        let payload = json!({"log": image}).to_string();
+        let log = result_of("job_log", true, &payload).unwrap();
+        assert_eq!(log.full, format!("Last 1 line\n{image}"));
+        assert_eq!(log.more, 0);
+        assert!(log.shown.starts_with("Last 1 line\ndata:image/png;base64,"));
+        for result in [
+            log,
+            result_of("generic", true, &payload).unwrap(),
+            result_of("generic", false, &payload).unwrap(),
+            shell_result(false, &payload, None),
+        ] {
+            assert_eq!(result.shown.chars().count(), PREVIEW_CHARS);
+            assert!(result.shown.ends_with('…'));
+            assert!(result.full.contains(&image));
+            assert!(result.expansion_label().unwrap().contains("full output"));
+        }
+    }
+
+    #[test]
+    fn preview_preserves_unicode_and_short_output_and_respects_both_limits() {
+        let exact = "图".repeat(PREVIEW_CHARS);
+        let plain = res(&exact, "", 4);
+        assert_eq!(plain.shown, exact);
+        assert_eq!(plain.expansion_label(), None);
+        let over = res(&format!("{exact}😃"), "", 4);
+        assert_eq!(over.shown, format!("{}…", "图".repeat(PREVIEW_CHARS - 1)));
+        assert_eq!(over.full, format!("{exact}😃"));
+        assert!(over.expansion_label().is_some());
+        let lines = res("a\nb\nc\nd", "", 2);
+        assert_eq!(lines.shown, "a\nb");
+        assert_eq!(
+            lines.expansion_label().as_deref(),
+            Some("Show 2 more lines")
+        );
+        let mixed = res(&format!("head\n{exact}\ntail"), "", 2);
+        assert_eq!(mixed.more, 1);
+        assert_eq!(mixed.shown.chars().count(), PREVIEW_CHARS);
+        assert_eq!(mixed.full, format!("head\n{exact}\ntail"));
+        assert!(mixed.expansion_label().unwrap().contains("full output"));
     }
 
     #[test]

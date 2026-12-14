@@ -230,6 +230,18 @@ pub fn Composer(
     let test_target = Memo::new(move |_| super::super::test_task::TestTarget::selected(Some(chat)));
     let sel = RwSignal::new(0usize);
     let ta = NodeRef::<html::Textarea>::new();
+    // The native editor owns its marked text. Assigning textarea.value back to
+    // WebKit during conversion can cancel the candidate window or move the caret.
+    let converting = StoredValue::new(false);
+    Effect::new(move |_| {
+        let value = chat.prompt.get();
+        if let Some(t) = ta.get()
+            && !converting.get_value()
+            && t.value() != value
+        {
+            t.set_value(&value);
+        }
+    });
     ta.on_load(|t| {
         let idle = document()
             .active_element()
@@ -638,6 +650,9 @@ pub fn Composer(
 
     let send_key_mod = storage::load::<UiPrefs>("blazar.ui").is_some_and(|p| p.send_key == "mod");
     let on_input = move |e: ev::Event| {
+        if converting.get_value() {
+            return;
+        }
         recall.set_value(None);
         let v = event_target_value(&e);
         chat.prompt.set(v.clone());
@@ -671,7 +686,11 @@ pub fn Composer(
         }
     };
     let on_key = move |e: ev::KeyboardEvent| {
-        let composing = e.is_composing() || e.key_code() == 229;
+        if converting.get_value() || e.is_composing() || e.key_code() == 229 {
+            // Leave arrows, Escape, Tab and Enter to the IME, including with
+            // the slash menu open or a run that Escape would otherwise stop.
+            return;
+        }
         let k = e.key();
         if pop.get_untracked() == Some(Pop::Slash)
             && chat.prompt.with_untracked(|p| p.starts_with('/'))
@@ -698,7 +717,7 @@ pub fn Composer(
                     });
                     return;
                 }
-                "Enter" | "Tab" if !composing => {
+                "Enter" | "Tab" => {
                     e.prevent_default();
                     run_slash(sel.get_untracked());
                     return;
@@ -707,7 +726,6 @@ pub fn Composer(
             }
         }
         if (k == "ArrowUp" || k == "ArrowDown")
-            && !composing
             && pop.get_untracked().is_none()
             && !(e.shift_key() || e.alt_key() || e.meta_key() || e.ctrl_key())
             && let Some(t) = ta.try_get_untracked().flatten()
@@ -761,7 +779,7 @@ pub fn Composer(
         } else {
             !e.shift_key()
         };
-        if k == "Enter" && !composing && send_combo {
+        if k == "Enter" && send_combo {
             e.prevent_default();
             chat.send();
         } else if k == "Tab" && e.shift_key() {
@@ -897,6 +915,27 @@ pub fn Composer(
         })
     });
     let failed_edit = RwSignal::new(None::<(u32, Value)>);
+    let hidden =
+        Memo::new(move |_| deciding.get() || failed.with(Option::is_some) || chat.no_agent());
+    // Removing a blocking card can leave keyboard focus on the document.
+    // Wait for the DOM update and respect any field the user has since chosen.
+    Effect::new(move |previous: Option<bool>| {
+        let blocked = hidden.get();
+        if !blocked && previous == Some(true) {
+            request_animation_frame(move || {
+                if hidden.try_get_untracked() == Some(false)
+                    && document()
+                        .active_element()
+                        .is_none_or(|a| a.tag_name() == "BODY")
+                    && let Some(t) = ta.try_get_untracked().flatten()
+                    && t.is_connected()
+                {
+                    let _ = t.focus();
+                }
+            });
+        }
+        blocked
+    });
     let shell = NodeRef::<html::Div>::new();
     let room = RwSignal::new(None::<f64>);
     Effect::new(move |_| {
@@ -1166,7 +1205,7 @@ pub fn Composer(
             {move || chat.no_agent().then(|| view! { <NoAgent chat /> })}
             <div
                 class="cc-box"
-                hidden=move || { deciding.get() || failed.with(Option::is_some) || chat.no_agent() }
+                hidden=move || hidden.get()
                 data-bash=move || chat.prompt.with(|p| p.trim_start().starts_with('!')).to_string()
                 on:dragover=move |e: ev::DragEvent| {
                     if e
@@ -1290,7 +1329,17 @@ pub fn Composer(
                                 .to_owned()
                         }
                     }
-                    prop:value=move || chat.prompt.get()
+                    on:compositionstart=move |_| converting.set_value(true)
+                    on:compositionend=move |e: ev::CompositionEvent| {
+                        converting.set_value(false);
+                        on_input(e.unchecked_into());
+                    }
+                    on:blur=move |e: ev::FocusEvent| {
+                        if converting.get_value() {
+                            converting.set_value(false);
+                            on_input(e.unchecked_into());
+                        }
+                    }
                     on:input=on_input
                     on:keydown=on_key
                     on:paste=move |e: ev::ClipboardEvent| {

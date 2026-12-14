@@ -285,37 +285,46 @@ fn images_view(images: &[ToolImage], ws: &str) -> Option<impl IntoView + use<>> 
 }
 
 fn result_view(r: Res, key: String, opened: Opened) -> impl IntoView {
-    let full = opened.is(&key);
-    let show = RwSignal::new(full);
+    let label = r.expansion_label();
+    // Orphan results do not have a tool id. Do not restore another orphan's
+    // expanded state when the transcript is paged or rebuilt.
+    let show = RwSignal::new(label.is_some() && !key.is_empty() && opened.is(&key));
     let Res {
         shown,
-        full: all,
-        more,
+        full,
         cls,
         wss,
+        ..
     } = r;
+    let all = StoredValue::new(full);
+    let done = RwSignal::new(false);
+    let expandable = label.is_some();
     view! {
         <div class=format!("cc-out {cls}")>
             <span class="cc-elbow">"⎿"</span>
             <div class="cc-pre">
-                {move || if show.get() { all.clone() } else { shown.clone() }}
-                {move || {
-                    (more > 0 && !show.get())
-                        .then(|| {
-                            let k = key.clone();
-                            view! {
-                                <button
-                                    class="cc-more"
-                                    on:click=move |_| {
-                                        show.set(true);
-                                        opened.set(&k, true);
+                {move || if show.get() { all.get_value() } else { shown.clone() }}
+                {label
+                    .map(|text| {
+                        view! {
+                            <button
+                                type="button"
+                                class="cc-more cc-result-toggle"
+                                aria-expanded=move || show.get().to_string()
+                                on:click=move |_| {
+                                    let expand = !show.get_untracked();
+                                    show.set(expand);
+                                    if !key.is_empty() {
+                                        opened.set(&key, expand);
                                     }
-                                >
-                                    {format!("Show {more} more lines")}
-                                </button>
-                            }
-                        })
-                }} // The listed workspaces repeat what the answer says, so their links wait
+                                }
+                            >
+                                {move || {
+                                    if show.get() { "Show less".to_owned() } else { text.clone() }
+                                }}
+                            </button>
+                        }
+                    })} // The listed workspaces repeat what the answer says, so their links wait
                 // until the result is opened.
                 {move || {
                     (show.get() && !wss.is_empty())
@@ -328,6 +337,20 @@ fn result_view(r: Res, key: String, opened: Opened) -> impl IntoView {
                         })
                 }}
             </div>
+            {expandable
+                .then(|| {
+                    view! {
+                        <button
+                            type="button"
+                            class="cc-copy"
+                            aria-label="Copy full output"
+                            title="Copy full output"
+                            data-done=move || done.get().to_string()
+                            inner_html=COPY
+                            on:click=move |_| copy(all.get_value(), done)
+                        ></button>
+                    }
+                })}
         </div>
     }
 }

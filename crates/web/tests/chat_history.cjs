@@ -91,6 +91,41 @@ async function run() {
         await log.getByRole('button', { name: 'Cancel', exact: true }).click();
         await editor.waitFor({ state: 'detached' });
 
+        // Keep the IME's marked text alive while the running conversation
+        // receives more output. No message should leave the composer.
+        const prompt = page.locator('textarea.prompt:visible');
+        await prompt.click();
+        await page.keyboard.type('7');
+        const cdp = await ctx.newCDPSession(page);
+        await cdp.send('Input.imeSetComposition', {
+            text: 'shuru', selectionStart: 5, selectionEnd: 5,
+        });
+        send({ kind: 'entry', workspace_id: workspace, session_id: session,
+            entry: row({ type: 'assistant_message', text: 'Update during conversion' }) });
+        await log.getByText('Update during conversion', { exact: true }).first().waitFor();
+        assert.equal(await prompt.inputValue(), '7shuru');
+        assert.equal(await prompt.evaluate(el => el === document.activeElement), true);
+        await page.keyboard.insertText('输入');
+        await page.keyboard.type('8');
+        assert.equal(await prompt.inputValue(), '7输入8');
+        await cdp.detach();
+        await prompt.fill('');
+        console.log('PASS: native composition survives a live chat update, then accepts ordinary keys');
+
+        const large = 'YWJj'.repeat(4096) + 'end-of-test-record';
+        for (const entry of [
+            row({ type: 'tool_use', id: 'long', name: 'job_log', input: { job_id: 'fixture' } }),
+            row({ type: 'tool_result', id: 'long', ok: true, content: JSON.stringify({ log: large }) }),
+        ]) send({ kind: 'entry', workspace_id: workspace, session_id: session, entry });
+        const output = log.locator('.cc-out').filter({ hasText: 'YWJj' }).last();
+        const toggle = output.locator('.cc-result-toggle');
+        await toggle.waitFor();
+        assert.ok((await output.textContent()).length < 512);
+        await toggle.click();
+        assert.ok((await output.textContent()).includes(large));
+        await toggle.click();
+        assert.ok((await output.textContent()).length < 512);
+
         // Hold the first wave of responses while notifications arrive. The
         // failed account lookup must also drain its queued refresh.
         measuring = true;
