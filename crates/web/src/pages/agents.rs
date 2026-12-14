@@ -2004,8 +2004,9 @@ fn AgentEditor(
                                 >
                                     "跟随 CLI 配置"
                                 </option>
-                                {["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
-                                    .into_iter()
+                                {blazar_core_types::effort::EFFORTS
+                                    .iter()
+                                    .copied()
                                     .map(|s| {
                                         view! {
                                             <option

@@ -17,8 +17,6 @@ use tokio::sync::{Mutex, OnceCell};
 
 use crate::api::Shared;
 
-
-
 pub struct Proxy {
     port: u16,
     key: Vec<u8>,
@@ -65,8 +63,7 @@ pub struct ProxyState {
     watched: Mutex<std::collections::HashSet<String>>,
     net_env: Mutex<HashMap<String, (std::time::Instant, NetEnv)>>,
     #[cfg(unix)]
-    pub(crate) egress:
-        Mutex<HashMap<String, Arc<Mutex<crate::workspace_bridge::ssh::Master>>>>,
+    pub(crate) egress: Mutex<HashMap<String, Arc<Mutex<crate::workspace_bridge::ssh::Master>>>>,
 }
 
 const NET_KEYS: &[&str] = &["http_proxy", "https_proxy", "all_proxy", "no_proxy"];
@@ -171,6 +168,78 @@ pub fn point_at_proxy(
     env.insert("ANTHROPIC_AUTH_TOKEN".into(), secret);
     env.remove("ANTHROPIC_API_KEY");
     env.remove("CLAUDE_CODE_OAUTH_TOKEN");
+    // Nothing but the base URL may leave: no bootstrap, telemetry or update
+    // call from this machine's own egress.
+    env.extend(
+        crate::accounts::endpoint::QUIET_ENV
+            .iter()
+            .map(|k| ((*k).to_owned(), "1".to_owned())),
+    );
+}
+
+/// Variables a Claude session may never carry: a proxy would give the CLI a
+/// second way out besides its AMA-backed base URL, and a key or OAuth token
+/// would let it reach Anthropic on its own. Matched case-insensitively.
+pub const CLAUDE_FORBIDDEN_ENV: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+/// Strips what a Claude session may not carry, marks it unset for cmd.sh (so
+/// nothing inherited from the machine's login shell survives either), and
+/// then checks the result. An error means a forbidden variable is still
+/// there (for example handed in as an env file); the session must not start.
+pub fn guard_claude_env(
+    env: &mut std::collections::BTreeMap<String, String>,
+    env_files: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    unset: &mut std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let forbidden = |k: &str| {
+        CLAUDE_FORBIDDEN_ENV
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(k))
+    };
+    env.retain(|k, _| !forbidden(k));
+    for k in CLAUDE_FORBIDDEN_ENV {
+        unset.insert(k.to_owned());
+        unset.insert(k.to_ascii_lowercase());
+    }
+    let left: Vec<&str> = env
+        .keys()
+        .chain(env_files.keys())
+        .map(String::as_str)
+        .filter(|k| forbidden(k))
+        .collect();
+    if !left.is_empty() {
+        return Err(format!(
+            "Claude 会话不能带 {}：Claude 只能经账号绑定的 AMA 出去",
+            left.join("、")
+        ));
+    }
+    match env.get("ANTHROPIC_BASE_URL") {
+        Some(url) if loopback_url(url) => Ok(()),
+        Some(url) => Err(format!(
+            "Claude 会话的 ANTHROPIC_BASE_URL 必须是本机隧道（127.0.0.1 / localhost），现在是 {url}"
+        )),
+        None => Err("Claude 会话没有指向 AMA 隧道的 ANTHROPIC_BASE_URL，不能启动".into()),
+    }
+}
+
+fn loopback_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    rest.is_some_and(|r| {
+        let host = r.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+        matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+    })
 }
 
 /// Whether a session's environment needs loopback kept off any proxy: it
@@ -388,7 +457,13 @@ pub fn status(st: &Shared) -> ProxyStatus {
 /// is still held by the hub being replaced). Every failure is logged at ERROR
 /// and shows up in `status`, so a hub without a proxy is never silent.
 pub async fn start(st: Shared) {
-    start_on(st, configured_port(), Duration::from_secs(2), Duration::from_secs(30)).await;
+    start_on(
+        st,
+        configured_port(),
+        Duration::from_secs(2),
+        Duration::from_secs(30),
+    )
+    .await;
 }
 
 async fn start_on(st: Shared, port: u16, first_delay: Duration, max_delay: Duration) {
@@ -459,9 +534,7 @@ pub async fn secret(st: &Shared, account: &str) -> Result<String, String> {
             "endpoint" => {}
             "token" if a.native_binding_tag().is_some() => {}
             "token" => {
-                return Err(
-                    "Claude 订阅账号需要先登记原 AMA、已有 CLI 配置目录和登录邮箱".into(),
-                );
+                return Err("Claude 订阅账号需要先登记原 AMA、已有 CLI 配置目录和登录邮箱".into());
             }
             _ => return Err("所选账号不可用".into()),
         }
@@ -828,14 +901,26 @@ mod tests {
     fn proxied_or_loopback_sessions_need_the_bypass() {
         let mut env = std::collections::BTreeMap::new();
         assert!(!super::needs_loopback_bypass(&env, None));
-        assert!(!super::needs_loopback_bypass(&env, Some("https://api.deepseek.com/anthropic")));
-        assert!(super::needs_loopback_bypass(&env, Some("http://127.0.0.1:7890")));
-        assert!(super::needs_loopback_bypass(&env, Some("http://localhost:7890")));
+        assert!(!super::needs_loopback_bypass(
+            &env,
+            Some("https://api.deepseek.com/anthropic")
+        ));
+        assert!(super::needs_loopback_bypass(
+            &env,
+            Some("http://127.0.0.1:7890")
+        ));
+        assert!(super::needs_loopback_bypass(
+            &env,
+            Some("http://localhost:7890")
+        ));
         env.insert("https_proxy".into(), "http://10.126.126.198:7897".into());
         assert!(super::needs_loopback_bypass(&env, None));
         env.clear();
         env.insert("ALL_PROXY".into(), " ".into());
-        assert!(!super::needs_loopback_bypass(&env, None), "an empty proxy setting is no proxy");
+        assert!(
+            !super::needs_loopback_bypass(&env, None),
+            "an empty proxy setting is no proxy"
+        );
         env.insert("HTTP_PROXY".into(), "http://p:1".into());
         assert!(super::needs_loopback_bypass(&env, None));
     }
@@ -876,7 +961,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let s = status(&st);
         assert!(!s.listening, "{s:?}");
-        assert!(s.error.as_deref().is_some_and(|e| e.contains("失败")), "{s:?}");
+        assert!(
+            s.error.as_deref().is_some_and(|e| e.contains("失败")),
+            "{s:?}"
+        );
         assert!(!task.is_finished());
 
         drop(held);
@@ -889,7 +977,9 @@ mod tests {
         assert_eq!(s.port, Some(port));
         assert!(s.error.is_none());
         assert!(
-            tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok(),
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok(),
             "proxy must accept connections"
         );
     }
@@ -972,6 +1062,15 @@ mod tests {
             "修复编译测试"
         );
         let status = async || crate::accounts::get(&st, acc).await.unwrap().status;
+        // Rate limits, including a rate-limited login refresh on the AMA, are
+        // never read as a dead credential.
+        for limited in [
+            r#"API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of requests has exceeded your rate limit"}}"#,
+            r#"API Error: 429 {"error":"login refresh is rate limited (429); try again later"}"#,
+        ] {
+            crate::accounts::note_failure(&st, sid, limited).await;
+            assert_ne!(status().await, "logged_out", "{limited}");
+        }
         crate::accounts::note_failure(&st, sid, "401 unauthorized").await;
         assert_eq!(status().await, "logged_out");
         sqlx::query("UPDATE accounts SET status='unknown',workspace_grant_revision=workspace_grant_revision+1 WHERE id=?").bind(acc).execute(db).await.unwrap();
@@ -1046,7 +1145,10 @@ mod tests {
             ["coding", "remote", "unregistered"],
             "订阅账号的会话也需要隧道，才能让替身密钥回到本机"
         );
-        assert_eq!(tunnel_nodes(&st, Some("unregistered")).await, ["unregistered"]);
+        assert_eq!(
+            tunnel_nodes(&st, Some("unregistered")).await,
+            ["unregistered"]
+        );
         let endpoint_grant = secret(&st, "third-party").await.unwrap();
         let codex_grant = secret(&st, "codex-default").await.unwrap();
         assert_eq!(codex_grant, secret_for(&key, "codex-default"));
@@ -1240,6 +1342,94 @@ http_proxy=not-exported
         assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "blz-1");
         assert!(!env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+        // Claude 出口审计：订阅会话除了 base URL 不向 Anthropic 发任何请求。
+        for k in crate::accounts::endpoint::QUIET_ENV {
+            assert_eq!(env.get(k).map(String::as_str), Some("1"), "{k}");
+        }
+    }
+
+    /// Claude 出口审计：Claude 会话的环境变量白名单。代理（含 socks、PAC 式的
+    /// DIRECT）、密钥、OAuth 令牌一律去掉并在 cmd.sh 里 unset；base URL 只能是
+    /// 本机隧道；去不掉的（env file）就拒绝启动。
+    #[test]
+    fn a_claude_session_env_has_no_second_way_out() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut env = BTreeMap::from([
+            (
+                "ANTHROPIC_BASE_URL".to_owned(),
+                "http://127.0.0.1:4000".to_owned(),
+            ),
+            ("ANTHROPIC_AUTH_TOKEN".to_owned(), "blz-1".to_owned()),
+            (
+                "https_proxy".to_owned(),
+                "http://192.0.2.10:8080".to_owned(),
+            ),
+            ("HTTP_PROXY".to_owned(), "DIRECT".to_owned()),
+            (
+                "ALL_PROXY".to_owned(),
+                "socks5h://127.0.0.1:1080".to_owned(),
+            ),
+            ("all_proxy".to_owned(), "socks5://127.0.0.1:1080".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), "sk-ant-api".to_owned()),
+            (
+                "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+                "sk-ant-oat".to_owned(),
+            ),
+            ("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned()),
+        ]);
+        let mut unset = BTreeSet::new();
+        guard_claude_env(&mut env, &BTreeMap::new(), &mut unset).unwrap();
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "NO_PROXY"]
+        );
+        for k in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert!(unset.contains(k), "{k}");
+        }
+        // A forbidden variable that arrives as a file cannot be stripped: refuse.
+        let files = BTreeMap::from([(
+            "ANTHROPIC_API_KEY".to_owned(),
+            std::path::PathBuf::from("/k"),
+        )]);
+        assert!(
+            guard_claude_env(&mut env, &files, &mut unset)
+                .unwrap_err()
+                .contains("ANTHROPIC_API_KEY")
+        );
+        // Anything but the loopback tunnel as base URL is refused, never "fixed".
+        for url in [
+            "https://api.anthropic.com",
+            "http://192.0.2.10:8080",
+            "http://127.0.0.1.evil.com",
+            "DIRECT",
+            "",
+        ] {
+            let mut e = BTreeMap::from([("ANTHROPIC_BASE_URL".to_owned(), url.to_owned())]);
+            assert!(
+                guard_claude_env(&mut e, &BTreeMap::new(), &mut unset).is_err(),
+                "{url}"
+            );
+        }
+        let mut none = BTreeMap::new();
+        assert!(guard_claude_env(&mut none, &BTreeMap::new(), &mut unset).is_err());
+        for ok in [
+            "http://127.0.0.1:7890",
+            "http://localhost:4000/",
+            "http://[::1]:1",
+        ] {
+            let mut e = BTreeMap::from([("ANTHROPIC_BASE_URL".to_owned(), ok.to_owned())]);
+            assert!(
+                guard_claude_env(&mut e, &BTreeMap::new(), &mut unset).is_ok(),
+                "{ok}"
+            );
+        }
     }
 
     #[tokio::test]

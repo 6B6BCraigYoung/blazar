@@ -349,15 +349,16 @@ async fn busy(st: &Shared, ws: WorkspaceId) -> bool {
 async fn deliver_to_open(st: &Shared, ws: WorkspaceId, qid: &str) -> Option<Value> {
     // Only a follow-up in that same conversation; a message queued for a new
     // conversation (no thread) must not land in whichever one is open.
-    let queued_thread: String =
-        sqlx::query_scalar("SELECT thread_id FROM queued_messages WHERE id = ?1 AND workspace_id = ?2")
-            .bind(qid)
-            .bind(ws.to_string())
-            .fetch_optional(st.db.pool())
-            .await
-            .ok()
-            .flatten()
-            .flatten()?;
+    let queued_thread: String = sqlx::query_scalar(
+        "SELECT thread_id FROM queued_messages WHERE id = ?1 AND workspace_id = ?2",
+    )
+    .bind(qid)
+    .bind(ws.to_string())
+    .fetch_optional(st.db.pool())
+    .await
+    .ok()
+    .flatten()
+    .flatten()?;
     for (sid, _) in crate::run::sessions_in(st, ws).await {
         if crate::run::gate(st, sid).await != crate::run::Gate::Open {
             continue;
@@ -618,10 +619,10 @@ pub async fn wait(
                 (SELECT e.ts FROM events e JOIN sessions s ON s.id = e.session_id
                  WHERE s.workspace_id = w.id
                  ORDER BY e.ts DESC, s.created_at DESC, e.seq DESC LIMIT 1) AS last_event,
-                (SELECT json_extract(e.payload, '$.type') FROM events e
+                (SELECT e.type FROM events e
                  JOIN sessions s ON s.id = e.session_id
                  WHERE s.workspace_id = w.id
-                   AND json_extract(e.payload, '$.type') NOT IN ('progress', 'rate_limit', 'token_usage')
+                   AND e.type NOT IN ('progress', 'rate_limit', 'token_usage')
                  ORDER BY e.ts DESC, s.created_at DESC, e.seq DESC LIMIT 1) AS last_kind
              FROM workspaces w WHERE w.id = ?1",
         )
@@ -639,7 +640,7 @@ pub async fn wait(
         if (!running && !blocked) || (want_blocked && blocked) {
             let reply: Option<String> = sqlx::query_scalar(
                 "SELECT e.payload FROM events e JOIN sessions s ON s.id = e.session_id
-                 WHERE s.workspace_id = ?1 AND e.payload LIKE '{\"type\":\"assistant_message\"%'
+                 WHERE s.workspace_id = ?1 AND e.type = 'assistant_message'
                  ORDER BY s.created_at DESC, e.seq DESC LIMIT 1",
             )
             .bind(&id)
@@ -726,7 +727,7 @@ pub(crate) async fn preface_for_source(
                AND src.claude_location_grant = s.claude_location_grant))
            AND (?4 IS NULL OR s.claude_location_grant = ?4)
            AND e.parent_tool_id IS NULL
-           AND (e.payload LIKE '{\"type\":\"user_message\"%' OR e.payload LIKE '{\"type\":\"assistant_message\"%')
+           AND e.type IN ('user_message', 'assistant_message')
          ORDER BY s.created_at, e.seq",
     )
     .bind(thread)
@@ -878,7 +879,7 @@ where
     }
 
     let original: Option<String> = sqlx::query_scalar(
-        "SELECT payload FROM events WHERE session_id = ?1 AND payload LIKE '{\"type\":\"user_message\"%'
+        "SELECT payload FROM events WHERE session_id = ?1 AND type = 'user_message'
          ORDER BY seq LIMIT 1",
     )
     .bind(&b.session_id)
@@ -1012,8 +1013,7 @@ pub const CONTINUE_FAILED_TEXT: &str = "Your previous turn stopped with an error
 
 pub async fn did_work(st: &Shared, sid: &str) -> bool {
     sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND (
-           payload LIKE '{\"type\":\"assistant_message\"%' OR payload LIKE '{\"type\":\"tool_use\"%')",
+        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type IN ('assistant_message', 'tool_use')",
     )
     .bind(sid)
     .fetch_one(st.db.pool())
@@ -1378,7 +1378,10 @@ mod queue_tests {
         assert!(busy_with(live_with(|_| {})).await);
         // Turn just finished: still in its grace period.
         assert!(
-            busy_with(live_with(|s| s.finished_at = Some(std::time::Instant::now()))).await
+            busy_with(live_with(
+                |s| s.finished_at = Some(std::time::Instant::now())
+            ))
+            .await
         );
         // Finished a while ago; stdin open, bookkeeping stale.
         assert!(!busy_with(live_with(|s| s.finished_at = long_ago)).await);

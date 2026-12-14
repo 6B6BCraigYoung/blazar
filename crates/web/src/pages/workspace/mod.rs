@@ -446,10 +446,20 @@ fn Workspace(id: String) -> impl IntoView {
                 thread_menu
             />
             {
-                let ws=id.clone();
-                move || (test_open.get() && !gone.get()).then(||view!{
-                    <test_task::TestDialog workspace=ws.clone() target=test_target files close=Callback::new(move|()|test_open.set(false))/>
-                })
+                let ws = id.clone();
+                move || {
+                    (test_open.get() && !gone.get())
+                        .then(|| {
+                            view! {
+                                <test_task::TestDialog
+                                    workspace=ws.clone()
+                                    target=test_target
+                                    files
+                                    close=Callback::new(move |()| test_open.set(false))
+                                />
+                            }
+                        })
+                }
             }
             {
                 let id = id.clone();

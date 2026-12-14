@@ -234,12 +234,18 @@ pub(super) fn plus_pop(
             </span>
             <span class="cp-r">"@"</span>
         </button>
-        <Show when=move || test_target.with(|t|t.has_session())>
-            <button type="button" class="cp-row" on:click=move |_| {
-                pop.set(None);
-                test_open.set(true);
-            }>
-                <span class="cp-t"><b>"核对本会话的隔离测试…"</b></span>
+        <Show when=move || test_target.with(|t| t.has_session())>
+            <button
+                type="button"
+                class="cp-row"
+                on:click=move |_| {
+                    pop.set(None);
+                    test_open.set(true);
+                }
+            >
+                <span class="cp-t">
+                    <b>"核对本会话的隔离测试…"</b>
+                </span>
             </button>
         </Show>
         <button
@@ -367,7 +373,13 @@ pub(super) fn mode_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView 
                         <span class="cp-ico" inner_html=icon(ic)></span>
                         <span class="cp-t">
                             <b>{t}</b>
-                            <span>{if allowed { format!("{t} · {d}") } else { "Unavailable for the selected AMA account".to_owned() }}</span>
+                            <span>
+                                {if allowed {
+                                    format!("{t} · {d}")
+                                } else {
+                                    "Unavailable for the selected AMA account".to_owned()
+                                }}
+                            </span>
                         </span>
                         {(Some(v) == cur).then(|| view! { <span class="cp-ok">"✓"</span> })}
                     </button>
@@ -381,7 +393,9 @@ pub(super) fn mode_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView 
 fn model_source(chat: Chat) -> Option<String> {
     let rt = chat.runtime();
     let list = chat.model_list(&rt)?;
-    if let Some(note) = super::super::model_source::note(list.source.as_deref(), list.endpoint.is_some()) {
+    if let Some(note) =
+        super::super::model_source::note(list.source.as_deref(), list.endpoint.is_some())
+    {
         return Some(note.to_owned());
     }
     if list.source.as_deref() == Some("builtin") {
@@ -695,7 +709,8 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
                         .unwrap_or_default();
                     return view! {
                         <a class="cp-row cp-sub" href=a.registration_url() title=hint>
-                            <span class="cp-t"><b>{a.label.clone()}</b>
+                            <span class="cp-t">
+                                <b>{a.label.clone()}</b>
                                 <span>{format!("已导入 · 待登记{route}")}</span>
                             </span>
                             <span class="cp-r">"去登记 →"</span>
@@ -816,7 +831,11 @@ pub(super) fn agent_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView
                         </span>
                         {(on && !has_acc).then(|| view! { <span class="cp-ok">"✓"</span> })}
                     </button>
-                    {has_acc.then(|| acc_rows(r.id.clone(), on || chat.profile().is_some_and(|p| p.runtime == r.id)))}
+                    {has_acc
+                        .then(|| acc_rows(
+                            r.id.clone(),
+                            on || chat.profile().is_some_and(|p| p.runtime == r.id),
+                        ))}
                 }
             })
             .collect_view()}
@@ -848,10 +867,10 @@ pub(super) fn mcp_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView {
         }
         // The init event said connected, but the tunnel has since broken.
         let view_id = chat.view.get();
-        if chat
-            .threads
-            .with(|t| t.iter().any(|x| Some(&x.id) == view_id.as_ref() && x.fleet_down))
-        {
+        if chat.threads.with(|t| {
+            t.iter()
+                .any(|x| Some(&x.id) == view_id.as_ref() && x.fleet_down)
+        }) {
             for m in &mut list {
                 if m.name == "blazar-fleet" {
                     m.status = "failed".into();

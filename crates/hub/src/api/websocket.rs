@@ -225,7 +225,9 @@ pub async fn end_background(
     let n = crate::run::end_background(&st, sid)
         .await
         .map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::json!({ "ended": true, "background_tasks": n })))
+    Ok(Json(
+        serde_json::json!({ "ended": true, "background_tasks": n }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -246,6 +248,11 @@ pub async fn list_approvals(
 
 #[derive(Debug, Deserialize)]
 pub struct DecideRequest {
+    #[serde(default)]
+    pub remember_session: bool,
+    /// The user dismissed the card instead of declining (only with `allow: false`).
+    #[serde(default)]
+    pub cancel: bool,
     pub allow: bool,
 
     #[serde(default)]
@@ -293,6 +300,8 @@ pub async fn decide_approval(
     let response = blazar_db::ApprovalResponse {
         message,
         answers,
+        remember_session: req.allow && req.remember_session,
+        cancel: !req.allow && req.cancel,
         auto_rule: None,
     };
     let a = match st
@@ -311,6 +320,8 @@ pub async fn decide_approval(
             if let Some(saved) = &a.response
                 && (a.decision.as_deref() != Some(decision)
                     || saved.message != response.message
+                    || saved.remember_session != response.remember_session
+                    || saved.cancel != response.cancel
                     || saved.answers != response.answers)
             {
                 return Ok(Json(serde_json::json!({
@@ -558,7 +569,8 @@ pub(crate) async fn session_input_for_queue(
         ));
     }
     let snap = crate::checkpoint::automatic_snapshot(st, sid).await;
-    if target.is_none() && let Some(t) = req.thinking
+    if target.is_none()
+        && let Some(t) = req.thinking
         && let Ok(reqs) = control_requests(ControlRequest {
             thinking: Some(t),
             ..Default::default()

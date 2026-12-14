@@ -8,7 +8,7 @@ const vendor = path.resolve(__dirname, '../../hub/static');
 const origin = 'http://127.0.0.1:9844';
 const workspaces = ['first','second'].map(id => ({id,name:id,node:'local',path:'/fixture/'+id,activity:'idle'}));
 const native = (id,node) => ({
-    id,label:'Fixture '+id,provider:'claude',kind:'token',status:'unknown',egress_node:node,
+    id,label:'Fixture '+id,provider:'claude',kind:'token',status:'unknown',egress_node:node,egress_ama:true,
     native_config_dir:'/fixture/'+id,native_login_email:id+'@example.test',
 });
 const a=native('account-A','ama-0'), b=native('account-B','ama-1');

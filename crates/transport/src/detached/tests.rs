@@ -458,6 +458,66 @@ async fn the_agent_outlives_whoever_launched_it() {
     ));
 }
 
+#[cfg(unix)]
+fn pid_alive(dir: &str, name: &str) -> bool {
+    let pid = std::fs::read_to_string(std::path::Path::new(dir).join(name)).unwrap();
+    std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[cfg(unix)]
+fn reap(dir: &str, name: &str) {
+    if let Ok(pid) = std::fs::read_to_string(std::path::Path::new(dir).join(name)) {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// The run's own leftovers still go when the agent exits; only a process the
+/// agent explicitly marked with `BLAZAR_DETACH=1` is left alone. Reading
+/// another process's environment needs /proc, so the mark only works on Linux.
+#[cfg(unix)]
+#[tokio::test]
+async fn leftovers_are_reaped_but_a_detached_process_is_kept() {
+    let agent = ExecSpec::new("bash").arg("-c").arg(
+        "nohup sleep 300 >/dev/null 2>&1 & echo $! > plain.pid; \
+         BLAZAR_DETACH=1 nohup sleep 300 >/dev/null 2>&1 & echo $! > kept.pid; \
+         sleep 0.3",
+    );
+    let run = launch(local(), &rid("detach"), &agent, None, RunMode::Null)
+        .await
+        .unwrap();
+    assert!(matches!(
+        wait_exit(&run).await,
+        RunState::Exited { code: 0, .. }
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let plain = pid_alive(&run.dir, "plain.pid");
+    let kept = pid_alive(&run.dir, "kept.pid");
+    reap(&run.dir, "plain.pid");
+    reap(&run.dir, "kept.pid");
+    assert!(!plain, "没标记的残留进程（nohup 也一样）随这一轮结束被清掉");
+    assert_eq!(
+        kept,
+        cfg!(target_os = "linux"),
+        "标了 BLAZAR_DETACH=1 的进程在 Linux 上留下来"
+    );
+}
+
+#[test]
+fn a_detach_mark_inherited_from_the_launcher_does_not_reach_the_agent() {
+    let unset = RUN_SH
+        .find("unset BLAZAR_DETACH")
+        .expect("run.sh 要清掉继承来的标记");
+    let start = RUN_SH.find("bash cmd.sh").unwrap();
+    assert!(unset < start, "标记要在起 agent 之前清掉，否则整轮都不清理");
+}
+
 #[tokio::test]
 async fn following_resumes_exactly_from_the_byte_offset() {
     let run = launch(
@@ -564,6 +624,45 @@ async fn remote_orphaned_tool_processes_are_reaped_after_an_agent_crash() {
         "0",
         "agent 崩溃后被收养的工具进程要被清掉"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly authorized remote test machine"]
+async fn remote_a_detached_setsid_process_outlives_the_turn() {
+    let Some(t) = remote() else { return };
+    let tag = rid("keep");
+    let agent = ExecSpec::new("bash").arg("-c").arg(format!(
+        "BLAZAR_DETACH=1 setsid nohup bash -c 'sleep 300; echo {tag}' >/dev/null 2>&1 & \
+         setsid bash -c 'sleep 300; echo {tag}' & sleep 1"
+    ));
+    let run = DetachedRun::launch(t.clone(), &tag, &agent, None, RunMode::Null)
+        .await
+        .unwrap();
+    wait_exit(&run).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let count = |extra: &'static str| {
+        let t = t.clone();
+        let tag = tag.clone();
+        async move {
+            t.exec(ExecSpec::new("bash").arg("-c").arg(format!(
+                "grep -lz '^BLAZAR_RUN={tag}$' /proc/[0-9]*/environ 2>/dev/null {extra} | wc -l"
+            )))
+            .await
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned()
+        }
+    };
+    let left = count("| xargs -r grep -lz '^BLAZAR_DETACH=1$'").await;
+    let all = count("").await;
+    let _ = t
+        .exec(ExecSpec::new("bash").arg("-c").arg(format!(
+            "grep -lz '^BLAZAR_RUN={tag}$' /proc/[0-9]*/environ 2>/dev/null | sed 's#/proc/\\([0-9]*\\)/environ#\\1#' | xargs -r kill -KILL"
+        )))
+        .await;
+    assert_eq!(left, "1", "标了 BLAZAR_DETACH=1 的长任务要活过这一轮");
+    assert_eq!(all, "1", "没标记的 setsid 进程照样清掉");
 }
 
 #[tokio::test]

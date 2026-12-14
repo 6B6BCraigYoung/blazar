@@ -11,6 +11,7 @@ use crate::alerts;
 use crate::api;
 use crate::fmt;
 use crate::realtime::Bus;
+use crate::refresh_gate::{RefreshGate, refresh};
 use crate::storage;
 
 const SEEN_KEY: &str = "blazar.seen.v1";
@@ -32,6 +33,10 @@ pub struct AppData {
     pub bots: RwSignal<Vec<Value>>,
     pub chats: RwSignal<api::Assistant>,
     chats_refresh: StoredValue<bool>,
+    state_fetch: StoredValue<RefreshGate>,
+    chats_fetch: StoredValue<RefreshGate>,
+    inbox_fetch: StoredValue<RefreshGate>,
+    runtimes_fetch: StoredValue<RefreshGate>,
     pub seen: RwSignal<HashMap<String, String>>,
     pub current_ws: RwSignal<Option<String>>,
     pub selected_ws: RwSignal<Option<String>>,
@@ -220,7 +225,7 @@ impl AppData {
     }
 
     fn load_inbox(self) {
-        spawn_local(async move {
+        spawn_local(refresh(self.inbox_fetch, move || async move {
             let Ok(v) = api::get::<Value>("/api/inbox?filter=all").await else {
                 return;
             };
@@ -252,15 +257,15 @@ impl AppData {
                         .collect(),
                 );
             }
-        });
+        }));
     }
 
     pub fn load_chats(self) {
-        spawn_local(async move {
+        spawn_local(refresh(self.chats_fetch, move || async move {
             if let Ok(a) = api::get::<api::Assistant>("/api/assistant").await {
                 let _ = self.chats.try_set(a);
             }
-        });
+        }));
     }
 
     fn load_chats_soon(self) {
@@ -375,7 +380,7 @@ impl AppData {
 
     pub fn load_state(self) {
         let _ = self.state_error.try_set(None);
-        spawn_local(async move {
+        spawn_local(refresh(self.state_fetch, move || async move {
             match api::get::<StateSnapshot>("/api/state").await {
                 Ok(s) => {
                     let _ = self.state.try_set(Some(s));
@@ -385,7 +390,7 @@ impl AppData {
                     let _ = self.state_error.try_set(Some(error.to_string()));
                 }
             }
-        });
+        }));
     }
 
     pub fn load_bots(self) {
@@ -438,14 +443,17 @@ impl AppData {
                     }
                 }
                 _ => {
-                    if let Ok(r) = api::get::<api::Runtimes>("/api/runtimes").await {
-                        let _ = self.runtimes_n.try_set(
-                            r.runtimes
-                                .iter()
-                                .filter(|x| x.installed && x.authed != Some(false))
-                                .count(),
-                        );
-                    }
+                    refresh(self.runtimes_fetch, move || async move {
+                        if let Ok(r) = api::get::<api::Runtimes>("/api/runtimes").await {
+                            let _ = self.runtimes_n.try_set(
+                                r.runtimes
+                                    .iter()
+                                    .filter(|x| x.installed && x.authed != Some(false))
+                                    .count(),
+                            );
+                        }
+                    })
+                    .await;
                 }
             }
         });
@@ -548,6 +556,10 @@ pub fn provide(bus: Bus) -> AppData {
         bots: RwSignal::new(Vec::new()),
         chats: RwSignal::new(api::Assistant::default()),
         chats_refresh: StoredValue::new(false),
+        state_fetch: StoredValue::new(RefreshGate::default()),
+        chats_fetch: StoredValue::new(RefreshGate::default()),
+        inbox_fetch: StoredValue::new(RefreshGate::default()),
+        runtimes_fetch: StoredValue::new(RefreshGate::default()),
         seen: RwSignal::new(storage::load(SEEN_KEY).unwrap_or_default()),
         current_ws: RwSignal::new(None),
         selected_ws: RwSignal::new(None),

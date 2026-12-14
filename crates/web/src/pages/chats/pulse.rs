@@ -2,7 +2,6 @@ use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 
 use crate::app_state::use_app;
-use crate::fmt;
 
 fn names(list: &[String]) -> String {
     match list {
@@ -21,13 +20,7 @@ pub fn Pulse(rail_mode: Callback<bool>) -> impl IntoView {
         let href = href.to_owned();
         navigate.with_value(|n| n(&href, Default::default()));
     };
-    let running = Memo::new(move |_| {
-        app.top_workspaces()
-            .iter()
-            .filter(|w| matches!(w.activity.as_str(), "running" | "starting"))
-            .map(|w| fmt::ws_label(&w.name, &w.node))
-            .collect::<Vec<String>>()
-    });
+    let running = Memo::new(move |_| crate::home_rows::running_labels(&app.workspaces()));
     let waiting = Memo::new(move |_| {
         let items = app.inbox_items();
         let count = |k: &str| {

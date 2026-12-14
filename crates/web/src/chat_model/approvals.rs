@@ -193,6 +193,73 @@ pub fn approval_what(request: &Value, root: &str) -> String {
     pretty.chars().take(800).collect()
 }
 
+/// Commands with any of these never match an always-allow rule (the hub refuses
+/// them so a prefix can't smuggle in a second command); keep in sync with
+/// `blazar_hub::rules`.
+pub const SHELL_META: &[&str] = &[";", "&", "|", "`", "$(", ">", "<", "\n", "\r"];
+
+fn compound(cmd: &str) -> bool {
+    SHELL_META.iter().any(|m| cmd.contains(m))
+}
+
+/// An always-allow rule made from this request would never fire: say so instead
+/// of promising "won't ask again". A combined command (pipes, heredocs, `&&`)
+/// can be allowed word for word (an exact `=` rule, see `blazar_hub::rules`),
+/// but not when it is too long or carries control characters the Hub refuses.
+#[must_use]
+pub fn always_unmatchable(request: &Value) -> bool {
+    request
+        .get("input")
+        .and_then(|i| i.get("command"))
+        .and_then(Value::as_str)
+        .is_some_and(|c| {
+            compound(c)
+                && (c.len() > 16384
+                    || c.chars()
+                        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t')))
+        })
+}
+
+/// Lifetime and match range of an always-allow rule, spelled out for the dialog.
+#[must_use]
+pub fn always_scope_zh(tool: &str, pattern: &str) -> String {
+    let what = if pattern.is_empty() {
+        format!("这个工作区里所有的 {tool} 操作")
+    } else if tool == "Bash" && pattern.starts_with('=') {
+        "这个工作区里逐字相同的这一条 Bash 命令（多一个空格也会再问）".to_owned()
+    } else if tool == "Bash" {
+        format!("这个工作区里以「{pattern}」开头、且不带 ; & | ` $( > < 换行的 Bash 命令")
+    } else {
+        format!("这个工作区里 {tool} 对「{pattern}」下的路径")
+    };
+    format!(
+        "范围：{what}\n有效期：一直有效，直到你在「设置 → 自动批准」里关掉或删除；对正在跑的对话从下一次请求起生效，已经弹出的卡仍要你处理"
+    )
+}
+
+#[must_use]
+pub fn always_scope_en(tool: &str, pattern: &str) -> String {
+    let what = if pattern.is_empty() {
+        format!("every {tool} action in this workspace")
+    } else if tool == "Bash" && pattern.starts_with('=') {
+        "exactly this Bash command in this workspace, word for word (any change asks again)"
+            .to_owned()
+    } else if tool == "Bash" {
+        format!(
+            "Bash commands in this workspace that start with \"{pattern}\" and contain none of ; & | ` $( > < or a newline"
+        )
+    } else {
+        format!("{tool} on paths under \"{pattern}\" in this workspace")
+    };
+    format!(
+        "Covers: {what}\nLasts: until you turn it off or delete it in Settings → 自动批准. Running conversations pick it up from their next request; cards already open still need you"
+    )
+}
+
+/// Why "always allow" can't help with this command.
+pub const ALWAYS_UNMATCHABLE_ZH: &str = "这条命令带 ; & | > < $( 或换行，规则为安全起见不会匹配这类组合命令，加了也会继续问你。\n\n这次可以选「允许」（只放行这一条）。同一项核验要反复跑几条命令的，让 agent 用 request_scope 申请一次「核验范围」：你审阅完整清单批准一次，有效期内逐字相同的命令就不再弹卡。";
+pub const ALWAYS_UNMATCHABLE_EN: &str = "This command contains ; & | > < $( or a newline. For safety, rules never match combined commands like this, so a rule would keep asking anyway.\n\nChoose Yes to allow just this one. If one check keeps running the same few commands, have the agent call request_scope: you review the full list once, and identical commands stop asking until it expires.";
+
 pub fn always_rule(request: &Value) -> (String, String) {
     let tn = tool_name(s(request, "tool_name"));
     let cmd = request
@@ -200,6 +267,10 @@ pub fn always_rule(request: &Value) -> (String, String) {
         .and_then(|i| i.get("command"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    // A combined command only ever matches word for word.
+    if tn == "Bash" && compound(cmd) {
+        return (tn, format!("={cmd}"));
+    }
     let w: Vec<&str> = cmd.split_whitespace().collect();
     let pattern = match w.as_slice() {
         [a, b, ..] if !b.starts_with('-') => format!("{a} {b}"),
@@ -222,7 +293,11 @@ pub fn approval_choices(plan: bool) -> ([&'static str; 3], &'static str) {
         )
     } else {
         (
-            ["Yes", "Yes, and don't ask again for this workspace", "No"],
+            [
+                "Yes, just this once",
+                "Yes, and don't ask again in this workspace (until removed)",
+                "No",
+            ],
             "Tell Claude what to do differently",
         )
     }
@@ -302,6 +377,44 @@ mod tests {
             approval_title(&json!({"tool_name": "WebSearch", "input": {}}), "", None),
             "Allow WebSearch?"
         );
+    }
+
+    #[test]
+    fn always_allow_says_what_it_covers_and_refuses_commands_it_could_never_match() {
+        let bash = |c: &str| serde_json::json!({"tool_name": "Bash", "input": {"command": c}});
+        assert!(!always_unmatchable(&bash("cargo test -p hub")));
+        // A remote command with pipes or a heredoc can be allowed word for word.
+        for combined in [
+            "cd /srv/demo && grep -rn foo . | head",
+            "ssh runner-a 'cd /srv/demo; tail -8 post.log'",
+            "ssh gpu-1 <<'EOF'\nnvidia-smi | head\nEOF",
+            "ls > out.txt",
+        ] {
+            assert!(!always_unmatchable(&bash(combined)), "{combined}");
+            let (tool, pattern) = always_rule(&bash(combined));
+            assert_eq!((tool.as_str(), pattern), ("Bash", format!("={combined}")));
+        }
+        assert!(
+            always_unmatchable(&bash("a | b\u{7}")),
+            "control characters are refused"
+        );
+        assert!(always_unmatchable(&bash(&format!(
+            "a | {}",
+            "b".repeat(16384)
+        ))));
+        assert!(always_scope_zh("Bash", "=a | b").contains("逐字相同"));
+        assert!(!always_unmatchable(
+            &serde_json::json!({"tool_name": "Edit", "input": {"file_path": "a|b"}})
+        ));
+        let zh = always_scope_zh("Bash", "cargo test");
+        assert!(
+            zh.contains("以「cargo test」开头")
+                && zh.contains("一直有效")
+                && zh.contains("已经弹出的卡")
+        );
+        assert!(always_scope_zh("Read", "").contains("所有的 Read"));
+        let en = always_scope_en("Bash", "cargo test");
+        assert!(en.contains("start with \"cargo test\"") && en.contains("until you turn it off"));
     }
 
     #[test]

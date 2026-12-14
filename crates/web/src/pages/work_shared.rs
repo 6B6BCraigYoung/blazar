@@ -15,7 +15,7 @@ pub fn decide_approval(
     done: impl Fn() + 'static,
 ) {
     if gate.try_write().is_some_and(|mut g| g.begin(&id)) {
-        send_decision(gate, id, allow, answers, true, done);
+        send_decision(gate, id, allow, answers, true, false, done);
     }
 }
 
@@ -25,10 +25,12 @@ fn send_decision(
     allow: bool,
     answers: Option<Value>,
     announce: bool,
+    remember_session: bool,
     done: impl Fn() + 'static,
 ) {
     spawn_local(async move {
-        let mut body = json!({ "allow": allow, "message": "" });
+        let mut body =
+            json!({ "allow": allow, "message": "", "remember_session": remember_session });
         if let Some(a) = answers {
             body["answers"] = a;
         }
@@ -48,6 +50,68 @@ fn send_decision(
     });
 }
 
+/// What "allow always" means for a Codex MCP tool confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpScope {
+    /// Not a Codex MCP confirmation: the usual rule flow applies.
+    Rule,
+    /// Nothing to remember (the user backed out, or Codex can't remember it).
+    Cancel,
+    /// Codex remembers this tool for the rest of its session.
+    Session,
+    /// Save an approval rule, the usual "always allow".
+    Always,
+}
+
+/// Codex can remember an MCP tool for its session. Asks how far to allow it:
+/// for this session (Codex's own grant) or always (a Blazar rule, where rules
+/// may answer it).
+pub async fn mcp_scope(request: &Value, zh: bool) -> McpScope {
+    let manual = request["manual_only"] == true;
+    if request["codex_mcp_session"] != true {
+        if !manual {
+            return McpScope::Rule;
+        }
+        toast(if zh {
+            "此请求需要逐次确认，请选择允许或拒绝"
+        } else {
+            "This request has to be confirmed each time; choose Allow or Deny"
+        });
+        return McpScope::Cancel;
+    }
+    let input = &request["input"];
+    let server = input["server"].as_str().unwrap_or_default();
+    let tool = input["tool"].as_str().unwrap_or_default();
+    use crate::components::dialog::{Choice, ask};
+    let (title, body, choices) = if zh {
+        (
+            "授权范围",
+            format!("允许 Codex 使用 {server} 的 {tool} 工具：只在当前会话内记住，还是总是允许？"),
+            ["取消", "在本会话允许", "总是允许"],
+        )
+    } else {
+        (
+            "Allow scope",
+            format!(
+                "Allow Codex to use {server}'s {tool} tool: remember it for this Codex session only, or always?"
+            ),
+            ["Cancel", "Allow for this session", "Always allow"],
+        )
+    };
+    let n = if manual { 2 } else { 3 };
+    match ask(
+        title,
+        &body,
+        choices[..n].iter().map(|c| Choice::plain(*c)).collect(),
+    )
+    .await
+    {
+        Some(1) => McpScope::Session,
+        Some(2) => McpScope::Always,
+        _ => McpScope::Cancel,
+    }
+}
+
 pub fn allow_always(
     gate: RwSignal<ActionGate>,
     id: String,
@@ -59,23 +123,48 @@ pub fn allow_always(
         return;
     }
     spawn_local(async move {
+        let scope = mcp_scope(&request, true).await;
+        if scope == McpScope::Session {
+            send_decision(gate, id, true, None, true, true, done);
+            return;
+        }
+        if scope == McpScope::Cancel {
+            gate.try_update(|g| g.complete(&id, false));
+            return;
+        }
+        if crate::chat_model::always_unmatchable(&request) {
+            crate::components::dialog::ask(
+                "这条命令没法设成总是允许",
+                crate::chat_model::ALWAYS_UNMATCHABLE_ZH,
+                vec![crate::components::dialog::Choice::plain("知道了")],
+            )
+            .await;
+            gate.try_update(|g| g.complete(&id, false));
+            return;
+        }
         let (tool, pattern) = crate::chat_model::always_rule(&request);
         let what = if pattern.is_empty() {
             tool.clone()
         } else {
             format!("{tool} {pattern}…")
         };
-        let ok = crate::components::dialog::ask(
+        // A Codex MCP tool already picked "always" in the scope dialog.
+        let ok = if scope == McpScope::Always {
+            Some(1)
+        } else {
+            crate::components::dialog::ask(
             "不再询问",
             &format!(
-                "在这个工作区里总是允许「{what}」？\n\n以后同样的操作不再问你。在「设置 → 自动批准」里能看到这条规则，随时关掉或删除。"
+                "在这个工作区里总是允许「{what}」？\n\n{}\n\n只想放行这一条，选「允许」：只对这一次有效。",
+                crate::chat_model::always_scope_zh(&tool, &pattern)
             ),
             vec![
                 crate::components::dialog::Choice::plain("取消"),
                 crate::components::dialog::Choice::plain("总是允许"),
             ],
         )
-        .await;
+        .await
+        };
         if ok != Some(1) {
             gate.try_update(|g| g.complete(&id, false));
             return;
@@ -89,7 +178,7 @@ pub fn allow_always(
         {
             Ok(r) => {
                 let rule = r["id"].as_str().unwrap_or_default().to_owned();
-                send_decision(gate, id, true, None, false, move || {
+                send_decision(gate, id, true, None, false, false, move || {
                     offer_rule_undo(rule.clone(), what.clone());
                     done();
                 });

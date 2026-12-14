@@ -6,7 +6,10 @@ use queue_notes::{background_note, send_failure_text};
 #[test]
 fn the_send_toast_names_the_reason() {
     assert_eq!(
-        send_failure_text("发送失败", Some("A turn is still in progress in this workspace")),
+        send_failure_text(
+            "发送失败",
+            Some("A turn is still in progress in this workspace")
+        ),
         "Couldn't send: A turn is still in progress in this workspace"
     );
     assert_eq!(send_failure_text("Boom", None), "Couldn't send: Boom");
@@ -18,6 +21,14 @@ fn the_send_toast_names_the_reason() {
 #[test]
 fn says_how_many_background_tasks_are_running() {
     assert_eq!(background_note(0, false), None);
-    assert!(background_note(1, false).unwrap().starts_with("1 background task is"));
-    assert!(background_note(3, false).unwrap().starts_with("3 background tasks are"));
+    assert!(
+        background_note(1, false)
+            .unwrap()
+            .starts_with("1 background task is")
+    );
+    assert!(
+        background_note(3, false)
+            .unwrap()
+            .starts_with("3 background tasks are")
+    );
 }

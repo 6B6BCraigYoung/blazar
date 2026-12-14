@@ -199,6 +199,9 @@ pub async fn runtime_models(
         let models = crate::model_list::rows(list);
         return Json(serde_json::json!({ "runtime": id, "models": models, "source": "cli" }));
     }
+    if id == "codex" {
+        return Json(crate::agent::codex_models::models(&st, "local", None, false).await);
+    }
     Json(fixed_models(&id))
 }
 
@@ -217,43 +220,13 @@ pub fn fixed_models(id: &str) -> serde_json::Value {
             serde_json::json!({ "id": id, "label": label, "desc": desc, "efforts": claude_efforts })
         })
         .collect(),
-        "codex" => {
-            let mut out = vec![serde_json::json!({
-                "id": "", "label": "Default", "desc": "Use the Codex config", "efforts": ["low", "medium", "high", "xhigh"],
-            })];
-            let path = std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .map(|h| h.join(".codex/models_cache.json"));
-            if let Some(v) = path
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            {
-                let list = v.get("models").cloned().unwrap_or(v);
-                for m in list.as_array().into_iter().flatten() {
-                    let slug = m.get("slug").and_then(serde_json::Value::as_str).unwrap_or_default();
-
-                    if slug.is_empty() || slug.contains("review") {
-                        continue;
-                    }
-                    let efforts: Vec<&str> = m
-                        .get("supported_reasoning_levels")
-                        .and_then(serde_json::Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.get("effort").and_then(serde_json::Value::as_str))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    out.push(serde_json::json!({
-                        "id": slug,
-                        "label": m.get("display_name").and_then(serde_json::Value::as_str).unwrap_or(slug),
-                        "desc": m.get("description").and_then(serde_json::Value::as_str).unwrap_or_default(),
-                        "efforts": efforts,
-                    }));
-                }
-            }
-            out
-        }
+        // Asked of the Codex that runs, never read from the shared
+        // ~/.codex/models_cache.json (see agent::codex_models). Until a probe
+        // has answered, only the Default row is offered, with the three
+        // levels every Codex model accepts.
+        "codex" => crate::agent::codex_models::cached_local().unwrap_or_else(|| {
+            vec![serde_json::json!({ "id": "", "label": "Default", "desc": "Use the Codex config", "efforts": ["low", "medium", "high"] })]
+        }),
         _ => vec![serde_json::json!({ "id": "", "label": "Default", "desc": "", "efforts": [] })],
     };
     serde_json::json!({ "runtime": id, "models": models })
@@ -264,26 +237,17 @@ pub async fn runtimes(State(st): State<Shared>) -> ApiResult<Json<serde_json::Va
     let found = crate::remote_cli::inventory(&t).await?;
 
     let since = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
-    let rows = sqlx::query(
-        "SELECT s.runtime_kind AS kind, s.status AS status, e.payload AS payload
-         FROM sessions s LEFT JOIN events e
-           ON e.session_id = s.id AND e.payload LIKE '%token_usage%'
-         WHERE COALESCE(s.node, 'local') = 'local' AND s.created_at >= ?1",
+    let cost: std::collections::HashMap<String, f64> = sqlx::query_as(
+        "SELECT s.runtime_kind, SUM(u.cost_usd)
+         FROM sessions s JOIN session_usage u ON u.session_id = s.id
+         WHERE COALESCE(s.node, 'local') = 'local' AND s.created_at >= ?1
+         GROUP BY s.runtime_kind",
     )
     .bind(&since)
     .fetch_all(st.db.pool())
-    .await?;
-    let mut cost: std::collections::HashMap<String, f64> = Default::default();
-    for r in &rows {
-        let kind: String = r.try_get("kind").unwrap_or_default();
-        let payload: Option<String> = r.try_get("payload").ok().flatten();
-        if let Some(v) = payload.and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok()) {
-            *cost.entry(kind).or_default() += v
-                .get("cost_usd")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0);
-        }
-    }
+    .await?
+    .into_iter()
+    .collect();
     let counts = sqlx::query(
         "SELECT runtime_kind AS kind, COUNT(*) AS n,
                 SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running

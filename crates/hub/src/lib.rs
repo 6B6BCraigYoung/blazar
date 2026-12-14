@@ -20,8 +20,8 @@ pub mod mesh;
 pub mod office;
 mod routes;
 pub mod sims;
-pub mod ssh_tunnels;
 mod skills;
+pub mod ssh_tunnels;
 pub mod transfer;
 mod work;
 pub use agent::{
@@ -29,7 +29,9 @@ pub use agent::{
     model_list, proxy, remote_cli, resume, routing, run, titles,
 };
 pub use skills::{library, skillhub};
-pub use work::{analytics, autopilot, failures, inbox, review, rules, scripts, snippets, tasks};
+pub use work::{
+    analytics, autopilot, failures, inbox, review, rules, scopes, scripts, snippets, tasks,
+};
 pub mod events;
 pub mod services;
 pub mod state;
@@ -142,6 +144,7 @@ pub async fn build_state_with_services(
     });
     services.spawn(proxy::start(st.clone()));
     services.spawn(proxy::restore(st.clone()));
+    services.spawn(inbox::approval_reminders(st.clone()));
     services.spawn(auto_resume::rearm(st.clone()));
     services.spawn(crate::titles::repair(st.clone()));
     let settle = st.clone();

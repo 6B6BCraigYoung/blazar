@@ -1139,8 +1139,100 @@ async fn ama_metadata_enrollment_needs_no_local_credential() {
     let (status, account) = call(&app, "POST", "/api/accounts", Some(body.clone())).await;
     assert_eq!(status, StatusCode::OK, "{account}");
     let dir: Option<String> = sqlx::query_scalar("SELECT config_dir FROM accounts WHERE id=?")
-        .bind(account["id"].as_str().unwrap()).fetch_one(st.db.pool()).await.unwrap();
+        .bind(account["id"].as_str().unwrap())
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
     assert!(dir.is_none());
     body["token"] = json!("synthetic");
-    assert_eq!(call(&app, "POST", "/api/accounts", Some(body)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call(&app, "POST", "/api/accounts", Some(body)).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn ama_roster_admits_ama_2_and_still_refuses_unlisted_machines() {
+    let (st, _dir) = state().await;
+    let app = common::authenticated_router(st.clone());
+    let enroll = |node: &str, dir: &str| {
+        json!({"provider":"claude","label":format!("Remote {node}"),"egress_node":node,
+            "native_config_dir":dir,"native_login_email":"owner@example.test"})
+    };
+    let (status, account) = call(
+        &app,
+        "POST",
+        "/api/accounts",
+        Some(enroll("ama-2", "/root/.claude")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{account}");
+    assert_eq!(account["egress_node"], "ama-2");
+    for other in ["ama-3", "AMA-2", "ama-2 ", "user@ama-2", "ali", "local", ""] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/accounts",
+            Some(enroll(other, "/root/.other")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{other:?}: {body}");
+    }
+
+    let (status, list) = call(&app, "GET", "/api/accounts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["ama_nodes"], json!(["ama-0", "ama-1", "ama-2"]));
+    let row = list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == account["id"])
+        .unwrap();
+    assert_eq!(row["egress_ama"], true);
+
+    // Refused before any egress channel is opened: no machine is contacted.
+    for other in ["ama-3", "AMA-2", "user@ama-2"] {
+        let refused = import_subscription(
+            &st,
+            LocalSubscriptionImport::Create {
+                label: "x".into(),
+                egress_node: other.into(),
+            },
+            "sk-ant-oat01-local-fixture".into(),
+        )
+        .await;
+        assert!(refused.is_err(), "{other:?}");
+    }
+
+    // An unbound account may be pointed at ama-2, never at an unlisted machine.
+    sqlx::query(
+        "INSERT INTO accounts (id,provider,display_name,auth_mode,status,created_at)
+                 VALUES ('unbound','claude','unbound','token','unknown','0')",
+    )
+    .execute(st.db.pool())
+    .await
+    .unwrap();
+    let path = "/api/accounts/unbound";
+    let (status, _) = call(&app, "PUT", path, Some(json!({"egress_node":"ama-3"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = call(&app, "PUT", path, Some(json!({"egress_node":"ama-2"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Which machines exist is the roster's business (0071): the schema only
+    // checks that a name is shaped like an SSH alias, so a new AMA needs no
+    // migration, and the roster still refuses ama-3 above.
+    for bad in ["AMA-3", "local", "-x", "user@ama-2", "ama 2"] {
+        assert!(
+            sqlx::query("UPDATE accounts SET egress_node = ? WHERE id = 'unbound'")
+                .bind(bad)
+                .execute(st.db.pool())
+                .await
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+    sqlx::query("UPDATE accounts SET egress_node = 'ama-3' WHERE id = 'unbound'")
+        .execute(st.db.pool())
+        .await
+        .unwrap();
 }

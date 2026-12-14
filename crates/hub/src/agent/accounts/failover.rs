@@ -28,7 +28,8 @@ async fn feedback_account(
     let a = super::from_row(&row);
     let tag: Option<String> = row.get("claude_credential_tag");
     let execution_node: Option<String> = row.get("claude_execution_node");
-    if tag.is_some() || execution_node.is_some() || (a.provider == "claude" && a.kind != "endpoint") {
+    if tag.is_some() || execution_node.is_some() || (a.provider == "claude" && a.kind != "endpoint")
+    {
         let expected = tag?;
         if !matches!(row.get::<&str, _>("runtime_kind"), "claude" | "claude_cli")
             || a.provider != "claude"
@@ -36,8 +37,11 @@ async fn feedback_account(
         {
             return None;
         }
-        if a.disabled || execution_node.is_none() || execution_node != a.egress_node
-            || a.native_binding_tag().as_ref() != Some(&expected) {
+        if a.disabled
+            || execution_node.is_none()
+            || execution_node != a.egress_node
+            || a.native_binding_tag().as_ref() != Some(&expected)
+        {
             return None;
         }
     }
@@ -108,7 +112,7 @@ pub async fn note_rate_limit(
 async fn session_model(st: &Shared, sid: blazar_core_types::SessionId) -> Option<String> {
     let started: Option<String> = sqlx::query_scalar(
         "SELECT payload FROM events WHERE session_id = ?1
-           AND payload LIKE '{\"type\":\"session_started\"%' ORDER BY seq DESC LIMIT 1",
+           AND type = 'session_started' ORDER BY seq DESC LIMIT 1",
     )
     .bind(sid.to_string())
     .fetch_optional(st.db.pool())
@@ -228,9 +232,7 @@ pub async fn on_run_finished(st: Shared, sid: blazar_core_types::SessionId, stat
         return;
     }
     let worked: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND (
-           payload LIKE '{\"type\":\"assistant_message\"%' OR payload LIKE '{\"type\":\"tool_use\"%'
-           OR payload LIKE '{\"type\":\"thinking\"%')",
+        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type IN ('assistant_message', 'tool_use', 'thinking')",
     )
     .bind(sid.to_string())
     .fetch_one(st.db.pool())
@@ -238,8 +240,7 @@ pub async fn on_run_finished(st: Shared, sid: blazar_core_types::SessionId, stat
     .unwrap_or(1);
     let midway = worked > 0;
     let why: String = sqlx::query_scalar::<_, String>(
-        "SELECT payload FROM events WHERE session_id = ?1 AND (
-           payload LIKE '{\"type\":\"finished\"%' OR payload LIKE '{\"type\":\"error\"%')
+        "SELECT payload FROM events WHERE session_id = ?1 AND type IN ('finished', 'error')
          ORDER BY seq DESC LIMIT 1",
     )
     .bind(sid.to_string())

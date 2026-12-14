@@ -175,7 +175,11 @@ fn a_run_points_every_alias_at_the_endpoint_and_drops_other_credentials() {
         "DISABLE_ERROR_REPORTING",
         "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
     ] {
-        assert_eq!(env.get(k).map(String::as_str), Some("1"), "{k}: 端点会话的 CLI 只该访问 base_url");
+        assert_eq!(
+            env.get(k).map(String::as_str),
+            Some("1"),
+            "{k}: 端点会话的 CLI 只该访问 base_url"
+        );
     }
 
     assert_eq!(env["KEEP"], "1");
@@ -224,6 +228,10 @@ fn endpoint_answers_are_judged_by_status() {
         "ok",
         "没有型号列表也算连上了"
     );
+    let limited = judge(429, &json!({}));
+    assert_eq!(limited.status, "ok", "限流不是密钥无效");
+    assert_eq!(limited.code, Some(429));
+    assert!(limited.error.unwrap().contains("429"));
     let odd = judge(502, &json!({}));
     assert_eq!(odd.status, "unknown");
     assert!(odd.error.unwrap().contains("502"));
@@ -297,7 +305,11 @@ fn endpoints_never_point_at_anthropic() {
         "https://api.claude.com",
         "https://api.anthropic.com./v1",
     ] {
-        assert_eq!(valid_base_url(url), Err(ANTHROPIC_DIRECT.to_owned()), "{url}");
+        assert_eq!(
+            valid_base_url(url),
+            Err(ANTHROPIC_DIRECT.to_owned()),
+            "{url}"
+        );
         assert!(points_at_anthropic(url), "{url}");
     }
     for url in [
@@ -326,4 +338,12 @@ async fn the_hub_never_probes_anthropic_itself() {
     let r = reach(&e, "sk-fixture").await;
     assert_eq!(r.status, "unknown");
     assert_eq!(r.error.as_deref(), Some(ANTHROPIC_DIRECT));
+}
+
+#[test]
+fn a_loopback_tunnel_is_probed_without_any_proxy() {
+    assert!(loopback_base("http://127.0.0.1:7890/v1/models"));
+    assert!(loopback_base("http://localhost:4000/v1/models"));
+    assert!(!loopback_base("https://api.example.com/v1/models"));
+    assert!(!loopback_base("http://127.0.0.1.evil.com/v1/models"));
 }

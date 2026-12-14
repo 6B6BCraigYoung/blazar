@@ -54,7 +54,12 @@ fn the_claude_client_ignores_proxy_settings() {
 
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
-        .args(["child_requests", "--exact", "--nocapture", "--test-threads=1"])
+        .args([
+            "child_requests",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(CHILD, &target)
         .env_remove("NO_PROXY")
         .env_remove("no_proxy");
@@ -63,11 +68,19 @@ fn the_claude_client_ignores_proxy_settings() {
     }
     let out = child.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     // Control: an ordinary client follows the inherited proxy, so the check
     // on the Claude client below is meaningful.
     assert!(stdout.contains("ordinary=via-proxy"), "{stdout}");
     assert!(stdout.contains("claude=direct"), "{stdout}");
-    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1, "only the ordinary client used the proxy");
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        1,
+        "only the ordinary client used the proxy"
+    );
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 }

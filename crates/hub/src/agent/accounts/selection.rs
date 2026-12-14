@@ -52,7 +52,9 @@ pub fn fresh_reading(windows: &[Window], now: DateTime<Utc>) -> bool {
         .iter()
         .filter_map(|w| DateTime::parse_from_rfc3339(&w.observed_at).ok())
         .max()
-        .is_some_and(|seen| now - seen.with_timezone(&Utc) < Duration::minutes(READING_FRESH_MINUTES))
+        .is_some_and(|seen| {
+            now - seen.with_timezone(&Utc) < Duration::minutes(READING_FRESH_MINUTES)
+        })
 }
 
 /// A candidate for automatic picking. Without a fresh reading the account
@@ -353,7 +355,12 @@ pub async fn outlook(st: &Shared, provider: &str, remote: bool) -> Option<(Strin
                 .filter(|a| joins_auto(a, token_only))
                 .map(|a| {
                     let w = windows.get(&a.id).map_or(&[][..], Vec::as_slice);
-                    candidate(a.id.clone(), w, running.get(&a.id).copied().unwrap_or(0), now)
+                    candidate(
+                        a.id.clone(),
+                        w,
+                        running.get(&a.id).copied().unwrap_or(0),
+                        now,
+                    )
                 })
                 .collect();
             let id = spread(&cands, threshold(st).await)?.id.clone();
@@ -393,9 +400,22 @@ pub async fn resolve(
     } else {
         requested
     };
-    let selection = pick(st, provider, remote && provider == "claude", pinned, prior, model, exclude).await?;
+    let selection = pick(
+        st,
+        provider,
+        remote && provider == "claude",
+        pinned,
+        prior,
+        model,
+        exclude,
+    )
+    .await?;
     let Some((a, auto)) = selection else {
-        return if provider == "claude" { Err("请先登记 AMA 上的 Claude 账号".into()) } else { Ok(None) };
+        return if provider == "claude" {
+            Err("请先登记 AMA 上的 Claude 账号".into())
+        } else {
+            Ok(None)
+        };
     };
     let mut chosen = Chosen::from(&a);
     chosen.auto = auto;
@@ -435,11 +455,7 @@ async fn pick(
         Some(m) => m.to_owned(),
         None => mode_of(st, provider).await,
     };
-    let fallback = || async {
-        get(st, &default_id(provider))
-            .await
-            .map(|a| (a,false))
-    };
+    let fallback = || async { get(st, &default_id(provider)).await.map(|a| (a, false)) };
     match mode.as_str() {
         "" | "default" => Ok(fallback().await),
         "auto" => {
@@ -473,7 +489,12 @@ async fn pick(
                 .into_iter()
                 .map(|a| {
                     let w = windows.get(&a.id).map_or(&[][..], Vec::as_slice);
-                    candidate(a.id.clone(), w, running.get(&a.id).copied().unwrap_or(0), now)
+                    candidate(
+                        a.id.clone(),
+                        w,
+                        running.get(&a.id).copied().unwrap_or(0),
+                        now,
+                    )
                 })
                 .collect();
             let fit: Vec<Candidate> = cands
@@ -606,7 +627,10 @@ mod tests {
     fn subscription_endpoints_join_auto_and_pay_per_use_ones_do_not() {
         let shared = subscription_endpoint("ep-ama-b");
         assert!(joins_auto(&shared, false));
-        assert!(joins_auto(&shared, true), "reached through its tunnel from any machine");
+        assert!(
+            joins_auto(&shared, true),
+            "reached through its tunnel from any machine"
+        );
         let mut metered = subscription_endpoint("deepseek");
         metered.endpoint.as_mut().unwrap().quota = None;
         assert!(!joins_auto(&metered, false));

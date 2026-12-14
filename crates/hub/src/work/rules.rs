@@ -24,8 +24,14 @@ fn short_tool(name: &str) -> &str {
     name.rsplit("__").next().unwrap_or(name)
 }
 
+// Keep the scope in the selector so exported rules retain it on older Hubs.
+fn selector(tool: &str) -> (Option<&str>, &str) {
+    let tool = tool.strip_prefix('!').unwrap_or(tool);
+    tool.split_once(':')
+        .map_or((None, tool), |(agent, name)| (Some(agent), name))
+}
+
 fn tool_matches(rule: &str, tool: &str) -> bool {
-    let rule = rule.trim();
     if let Some(prefix) = rule.strip_suffix('*') {
         return !prefix.is_empty() && tool.starts_with(prefix);
     }
@@ -70,13 +76,26 @@ fn workspace_relative_path(path: &str, root: &str) -> Option<String> {
 #[must_use]
 pub fn matches(rule: &Rule, request: &Value, workspace_root: &str) -> bool {
     let tool = request["tool_name"].as_str().unwrap_or_default();
-    if tool.is_empty() || !tool_matches(&rule.tool, tool) {
+    if tool.is_empty() || !tool_matches(selector(&rule.tool).1, tool) {
         return false;
     }
     let pat = rule.pattern.trim();
     let input = &request["input"];
 
+    if tool.starts_with("mcp__blazar-fleet__") && pat.is_empty() {
+        return true;
+    }
+    if rule.tool.starts_with('!') && pat.is_empty() {
+        return true;
+    }
     if let Some(cmd) = input["command"].as_str() {
+        if selector(&rule.tool).1 == "Bash"
+            && tool == "Bash"
+            && let Some(exact) = pat.strip_prefix('=')
+            && SHELL_META.iter().any(|m| exact.contains(m))
+        {
+            return cmd == exact || cmd.strip_suffix('\n') == Some(exact);
+        }
         if SHELL_META.iter().any(|m| cmd.contains(m)) {
             return false;
         }
@@ -151,7 +170,7 @@ async fn path_allowed(st: &Shared, node: &str, root: &str, rule: &Rule, request:
     .is_ok_and(|result| result.is_ok())
 }
 
-pub async fn find(st: &Shared, workspace: &str, request: &Value) -> Option<Rule> {
+pub async fn find(st: &Shared, workspace: &str, agent: &str, request: &Value) -> Option<Rule> {
     if short_tool(request["tool_name"].as_str().unwrap_or_default()) == "AskUserQuestion"
         || short_tool(request["tool_name"].as_str().unwrap_or_default()) == "ExitPlanMode"
     {
@@ -159,7 +178,8 @@ pub async fn find(st: &Shared, workspace: &str, request: &Value) -> Option<Rule>
     }
     let rows = sqlx::query(
         "SELECT id, tool, pattern FROM approval_rules
-         WHERE enabled = 1 AND (workspace_id IS NULL OR workspace_id = ?1)",
+         WHERE enabled = 1 AND (workspace_id IS NULL OR workspace_id = ?1)
+         ORDER BY (substr(tool,1,1)='!') DESC, (workspace_id IS NOT NULL) DESC, id",
     )
     .bind(workspace)
     .fetch_all(st.db.pool())
@@ -173,7 +193,15 @@ pub async fn find(st: &Shared, workspace: &str, request: &Value) -> Option<Rule>
             tool: row.try_get("tool").unwrap_or_default(),
             pattern: row.try_get("pattern").unwrap_or_default(),
         };
-        if matches(&rule, request, &root) && path_allowed(st, &node, &root, &rule, request).await {
+        if selector(&rule.tool).0.is_some_and(|scope| scope != agent)
+            || !matches(&rule, request, &root)
+        {
+            continue;
+        }
+        if rule.tool.starts_with('!') {
+            return None;
+        }
+        if path_allowed(st, &node, &root, &rule, request).await {
             hit = Some(rule);
             break;
         }
@@ -229,8 +257,28 @@ pub(crate) fn check(b: &RuleBody) -> Result<(), String> {
     if t.is_empty() || t.len() > 120 || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("工具名不能为空、不能带空白".into());
     }
-    if t == "*" {
+    let (agent, name) = selector(t);
+    if agent.is_some_and(|agent| blazar_runtime::spec::find(agent).is_none())
+        || name.is_empty()
+        || name.contains(['!', ':'])
+    {
+        return Err("请使用有效的 agent:工具名或工具名".into());
+    }
+    if name == "*" {
         return Err("不能对所有工具一刀切：要全放行，用权限模式 Bypass permissions".into());
+    }
+    if name == "Bash"
+        && b.pattern.starts_with('=')
+        && SHELL_META.iter().any(|m| b.pattern.contains(m))
+    {
+        if b.pattern.len() > 16384
+            || b.pattern
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        {
+            return Err("完整命令过长或含控制字符".into());
+        }
+        return Ok(());
     }
     if b.pattern.len() > 300 || b.pattern.chars().any(char::is_control) {
         return Err("前缀太长或带了控制字符".into());
@@ -305,6 +353,34 @@ mod tests {
         json!({ "tool_name": tool, "input": input })
     }
 
+    #[test]
+    fn complex_ssh_requires_the_exact_reviewed_command() {
+        for cmd in [
+            "cat input | ssh host wc",
+            "ssh host uptime | sort",
+            "ssh host <<'EOF'\nuptime\nEOF",
+            "ssh host date; ssh host uptime",
+        ] {
+            let reviewed = rule("Bash", &format!("={cmd}"));
+            assert!(matches(
+                &reviewed,
+                &req("Bash", json!({"command":cmd})),
+                "/w"
+            ));
+            for changed in [format!("{cmd}; false"), cmd.replace("host", "another")] {
+                assert!(!matches(
+                    &reviewed,
+                    &req("Bash", json!({"command":changed})),
+                    "/w"
+                ));
+            }
+            assert!(!matches(
+                &rule("Bash", "ssh"),
+                &req("Bash", json!({"command":cmd})),
+                "/w"
+            ));
+        }
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn path_rules_leave_symbolic_links_for_manual_approval() {
@@ -327,17 +403,22 @@ mod tests {
         sqlx::query("INSERT INTO approval_rules (id, tool, pattern, created_at) VALUES ('rule', 'Read', 'src/', '0')")
             .execute(st.db.pool()).await.unwrap();
         let link = req("Read", json!({"file_path": "src/link/note.md"}));
-        assert!(find(&st, "ws", &link).await.is_none());
+        assert!(find(&st, "ws", "claude", &link).await.is_none());
         assert!(
-            find(&st, "ws", &req("Read", json!({"file_path": "src/new.md"})))
-                .await
-                .is_some()
+            find(
+                &st,
+                "ws",
+                "claude",
+                &req("Read", json!({"file_path": "src/new.md"}))
+            )
+            .await
+            .is_some()
         );
         sqlx::query("UPDATE approval_rules SET pattern = '' WHERE id = 'rule'")
             .execute(st.db.pool())
             .await
             .unwrap();
-        assert!(find(&st, "ws", &link).await.is_some());
+        assert!(find(&st, "ws", "claude", &link).await.is_some());
     }
 
     #[test]

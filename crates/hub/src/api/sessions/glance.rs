@@ -69,9 +69,7 @@ pub async fn workspace_glance(
     'sessions: for session in sessions {
         let mut rows = sqlx::query_as::<_, (String, String)>(
             "SELECT payload, ts FROM events WHERE session_id = ?1 AND parent_tool_id IS NULL
-               AND (payload LIKE '{\"type\":\"user_message\"%'
-                 OR payload LIKE '{\"type\":\"assistant_message\"%'
-                 OR payload LIKE '{\"type\":\"finished\"%')
+               AND type IN ('user_message', 'assistant_message', 'finished')
              ORDER BY seq DESC",
         )
         .bind(&session)

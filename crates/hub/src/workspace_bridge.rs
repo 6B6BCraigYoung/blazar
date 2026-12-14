@@ -17,12 +17,14 @@ mod native;
 mod registered_test;
 pub(crate) use registered_test::run_workspace_test;
 mod protected;
-pub(crate) use protected::{Protected, for_source as protected_source, hub_data_paths, record_hub_paths};
+pub(crate) use protected::{
+    Protected, for_source as protected_source, hub_data_paths, record_hub_paths,
+};
 pub(crate) mod ssh;
 mod vm_source;
-pub(crate) use vm_source::{RemoteStage, VmSource};
 #[cfg(test)]
 pub(crate) use vm_source::tests::{commands as test_vm_commands, test_peer as test_vm_source};
+pub(crate) use vm_source::{RemoteStage, VmSource};
 mod workspace;
 use ssh::Master;
 use workspace::Workspace;
@@ -64,12 +66,13 @@ async fn binding(pool: &sqlx::SqlitePool, account: &str, workspace: &str) -> Res
         "SELECT a.egress_node, n.id, n.name, w.path, a.native_config_dir, a.native_login_email, a.workspace_grant_revision, w.claude_location_grant FROM accounts a CROSS JOIN workspaces w
          JOIN nodes n ON n.id = w.node_id WHERE a.id = ? AND w.id = ?
          AND a.provider = 'claude' AND a.auth_mode = 'token' AND a.disabled = 0
-         AND a.status != 'logged_out' AND a.egress_node IN ('ama-0','ama-1')
+         AND a.status != 'logged_out' AND a.egress_node IN (SELECT value FROM json_each(?))
          AND ((n.name = 'local' AND n.transport = 'local') OR (n.name != 'local' AND n.transport = 'ssh'))
          AND w.archived_at IS NULL AND length(w.claude_location_grant) = 32 AND w.claude_location_grant NOT GLOB '*[^a-f0-9]*'",
     )
     .bind(account)
     .bind(workspace)
+    .bind(crate::link::ama_roster_json())
     .fetch_optional(&mut *tx)
     .await?;
     let (
@@ -111,10 +114,7 @@ impl Binding {
             .native_config_dir
             .as_deref()
             .context("未登记原 AMA 的 Claude 配置目录")?;
-        let email = self
-            .native_login_email
-            .as_deref()
-            .unwrap_or_default();
+        let email = self.native_login_email.as_deref().unwrap_or_default();
         ensure!(
             crate::accounts::valid_native_identity(dir, email),
             "原 AMA 的账号登记信息无效"
@@ -260,7 +260,7 @@ struct Tunnel {
 
 impl Tunnel {
     async fn open(program: &OsStr, node: &str, local: Option<&Path>, native: &str) -> Result<Self> {
-        ensure!(matches!(node, "ama-0" | "ama-1"), "未知账号执行主机");
+        ensure!(crate::link::is_ama(node), "未知账号执行主机");
         let q = blazar_transport::shell_quote;
         let prepare = format!(
             "exec /bin/sh -c {} sh {} {}",

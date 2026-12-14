@@ -58,7 +58,7 @@ async fn failed_on(st: &Shared, node: &str) -> (WorkspaceId, SessionId) {
     .unwrap();
     sqlx::query(
         "INSERT INTO sessions (id, workspace_id, runtime_kind, status, failure_cause, request, created_at)
-         VALUES (?1, ?2, 'claude', 'failed', 'node', '{\"text\":\"fix the bug\",\"permission_mode\":\"acceptEdits\"}', '1')",
+         VALUES (?1, ?2, 'codex', 'failed', 'node', '{\"agent\":\"codex\",\"text\":\"fix the bug\",\"permission_mode\":\"acceptEdits\"}', '1')",
     )
     .bind(sid.to_string())
     .bind(ws.to_string())
@@ -228,6 +228,37 @@ async fn a_machine_coming_back_resumes_the_interrupted_run_exactly_once() {
         notices(&st, sid).await,
         ["gpu-x is back. Continuing automatically (attempt 1)"]
     );
+}
+
+#[tokio::test]
+async fn persistent_codex_discovery_timeout_exhausts_its_thread_budget() {
+    let st = state().await;
+    add_node(&st, "gpu-x", "online").await;
+    let (ws, sid) = failed_on(&st, "gpu-x").await;
+    sqlx::query("UPDATE sessions SET status='failed',failure_cause='network',thread_id='thread',created_at='3' WHERE id=?")
+        .bind(sid.to_string()).execute(st.db.pool()).await.unwrap();
+    for time in ["1", "2"] {
+        sqlx::query("INSERT INTO sessions(id,workspace_id,thread_id,runtime_kind,status,failure_cause,created_at)
+                     VALUES(?,?,'thread','codex','failed','network',?)")
+            .bind(SessionId::new().to_string()).bind(ws.to_string()).bind(time).execute(st.db.pool()).await.unwrap();
+    }
+    sqlx::query("INSERT INTO events(session_id,seq,ts,payload) VALUES(?,1,'3',?)")
+        .bind(sid.to_string()).bind(r#"{"type":"finished","status":"failed","message":"workspace routing discovery timed out"}"#)
+        .execute(st.db.pool()).await.unwrap();
+    crate::auto_resume::on_run_finished(st.clone(), sid, "failed").await;
+    let cards: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM inbox WHERE session_id=? AND kind='run_failed' AND body LIKE '%2%'",
+    )
+    .bind(sid.to_string())
+    .fetch_one(st.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(cards, 1);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
 }
 
 #[tokio::test]

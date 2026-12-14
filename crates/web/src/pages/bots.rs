@@ -1030,7 +1030,7 @@ pub fn BotPage() -> impl IntoView {
                                                                 disabled=move || gate.with(|g| g.busy(&i2))
                                                                 on:click=move |_| pick("2", &a2)
                                                             >
-                                                                "总是允许"
+                                                                "授权选项…"
                                                                 <kbd>{approval_key_hint(1)}</kbd>
                                                             </button>
                                                             <button

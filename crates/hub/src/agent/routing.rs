@@ -494,7 +494,7 @@ pub async fn current(st: &Shared, thread: &str, runtime: &str, account: Option<&
     };
     let actual: Option<String> = sqlx::query_scalar::<_, String>(
         "SELECT e.payload FROM events e JOIN sessions s ON s.id = e.session_id
-         WHERE COALESCE(s.thread_id, s.id) = ?1 AND e.payload LIKE '{\"type\":\"session_started\"%'
+         WHERE COALESCE(s.thread_id, s.id) = ?1 AND e.type = 'session_started'
          ORDER BY s.created_at DESC, e.seq DESC LIMIT 1",
     )
     .bind(thread)
@@ -506,7 +506,7 @@ pub async fn current(st: &Shared, thread: &str, runtime: &str, account: Option<&
     .and_then(|v| v["model"].as_str().map(str::to_owned));
     let opening: String = sqlx::query_scalar::<_, String>(
         "SELECT payload FROM events WHERE session_id = ?1
-           AND payload LIKE '{\"type\":\"user_message\"%' ORDER BY seq LIMIT 1",
+           AND type = 'user_message' ORDER BY seq LIMIT 1",
     )
     .bind(thread)
     .fetch_optional(st.db.pool())
@@ -518,7 +518,7 @@ pub async fn current(st: &Shared, thread: &str, runtime: &str, account: Option<&
     .unwrap_or_default();
     let last_reply: String = sqlx::query_scalar::<_, String>(
         "SELECT e.payload FROM events e JOIN sessions s ON s.id = e.session_id
-         WHERE COALESCE(s.thread_id, s.id) = ?1 AND e.payload LIKE '{\"type\":\"assistant_message\"%'
+         WHERE COALESCE(s.thread_id, s.id) = ?1 AND e.type = 'assistant_message'
          ORDER BY s.created_at DESC, e.seq DESC LIMIT 1",
     )
     .bind(thread)

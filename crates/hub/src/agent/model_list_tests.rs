@@ -392,7 +392,10 @@ fn an_endpoint_prefers_the_list_its_ama_cli_reported() {
     };
     let configured = endpoint_answer("local", Some("ep".into()), &e, None);
     assert_eq!(configured["source"], "endpoint");
-    assert_eq!(configured["models"][0]["desc"], "账号默认模型 · 由账号配置提供");
+    assert_eq!(
+        configured["models"][0]["desc"],
+        "账号默认模型 · 由账号配置提供"
+    );
 
     let cli = json!({"observed_at": "2026-11-21T04:00:00Z", "models": [
         {"value": "default", "displayName": "Default (recommended)", "description": "Opus 5.5"},
@@ -405,9 +408,15 @@ fn an_endpoint_prefers_the_list_its_ama_cli_reported() {
     assert_eq!(reported["observed_at"], "2026-11-21T04:00:00Z");
     let rows = reported["models"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0], json!({"id": "default", "label": "Default (recommended)", "desc": "Opus 5.5", "efforts": []}));
+    assert_eq!(
+        rows[0],
+        json!({"id": "default", "label": "Default (recommended)", "desc": "Opus 5.5", "efforts": []})
+    );
     assert_eq!(rows[1]["efforts"], json!(["low", "high"]));
 
     let empty = json!({"models": []});
-    assert_eq!(endpoint_answer("local", None, &e, Some(&empty))["source"], "endpoint");
+    assert_eq!(
+        endpoint_answer("local", None, &e, Some(&empty))["source"],
+        "endpoint"
+    );
 }

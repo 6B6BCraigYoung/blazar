@@ -1,5 +1,8 @@
 mod ama_ssh;
-pub use ama_ssh::{AMA_SSH_PROGRAM, ama_ssh_options, set_ama_ssh_environment};
+pub use ama_ssh::{
+    AMA_SSH_PROGRAM, ama_nodes, ama_route_error, ama_ssh_options, is_ama_node,
+    set_ama_ssh_environment,
+};
 
 pub mod detached;
 
@@ -295,13 +298,14 @@ pub struct LineStream {
 
     pub killer: ProcessKiller,
 
-    guard: tokio::task::JoinHandle<()>,
+    _guard: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for LineStream {
+    /// 和 ByteStream 一样不 abort 守护任务：abort 会把正在跑的 kill_tree 掐断，
+    /// 只剩 kill_on_drop 杀掉最外层进程，自成进程组的孙进程就会一直活着。
     fn drop(&mut self) {
         self.killer.kill();
-        self.guard.abort();
     }
 }
 
@@ -405,7 +409,7 @@ pub trait NodeTransport: Send + Sync {
         env: &BTreeMap<String, String>,
         include_anthropic: bool,
     ) -> Result<NodeHealth> {
-        let targets = if include_anthropic && matches!(self.target(), "ama-0" | "ama-1") {
+        let targets = if include_anthropic && is_ama_node(self.target()) {
             "openai:api.openai.com/v1/models anthropic:api.anthropic.com/v1/models github:github.com"
         } else {
             "openai:api.openai.com/v1/models github:github.com"
@@ -696,7 +700,7 @@ fn pipe_lines(mut child: tokio::process::Child) -> Result<LineStream> {
         stdout: tokio_stream::wrappers::ReceiverStream::new(rx).boxed(),
         stderr_tail,
         killer,
-        guard,
+        _guard: guard,
     })
 }
 
@@ -1424,9 +1428,11 @@ mod tests {
     async fn killing_reaches_grandchildren_in_other_process_groups() {
         let mark = std::env::temp_dir().join("blazar-tree-probe.txt");
         let _ = std::fs::remove_file(&mark);
+        // 循环必须有上限（约 10 秒）：测试被中断或 kill_tree 失效时，
+        // 自成进程组的孙进程不会跟着测试进程一起死，无限循环就会一直留在机器上。
         let script = format!(
-            "(command -v setsid >/dev/null && setsid bash -c 'while :; do echo x >> {m}; sleep 0.2; done' \
-               || bash -c 'set -m; (while :; do echo x >> {m}; sleep 0.2; done) & wait') & \
+            "(command -v setsid >/dev/null && setsid bash -c 'for i in $(seq 1 50); do echo x >> {m}; sleep 0.2; done' \
+               || bash -c 'set -m; (for i in $(seq 1 50); do echo x >> {m}; sleep 0.2; done) & wait') & \
              echo started; wait",
             m = mark.display()
         );

@@ -281,15 +281,27 @@ async fn notebook_vm_negotiation_protects_registrations_and_rejects_unavailable_
     let vm = json!({"image": format!("vm-sha256:{}", "a".repeat(64)), "argv":["/bin/sh","test.sh"], "files":["test.sh"]});
     let linux = json!({"image": format!("sha256:{}", "f".repeat(64)), "argv":["/bin/sh","test.sh"], "files":["test.sh"]});
     for node in ["local", "fixture-remote"] {
-        let (status, ws) = call(
-            &app,
-            "POST",
-            "/api/workspaces",
-            json!({"node":node,"name":node,"path":temp.path()}),
-            peer,
-        )
-        .await;
-        assert!(status.is_success(), "{ws}");
+        // create_workspace checks the folder on its machine; the remote
+        // fixture has no reachable host, so its workspace is recorded directly.
+        let ws = if node == "local" {
+            let (status, ws) = call(
+                &app,
+                "POST",
+                "/api/workspaces",
+                json!({"node":node,"name":node,"path":temp.path()}),
+                peer,
+            )
+            .await;
+            assert!(status.is_success(), "{ws}");
+            ws
+        } else {
+            let id = uuid::Uuid::now_v7().to_string();
+            sqlx::query("INSERT INTO nodes (id, name, transport, created_at) VALUES ('fixture-remote-node', ?1, 'ssh', '0')")
+                .bind(node).execute(st.db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO workspaces (id, node_id, name, path, created_at) VALUES (?1, 'fixture-remote-node', ?2, ?3, '0')")
+                .bind(&id).bind(node).bind(temp.path().display().to_string()).execute(st.db.pool()).await.unwrap();
+            json!({"id": id})
+        };
         let id = ws["id"].as_str().unwrap();
         let legacy = format!("/api/workspaces/{id}/test-task");
         let modern = format!("{legacy}?vm=1&ssh_vm=1");

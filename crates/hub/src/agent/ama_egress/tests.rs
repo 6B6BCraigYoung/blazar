@@ -36,11 +36,15 @@ fn store_token(home: &std::path::Path, account: &str, token: &str) {
         .unwrap();
     drop(stdin);
     let out = child.wait_with_output().unwrap();
-    let head: Value = serde_json::from_slice(
-        out.stdout.split(|&b| b == b'\n').next().unwrap_or_default(),
-    )
-    .unwrap();
-    assert_eq!(head["status"], 200, "{}", String::from_utf8_lossy(&out.stdout));
+    let head: Value =
+        serde_json::from_slice(out.stdout.split(|&b| b == b'\n').next().unwrap_or_default())
+            .unwrap();
+    assert_eq!(
+        head["status"],
+        200,
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }
 
 #[derive(Debug)]
@@ -153,7 +157,10 @@ fn subscription_token_is_swapped_only_on_the_ama() {
     assert_eq!(body, b"{\"ok\":true}");
     assert!(child.wait().unwrap().success());
     let seen = rx.recv().unwrap();
-    assert_eq!(seen.request_line.trim(), "POST /v1/messages?beta=1 HTTP/1.1");
+    assert_eq!(
+        seen.request_line.trim(),
+        "POST /v1/messages?beta=1 HTTP/1.1"
+    );
     let header = |name: &str| {
         seen.headers
             .iter()
@@ -212,7 +219,8 @@ fn request_shape_is_validated_before_any_network() {
         );
         assert_eq!(head["status"], 400, "{method} {path}");
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
             "非法请求不能触达上游：{method} {path}"
         );
         assert!(child.wait().unwrap().success());
@@ -275,16 +283,16 @@ fn credentials_json_supplies_a_fresh_oauth_access_token() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let future = (std::time::SystemTime::now()
-        + std::time::Duration::from_secs(3600))
-    .duration_since(std::time::UNIX_EPOCH)
-    .unwrap()
-    .as_millis();
+    let future = (std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
     let cred = dir.join("credentials.json");
     std::fs::write(
         &cred,
         json!({"claudeAiOauth": {"accessToken": "sk-ant-oat01-from-file",
-            "refreshToken": "unused", "expiresAt": future}}).to_string(),
+            "refreshToken": "unused", "expiresAt": future}})
+        .to_string(),
     )
     .unwrap();
     #[cfg(unix)]
@@ -303,9 +311,12 @@ fn credentials_json_supplies_a_fresh_oauth_access_token() {
     assert_eq!(head["status"], 200);
     assert!(child.wait().unwrap().success());
     let seen = rx.recv().unwrap();
-    assert!(seen.headers.iter().any(|(n, v)| n
-        .eq_ignore_ascii_case("authorization")
-        && v == "Bearer sk-ant-oat01-from-file"));
+    assert!(
+        seen.headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("authorization")
+                && v == "Bearer sk-ant-oat01-from-file")
+    );
 }
 
 #[test]
@@ -317,4 +328,132 @@ fn target_validation_mirrors_the_agent() {
     assert!(!valid_target("/v1/../x"));
     assert!(!valid_target("/with space"));
     assert!(!valid_target(&"/".repeat(9000)));
+}
+
+/// Run the agent with the OAuth refresh endpoint answering `refresh_status`,
+/// for an account whose stored login has expired. Only the refresh is faked:
+/// `http.client.HTTPSConnection` is replaced before the agent starts.
+fn egress_after_refresh(refresh_status: u16) -> Value {
+    let home = home();
+    let dir = home.path().join(".blazar/egress/acct");
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let cred = dir.join("credentials.json");
+    let stored = json!({"claudeAiOauth": {"accessToken": "sk-ant-oat01-expired",
+        "refreshToken": "sk-ant-ort01-fixture", "expiresAt": 1}})
+    .to_string();
+    std::fs::write(&cred, &stored).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let prelude = format!(
+        r#"import http.client
+class _Resp:
+    status = {refresh_status}
+    def read(self, n=-1): return b'{{"error":"fixture"}}'
+class _Conn:
+    def __init__(self, *a, **k): pass
+    def request(self, *a, **k): pass
+    def getresponse(self): return _Resp()
+    def close(self): pass
+http.client.HTTPSConnection = _Conn
+"#
+    );
+    let mut child = Command::new("python3")
+        .args(["-I", "-S", "-c", &format!("{prelude}{AGENT}")])
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"{\"op\":\"egress\",\"account\":\"acct\"}\n")
+        .and_then(|()| {
+            stdin.write_all(
+                b"{\"method\":\"GET\",\"path\":\"/v1/models\",\"headers\":[],\"body\":0}\n",
+            )
+        })
+        .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let mut lines = out.stdout.splitn(2, |&b| b == b'\n');
+    let head: Value = serde_json::from_slice(lines.next().unwrap()).unwrap();
+    assert_eq!(head["headers"], json!([]), "这是 agent 自己的回答");
+    assert_eq!(
+        std::fs::read_to_string(&cred).unwrap(),
+        stored,
+        "刷新失败时不动保存的凭据"
+    );
+    head
+}
+
+#[test]
+fn a_rate_limited_refresh_is_not_reported_as_signed_out() {
+    assert_eq!(egress_after_refresh(429)["status"], 429);
+    assert_eq!(egress_after_refresh(503)["status"], 502);
+    assert_eq!(
+        egress_after_refresh(400)["status"],
+        401,
+        "真被拒绝时仍然是登录失效"
+    );
+}
+
+/// An account bound to an AMA that is not an enabled roster entry (never
+/// listed, disabled or removed) is refused before any connection is made;
+/// nothing falls back to another AMA, another account or a direct route.
+#[tokio::test]
+async fn an_off_roster_ama_fails_closed_and_is_not_a_bad_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = crate::AppState::with_services(
+        blazar_db::Db::open_in_memory().await.unwrap(),
+        "local".into(),
+        None,
+        crate::mesh::MeshCtx::new(None, tmp.path().join("mesh")),
+        crate::services::Services::Isolated,
+    );
+    let db = st.db.pool();
+    let key = [7u8; 32];
+    // The test roster (.cargo/config.toml) is ama-0, ama-1, ama-2.
+    for node in ["ama-9", "ama-3"] {
+        assert!(!crate::link::is_ama(node));
+        let id = format!("sub-{node}");
+        sqlx::query(
+            "INSERT INTO accounts(id,provider,display_name,auth_mode,status,egress_node,
+                native_config_dir,native_login_email,config_dir,created_at)
+             VALUES(?,'claude','fixture','token','unknown',?,?,'fixture@example.test',?,'0')",
+        )
+        .bind(&id)
+        .bind(node)
+        .bind(format!("/fixture/{node}"))
+        .bind(tmp.path().to_str().unwrap())
+        .execute(db)
+        .await
+        .unwrap();
+        let presented = crate::proxy::secret_for(&key, &id);
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", format!("Bearer {presented}"))
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let res = forward(&st, &key, req).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], EGRESS_UNAVAILABLE);
+        assert!(body["error"]["message"].as_str().unwrap().contains(node));
+        // A checker reading this answer reports the egress, never 「密钥无效」.
+        let reach = crate::agent::accounts::endpoint::judge(503, &body);
+        assert_ne!(reach.status, "logged_out");
+        assert!(reach.error.unwrap().contains("出口 AMA"));
+    }
 }

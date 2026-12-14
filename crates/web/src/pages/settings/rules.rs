@@ -140,7 +140,9 @@ pub(super) fn RuleSettings() -> impl IntoView {
                 }}
             </PrefList>
             <PrefAdvanced title="规则怎样匹配">
-                <p>"默认没有规则；含 shell 控制符的命令不会自动批准。"</p>
+                <p>
+                    "复合 SSH 命令按完整文本匹配，包括管道、换行和 heredoc 内容。可限定工作区，也可用 agent:工具名限定执行器，例如 devin:Bash 或 codex:mcp__blazar-fleet__report。在工具名前加 ! 可指定需要人工批准的例外，优先于放行规则。"
+                </p>
                 <p>
                     "工具名可以写 Read、Edit、Bash，也可以写接入的 MCP 工具名，末尾加 * 匹配同一服务的全部工具；路径或命令前缀留空时匹配这个工具的全部调用。"
                 </p>
@@ -234,8 +236,8 @@ fn RuleSheet(on_close: Callback<()>, on_saved: Callback<()>) -> impl IntoView {
                 />
             </label>
             <label class="field">
-                "路径或命令前缀"
-                <input
+                "路径或命令前缀（复合命令请先输入 =，再粘贴整条命令）"
+                <textarea
                     placeholder="可空"
                     autocomplete="off"
                     spellcheck="false"

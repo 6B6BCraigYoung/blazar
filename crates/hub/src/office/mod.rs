@@ -62,6 +62,7 @@ pub async fn prefs(st: &Shared) -> Value {
             "ai_draft": saved["git"]["ai_draft"].as_bool().unwrap_or(true),
         },
         "inbox": {
+            "approval_reminder_minutes": saved["inbox"]["approval_reminder_minutes"].as_u64().unwrap_or(10),
             "muted": saved["inbox"]["muted"].as_array().cloned().unwrap_or_default(),
         },
         "fleet": {
@@ -119,6 +120,12 @@ pub async fn put_prefs(State(st): State<Shared>, Json(b): Json<Value>) -> Respon
     }
     if let Some(v) = b["fleet"]["enabled"].as_bool() {
         cur["fleet"]["enabled"] = json!(v);
+    }
+    if let Some(v) = b["inbox"].get("approval_reminder_minutes") {
+        let Some(n) = v.as_u64().filter(|n| (1..=10080).contains(n)) else {
+            return fail(StatusCode::BAD_REQUEST, "审批提醒时间须为 1 到 10080 分钟");
+        };
+        cur["inbox"]["approval_reminder_minutes"] = json!(n);
     }
     if let Some(m) = b["inbox"]["muted"].as_array() {
         let kinds: Vec<&str> = m
@@ -826,6 +833,7 @@ pub async fn mcp_spec(st: &Shared) -> Option<blazar_runtime::McpServerSpec> {
     }
     Some(blazar_runtime::McpServerSpec {
         name: "blazar-office".into(),
+        own: true,
         command: std::env::current_exe().ok()?.display().to_string(),
         args: vec![
             MCP_SUBCOMMAND.into(),

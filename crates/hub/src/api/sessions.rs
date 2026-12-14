@@ -282,7 +282,8 @@ async fn beside(
     }
     if job_thread.is_none() {
         for (sid, _) in &running {
-            if !crate::run::release_idle_input(st, *sid, test_review_only).await && test_review_only {
+            if !crate::run::release_idle_input(st, *sid, test_review_only).await && test_review_only
+            {
                 return None;
             }
         }
@@ -351,7 +352,11 @@ async fn prompt_inner(
     }
     let (node, path) = locate(&st, &id).await?;
     let workspace_id = WorkspaceId(id.parse()?);
-    let mut named_thread = req.resume_session.as_ref().filter(|t| req.resume && !t.is_empty()).cloned();
+    let mut named_thread = req
+        .resume_session
+        .as_ref()
+        .filter(|t| req.resume && !t.is_empty())
+        .cloned();
     let (shelved, thread_exists): (Option<String>, bool) = sqlx::query_as(
         "SELECT archived_at, (?2 IS NULL OR EXISTS (
            SELECT 1 FROM sessions WHERE workspace_id=?1 AND COALESCE(thread_id,id)=?2))
@@ -362,7 +367,9 @@ async fn prompt_inner(
     .fetch_one(st.db.pool())
     .await?;
     if !thread_exists {
-        return Err(ApiError::bad_request("在当前工作区找不到指定的会话，请重新选择"));
+        return Err(ApiError::bad_request(
+            "在当前工作区找不到指定的会话，请重新选择",
+        ));
     }
     if shelved.is_some() {
         if req.automatic_source_session.is_some() || req.required_location_grant.is_some() {
@@ -423,9 +430,17 @@ async fn prompt_inner(
     } else {
         None
     };
+    if req.interject && req.end_background_tasks {
+        return Err(ApiError::bad_request(
+            "Choose interject for a live turn or end_background_tasks to resume after it closes",
+        ));
+    }
     if req.end_background_tasks {
         for (sid, _) in crate::run::sessions_in(&st, workspace_id).await {
-            if matches!(crate::run::gate(&st, sid).await, crate::run::Gate::Closed { .. }) {
+            if matches!(
+                crate::run::gate(&st, sid).await,
+                crate::run::Gate::Closed { .. }
+            ) {
                 crate::run::end_background(&st, sid)
                     .await
                     .map_err(ApiError::bad_request)?;
@@ -480,6 +495,27 @@ async fn prompt_inner(
                 .as_ref()
                 .map(|p| p.runtime.as_str())
                 .or(req.agent.as_deref());
+            if wanted == Some("devin")
+                && let Some(model) = req.model.as_deref().filter(|s| !s.is_empty())
+            {
+                let listing = crate::agent::devin_models::models(&st, &run_node, false).await;
+                crate::agent::devin_models::validate(&listing, model)
+                    .map_err(ApiError::bad_request)?;
+                let current: Option<String> = sqlx::query_scalar(
+                    "SELECT json_extract(payload,'$.model') FROM events WHERE session_id=?
+                     AND type='session_started' ORDER BY seq DESC LIMIT 1",
+                )
+                .bind(head_id.map(|sid| sid.to_string()))
+                .fetch_optional(st.db.pool())
+                .await?
+                .flatten();
+                if current.as_deref() != Some(model) {
+                    return Ok(Json(serde_json::json!({
+                        "admitted": false, "requested_model": model, "current_model": current,
+                        "reason": "The running Devin session has a different or unconfirmed model",
+                    })));
+                }
+            }
             let account = req.requested_account(profile.as_ref());
             let joined = if let Some(head_id) = head_id.filter(|_| req.resume) {
                 crate::run::send_to_idle_target(
@@ -561,7 +597,10 @@ async fn prompt_inner(
             };
             let beside = if assistant && req.retry_thread.is_none() && other_conversation {
                 beside(&st, workspace_id, false, None).await
-            } else if !req.interject && req.retry_thread.is_none() && (other_conversation || steer_target.is_none()) {
+            } else if !req.interject
+                && req.retry_thread.is_none()
+                && (other_conversation || steer_target.is_none())
+            {
                 // A completed turn held solely for notebook test review must not block
                 // a new chat or an explicit account switch in the same workspace.
                 beside(&st, workspace_id, true, None).await
@@ -571,8 +610,15 @@ async fn prompt_inner(
             match beside {
                 Some(guard) => guard,
                 None => {
-                    let mut v = refused(&st, workspace_id, running_session.map(|(sid, _)| sid), reason).await;
-                    v["running_session_id"] = serde_json::json!(running_session.map(|(sid, _)| sid.to_string()));
+                    let mut v = refused(
+                        &st,
+                        workspace_id,
+                        running_session.map(|(sid, _)| sid),
+                        reason,
+                    )
+                    .await;
+                    v["running_session_id"] =
+                        serde_json::json!(running_session.map(|(sid, _)| sid.to_string()));
                     v["running_interactive"] = serde_json::json!(steer_target.is_some());
                     return Ok(Json(v));
                 }
@@ -580,6 +626,23 @@ async fn prompt_inner(
         }
     };
 
+    if req.interject {
+        return Ok(Json(
+            serde_json::json!({"admitted": false, "reason": "No matching live session to interject into"}),
+        ));
+    }
+    // A new process is about to start in the workspace folder: if it is gone,
+    // say so (with ways out) instead of letting run.sh exit 96.
+    if node == "local" && !std::path::Path::new(&path).is_dir() {
+        let options = super::workspaces::missing_options(&st, &id).await;
+        return Err(super::WorkspaceMissing {
+            workspace: id.clone(),
+            node,
+            path,
+            options,
+        }
+        .into());
+    }
     let now = Utc::now().to_rfc3339();
 
     let profile = match req.profile.as_deref().filter(|p| !p.is_empty()) {
@@ -641,7 +704,7 @@ async fn prompt_inner(
                     sessions.rowid AS turn_order,COALESCE(thread_id,id) AS thread,
                     (rewound_at IS NULL AND provider_session_id IS NOT NULL AND EXISTS (
                         SELECT 1 FROM events e WHERE e.session_id=sessions.id
-                        AND e.payload LIKE '{\"type\":\"session_started\"%')) AS started,
+                        AND e.type = 'session_started')) AS started,
                     (runtime_kind IN ('claude','claude_cli') AND (
                         claude_execution_node IS NOT NULL OR claude_credential_tag IS NOT NULL OR
                         NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id=sessions.account_id) OR
@@ -745,7 +808,8 @@ async fn prompt_inner(
             run_node = node.clone();
         }
         let leaving_subscription = prior.as_ref().is_some_and(|p| p.subscription);
-        if runtime == crate::routing::AUTO && (account.provider == "claude" || leaving_subscription) {
+        if runtime == crate::routing::AUTO && (account.provider == "claude" || leaving_subscription)
+        {
             // A named destination can receive the handover directly. A model
             // judge isn't part of the old subscription or that chosen account.
             if !account.usable() {
@@ -888,6 +952,12 @@ async fn prompt_inner(
     )
     .await;
     let want_model = chosen.model.clone().filter(|m| !m.trim().is_empty());
+    if agent_id == "devin"
+        && let Some(model) = want_model.as_deref()
+    {
+        let listing = crate::agent::devin_models::models(&st, &run_node, false).await;
+        crate::agent::devin_models::validate(&listing, model).map_err(ApiError::bad_request)?;
+    }
     let account = crate::accounts::resolve(
         &st,
         agent_id,
@@ -911,6 +981,15 @@ async fn prompt_inner(
     {
         local_brain = false;
         run_node = node.clone();
+        // The key goes to the workspace and the traffic to the peer hub; ask
+        // the peer which AMA it leaves through before starting (fail closed).
+        if let Some(c) = account.as_ref()
+            && let Some(full) = crate::accounts::get(&st, &c.id).await
+        {
+            crate::accounts::verify_direct_egress(&st, &full)
+                .await
+                .map_err(ApiError::bad_request)?;
+        }
     }
     let native = account.as_ref().and_then(|a| a.native.as_ref());
     if matches!(agent_id, "claude" | "claude_cli")
@@ -1049,7 +1128,8 @@ async fn prompt_inner(
             .unwrap_or_else(|| session_id.to_string()),
     };
     if thread_id != session_id.to_string()
-        && let Err(why) = crate::leftover::clear(&st, &id, &thread_id, req.job_target_session.is_none()).await
+        && let Err(why) =
+            crate::leftover::clear(&st, &id, &thread_id, req.job_target_session.is_none()).await
     {
         return Ok(Json(serde_json::json!({
             "admitted": false,
@@ -1090,10 +1170,14 @@ async fn prompt_inner(
     .await?;
     if inserted.rows_affected() != 1 {
         if req.job_target_session.is_some() {
-            return Err(ApiError::bad_request("后台任务的原会话、账号或工作区已变化"));
+            return Err(ApiError::bad_request(
+                "后台任务的原会话、账号或工作区已变化",
+            ));
         }
         if named_thread.is_some() {
-            return Err(ApiError::bad_request("原会话或工作区的位置已变化，请重新选择"));
+            return Err(ApiError::bad_request(
+                "原会话或工作区的位置已变化，请重新选择",
+            ));
         }
         return Err(ApiError::bad_request("工作区位置已变化，请重新开始会话"));
     }
@@ -1153,7 +1237,13 @@ async fn prompt_inner(
 
         spec.disallowed_tools = req.disallowed_tools;
         spec.allowed_tools = req.allowed_tools;
-        spec.permission_mode = req.permission_mode;
+        // Callers may hand over another agent's spelling (a Codex dispatcher
+        // passes on `workspaceWrite`). Claude only takes its own modes, on the
+        // CLI and on an AMA alike; Codex's are mapped when it is launched.
+        spec.permission_mode = req.permission_mode.and_then(|mode| match agent_id {
+            "claude" => blazar_runtime::permission::claude_mode(&mode).map(str::to_owned),
+            _ => Some(mode),
+        });
 
         spec.model = chosen
             .model
@@ -1372,6 +1462,12 @@ async fn prompt_inner(
         {
             spec.model = None;
         }
+        if matches!(agent_id, "claude" | "claude_cli") {
+            // Claude leaves only through its AMA-backed base URL: no proxy,
+            // key or OAuth token in its environment, inherited or injected.
+            crate::proxy::guard_claude_env(&mut spec.env, &spec.env_files, &mut spec.env_unset)
+                .map_err(ApiError::bad_request)?;
+        }
         let transport = crate::run::detached_transport(&st, &run_node, false, &transport_for);
         let mut runtime = CliRuntime::by_id(transport.clone(), agent_id)
             .ok_or_else(|| ApiError(anyhow::anyhow!("Unknown agent: {agent_id}")))?;
@@ -1479,7 +1575,7 @@ async fn prompt_inner(
                     acp,
                     first: (app_server || acp).then(|| (first_text.clone(), first_images.clone())),
                     open: acp.then(|| blazar_runtime::acp::open_session(&spec, resume_id.as_deref())),
-                    mode: spec.permission_mode.clone().filter(|_| acp),
+                    mode: spec.permission_mode.clone().filter(|_| acp || app_server),
                     model: spec.model.clone().filter(|_| acp),
                     ..crate::run::AppTurn::default()
                 },
@@ -1516,7 +1612,7 @@ async fn prompt_inner(
         crate::run::register(ctx, 0, Some(started_tx)).await;
         attempted = None;
 
-        let activity = if req.wait_secs > 0 {
+        let mut activity = if req.wait_secs > 0 {
             match tokio::time::timeout(std::time::Duration::from_secs(req.wait_secs), started_rx).await
             {
                 Ok(Ok(Ok(()))) => serde_json::json!({ "started": true }),
@@ -1538,6 +1634,14 @@ async fn prompt_inner(
             serde_json::json!({ "started": null })
         };
 
+        if acp && let Some(model) = spec.model.as_deref() {
+            activity["requested_model"] = serde_json::json!(model);
+            activity["model_selection"] = serde_json::json!(match activity["started"].as_bool() {
+                Some(true) => "confirmed",
+                _ if activity["failed"] == true => "failed",
+                _ => "pending",
+            });
+        }
         Ok(Json(serde_json::json!({
             "session_id": session_id.to_string(),
             "thread_id": thread_id,

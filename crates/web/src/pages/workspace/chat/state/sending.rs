@@ -565,7 +565,11 @@ impl Chat {
                     self.drop_pending(pid);
                     let why = crate::components::toast::Failure::shown(&e, true).0;
                     self.deliveries.update(|d| d.fail(pid, why));
-                    toast_error_en("Send failed, message kept", &e);
+                    if let Some(body) = e.body.as_ref().filter(|b| b["code"] == "workspace_missing") {
+                        crate::workspace_missing::offer(&ws, body).await;
+                    } else {
+                        toast_error_en("Send failed, message kept", &e);
+                    }
                 }
             }
             gloo_timers::future::TimeoutFuture::new(60_000).await;

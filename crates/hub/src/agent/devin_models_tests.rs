@@ -16,6 +16,13 @@ fn options() -> Value {
 fn the_menu_lists_only_the_models_this_account_can_use() {
     let list = parse_options(&options()).unwrap();
     assert_eq!(list.current.as_deref(), Some("swe-2-flash-medium"));
+    let listing = reply(&list, false, None);
+    assert!(validate(&listing, "swe-1-6-slow").is_ok());
+    assert!(
+        validate(&listing, "claude-fable-5-2-high")
+            .unwrap_err()
+            .contains("swe-2-flash-medium, swe-1-6-slow")
+    );
     let menu = rows(&list);
     let ids: Vec<&str> = menu.iter().filter_map(|r| r["id"].as_str()).collect();
     assert_eq!(ids, ["", "swe-2-flash-medium", "swe-1-6-slow"]);

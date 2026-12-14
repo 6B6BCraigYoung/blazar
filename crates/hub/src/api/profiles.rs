@@ -40,7 +40,7 @@ pub async fn probe_node(
     Path(name): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let env: std::collections::BTreeMap<String, String> =
-        if matches!(name.as_str(), "local" | "ama-0" | "ama-1") {
+        if name == "local" || crate::link::is_ama(&name) {
             Default::default()
         } else {
             crate::proxy::node_net_env(&st, &name)

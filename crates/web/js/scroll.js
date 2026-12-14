@@ -1,4 +1,5 @@
 const offset = (el, n) => n.getBoundingClientRect().top - el.getBoundingClientRect().top;
+const pauseFollowing = new WeakMap();
 
 export function keepScroll(el) {
   let width = el.clientWidth;
@@ -7,8 +8,11 @@ export function keepScroll(el) {
   let bottom = true;
   let anchor = null;
   let queued = false;
+  pauseFollowing.set(el, () => {
+    bottom = false;
+    anchor = null;
+  });
   const sticky = n => getComputedStyle(n).position === 'sticky';
-  const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   const firstVisible = (nodes, top) => {
     for (const n of nodes) {
       const r = n.getBoundingClientRect();
@@ -33,8 +37,11 @@ export function keepScroll(el) {
       last = top;
       return;
     }
-    if (top + 1 < last) bottom = false;
-    else if (atBottom()) bottom = true;
+    // A trimmed page can decrease scrollTop without the reader scrolling up.
+    const gap = el.scrollHeight - top - el.clientHeight;
+    if (gap <= 1) bottom = true;
+    else if (top + 1 < last) bottom = false;
+    else if (gap < 80) bottom = true;
     last = top;
     if (queued) return;
     queued = true;
@@ -51,8 +58,13 @@ export function keepScroll(el) {
 }
 
 export function holdTail(el) {
-  const flow = el.querySelector(':scope > .cc-flow') ?? el;
+  bottoms.get(el)?.();
+  pauseFollowing.get(el)?.();
+  // A page of collapsed reads can be shorter than the viewport. Preserving
+  // that tail would scroll to the bottom and immediately discard the new page.
   const tail = el.scrollHeight - el.scrollTop;
+  if (tail - el.clientHeight < 80) return;
+  const flow = el.querySelector(':scope > .cc-flow') ?? el;
   let expected = el.scrollTop;
   const watch = new ResizeObserver(() => {
     if (Math.abs(el.scrollTop - expected) > 4) return watch.disconnect();

@@ -38,17 +38,7 @@ const MAIN_ALIASES: [&str; 3] = ["FABLE", "OPUS", "SONNET"];
 /// the CLI opened no connection to Anthropic outside the base URL, and Auto
 /// mode decided exactly as without it; its safety check runs on the server,
 /// behind the base URL. The individual switches stay for older CLIs.
-pub const QUIET_ENV: [&str; 9] = [
-    blazar_runtime::cli_runtime::NONESSENTIAL_OFF,
-    "DISABLE_AUTOUPDATER",
-    "DISABLE_UPDATES",
-    "DISABLE_TELEMETRY",
-    "DISABLE_ERROR_REPORTING",
-    "DISABLE_BUG_COMMAND",
-    "DISABLE_FEEDBACK_COMMAND",
-    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
-    "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
-];
+pub use blazar_runtime::cli_runtime::QUIET_ENV;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
@@ -315,13 +305,14 @@ pub fn model_for(e: &Endpoint, requested: Option<&str>) -> String {
         .unwrap_or(asked)
         .trim()
         .to_ascii_lowercase();
-    if matches!(family.as_str(), "opus" | "sonnet" | "haiku" | "fable" | "mythos")
-        && let Some(m) = e.models.iter().find(|x| {
-            x.to_ascii_lowercase()
-                .split(['-', '.', '_'])
-                .any(|part| part == family)
-        })
-    {
+    if matches!(
+        family.as_str(),
+        "opus" | "sonnet" | "haiku" | "fable" | "mythos"
+    ) && let Some(m) = e.models.iter().find(|x| {
+        x.to_ascii_lowercase()
+            .split(['-', '.', '_'])
+            .any(|part| part == family)
+    }) {
         return m.clone();
     }
     e.default_model.clone()
@@ -421,6 +412,9 @@ pub struct Reach {
     pub status: String,
     pub models: Vec<String>,
     pub error: Option<String>,
+    /// HTTP status the interface answered with, when it answered.
+    #[serde(skip)]
+    pub code: Option<u16>,
 }
 
 impl Reach {
@@ -429,6 +423,7 @@ impl Reach {
             status: "unknown".into(),
             models: Vec::new(),
             error: Some(why.into()),
+            code: None,
         }
     }
 }
@@ -448,24 +443,50 @@ pub fn parse_models(body: &Value) -> Vec<String> {
 }
 
 #[must_use]
+fn loopback_base(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        matches!(
+            u.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        )
+    })
+}
+
 pub fn judge(code: u16, body: &Value) -> Reach {
-    match code {
+    if body["error"]["type"] == crate::agent::ama_egress::EGRESS_UNAVAILABLE {
+        let mut r = Reach::unknown(format!(
+            "出口 AMA 不在启用名单里，请求已拒绝（没有改走其他出口）：{}",
+            body["error"]["message"].as_str().unwrap_or_default()
+        ));
+        r.code = Some(code);
+        return r;
+    }
+    let mut r = match code {
         200..=299 => Reach {
             status: "ok".into(),
             models: parse_models(body),
-            error: None,
+            ..Reach::default()
         },
         401 | 403 => Reach {
             status: "logged_out".into(),
-            models: Vec::new(),
             error: Some(format!("密钥无效（接口返回 {code}）")),
+            ..Reach::default()
+        },
+        // A rate limit is only answered once the key has been accepted, so it
+        // says the key is fine; it must never read as 「密钥无效」.
+        429 => Reach {
+            status: "ok".into(),
+            error: Some("接口正在限流（429），密钥本身有效".into()),
+            ..Reach::default()
         },
         404 | 405 => Reach {
             status: "ok".into(),
             ..Reach::default()
         },
         _ => Reach::unknown(format!("接口返回 {code}")),
-    }
+    };
+    r.code = Some(code);
+    r
 }
 
 async fn reach_with(base_url: &str, preset: Option<&Preset>, key: &str) -> Reach {
@@ -478,7 +499,14 @@ async fn reach_with(base_url: &str, preset: Option<&Preset>, key: &str) -> Reach
     if points_at_anthropic(&url) {
         return Reach::unknown(ANTHROPIC_DIRECT);
     }
-    let client = match crate::remote_cli::http() {
+    // A loopback base URL is the tunnel to an AMA: it must never be handed to
+    // a system or environment proxy on the way.
+    let client = if loopback_base(&url) {
+        crate::proxy::claude_upstream_client()
+    } else {
+        crate::remote_cli::http()
+    };
+    let client = match client {
         Ok(c) => c,
         Err(e) => return Reach::unknown(e),
     };
@@ -526,12 +554,12 @@ pub(super) async fn probe(a: &Account) -> Reach {
             Ok(_) => Reach {
                 status: "ok".into(),
                 models: e.models.clone(),
-                error: None,
+                ..Reach::default()
             },
             Err(_) => Reach {
                 status: "logged_out".into(),
-                models: Vec::new(),
                 error: Some("没找到保存的密钥".into()),
+                ..Reach::default()
             },
         };
     }
@@ -539,8 +567,8 @@ pub(super) async fn probe(a: &Account) -> Reach {
         Ok(key) => reach(e, &key).await,
         Err(_) => Reach {
             status: "logged_out".into(),
-            models: Vec::new(),
             error: Some("没找到保存的密钥".into()),
+            ..Reach::default()
         },
     }
 }

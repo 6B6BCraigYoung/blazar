@@ -7,11 +7,11 @@ use crate::components::rows::{MenuAt, RowAction, RowMenu};
 use crate::components::status::{InlineError, LoadingState, Status, Tone};
 use crate::components::toast::{toast, toast_error};
 use crate::failure::{self, Failure};
+use crate::inbox_sort::{self, Entry, Shelf};
 use crate::pages::workspaces::retry_workspace;
 use crate::{api, app_state::use_app, fmt, storage};
 use blazar_core_types::api::{Ask, DEFAULT_ASK_OPTIONS};
 use blazar_core_types::failure::FailureCause;
-use crate::inbox_sort::{self, Entry, Shelf};
 use blazar_core_types::inbox::{Bucket, waiting_for};
 use leptos::ev;
 use leptos::html;
@@ -459,7 +459,6 @@ struct Ctx {
     gate: RwSignal<ActionGate>,
     mark: Callback<(String, Vec<String>)>,
     rev: RwSignal<u32>,
-    appr_rev: RwSignal<u32>,
     /// The request (an item's `ref_id`) just decided here; the selection moves on from it to
     /// the next card that still needs you.
     decided: RwSignal<Option<String>>,
@@ -482,7 +481,6 @@ impl Ctx {
 }
 
 fn decided(ctx: Ctx, id: String) {
-    let _ = ctx.appr_rev.try_update(|n| *n += 1);
     let _ = ctx.decided.try_set(Some(id));
     refresh(ctx.rev);
 }
@@ -812,7 +810,6 @@ pub fn InboxCards(
         gate: RwSignal::new(ActionGate::default()),
         mark,
         rev,
-        appr_rev: RwSignal::new(0),
         decided: RwSignal::new(None),
         compact,
         open: RwSignal::new(None),
@@ -838,10 +835,14 @@ pub fn InboxCards(
             ctx.open.set(first);
         });
     }
+    let approval_ids = Memo::new(move |_| {
+        items.with(|list| inbox_sort::approval_ids(list.iter().map(Item::entry)))
+    });
     let approvals = LocalResource::new(move || {
-        ctx.appr_rev.track();
-        app.state.track();
-        let need = items.with(|it| it.iter().any(Item::open_request));
+        // work_revision("inbox") covers inbox changes and reconnects. An
+        // unrelated workspace snapshot should not refetch every approval.
+        rev.track();
+        let need = approval_ids.with(|ids| !ids.is_empty());
         async move {
             if !need {
                 return Vec::<Value>::new();
@@ -855,10 +856,10 @@ pub fn InboxCards(
         if !it.open_request() || it.asking() {
             return None;
         }
-        let id = it.ref_id.clone();
-        approvals.get().and_then(|l| {
-            l.iter()
-                .find(|a| a["id"].as_str() == Some(id.as_str()))
+        approvals.with(|list| {
+            list.as_ref()?
+                .iter()
+                .find(|a| a["id"].as_str() == Some(it.ref_id.as_str()))
                 .cloned()
         })
     };
@@ -1222,11 +1223,19 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
     };
     let denied = denial.then(|| denied_panel(ctx, &it));
     let asking = it.asking().then(|| ask_panel(ctx, &it));
-    let wait = it.needs_you().then(|| it.waiting.clone()).flatten().map(|w| {
-        let place = it.place.split('（').next().unwrap_or_default();
-        let at = if place.is_empty() { "这里".to_owned() } else { format!("「{place}」") };
-        view! { <span class="inbox-wait">{format!("{at}在等你：{w}")}</span> }
-    });
+    let wait = it
+        .needs_you()
+        .then(|| it.waiting.clone())
+        .flatten()
+        .map(|w| {
+            let place = it.place.split('（').next().unwrap_or_default();
+            let at = if place.is_empty() {
+                "这里".to_owned()
+            } else {
+                format!("「{place}」")
+            };
+            view! { <span class="inbox-wait">{format!("{at}在等你：{w}")}</span> }
+        });
     let place = it.place.clone();
     let meta = move |label: &str, created: &str| {
         let place = (!place.is_empty()).then(|| format!("{place} · "));
@@ -1293,7 +1302,7 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
                             )
                         }
                     >
-                        "总是允许"
+                        "授权选项…"
                         <kbd>{approval_key_hint(1)}</kbd>
                     </button>
                     <button
@@ -1490,7 +1499,7 @@ fn inbox_menu(ctx: Ctx, item: Item, pending: Option<Value>) -> Vec<Vec<RowAction
                 vec![
                     RowAction::new("允许", move || pick_approval(ctx, "1", &a1, w1.clone()))
                         .hint(approval_key_hint(0)),
-                    RowAction::new("总是允许", move || {
+                    RowAction::new("授权选项…", move || {
                         pick_approval(ctx, "2", &a2, w2.clone())
                     })
                     .hint(approval_key_hint(1)),

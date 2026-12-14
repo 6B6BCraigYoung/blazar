@@ -13,8 +13,7 @@ use crate::state::ServerEvent;
 
 pub(crate) async fn last_message(st: &AppState, sid: &str) -> String {
     let Some((seq, payload)) = sqlx::query_as::<_, (i64, String)>(
-        "SELECT seq, payload FROM events WHERE session_id = ?1 AND parent_tool_id IS NULL AND (
-           payload LIKE '{\"type\":\"finished\"%' OR payload LIKE '{\"type\":\"error\"%')
+        "SELECT seq, payload FROM events WHERE session_id = ?1 AND parent_tool_id IS NULL AND type IN ('finished', 'error')
          ORDER BY seq DESC LIMIT 1",
     )
     .bind(sid)
@@ -40,9 +39,9 @@ pub(crate) async fn last_message(st: &AppState, sid: &str) -> String {
     // a refusal. Only consult errors in this turn, excluding subagent events.
     let mut errors = sqlx::query_scalar::<_, String>(
         "SELECT payload FROM events WHERE session_id=?1 AND parent_tool_id IS NULL AND seq<?2
-           AND payload LIKE '{\"type\":\"error\"%'
+           AND type = 'error'
            AND seq > COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1 AND parent_tool_id IS NULL
-               AND seq<?2 AND (payload LIKE '{\"type\":\"user_message\"%' OR payload LIKE '{\"type\":\"finished\"%')), 0)
+               AND seq<?2 AND type IN ('user_message', 'finished')), 0)
            ORDER BY seq DESC"
     ).bind(sid).bind(seq).fetch(st.db.pool());
     use futures::TryStreamExt;
@@ -165,6 +164,60 @@ pub async fn of_workspace(st: &AppState, ws: &str, node_online: bool) -> Option<
             })
             .flatten(),
     })
+}
+
+/// A run in this workspace finished well, so the failures before it are no
+/// longer something the user has to act on: mark them handled, and settle
+/// their 「没跑成」 cards with a note saying which session recovered.
+/// (Typical case: the folder was missing, exit 96, then it was created and
+/// the message sent again.)
+pub async fn recovered_by(st: &AppState, ws: &str, sid: &str) -> sqlx::Result<u64> {
+    let now = Utc::now().to_rfc3339();
+    let earlier: Vec<String> = sqlx::query_scalar(
+        "SELECT f.id FROM sessions f JOIN sessions ok ON ok.id = ?2
+         WHERE f.workspace_id = ?1 AND f.status = 'failed' AND f.handled_at IS NULL
+           AND f.id != ok.id AND f.created_at <= ok.created_at",
+    )
+    .bind(ws)
+    .bind(sid)
+    .fetch_all(st.db.pool())
+    .await?;
+    let note = format!("已由后续会话 {sid} 恢复");
+    let mut n = 0;
+    for failed in earlier {
+        let claimed =
+            sqlx::query("UPDATE sessions SET handled_at = ?2 WHERE id = ?1 AND handled_at IS NULL")
+                .bind(&failed)
+                .bind(&now)
+                .execute(st.db.pool())
+                .await?
+                .rows_affected();
+        if claimed == 0 {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE inbox SET resolved_at = COALESCE(resolved_at, ?2), read_at = COALESCE(read_at, ?2),
+                    body = CASE WHEN body = '' THEN ?3 ELSE body || char(10) || ?3 END
+             WHERE kind = 'run_failed' AND session_id = ?1",
+        )
+        .bind(&failed)
+        .bind(&now)
+        .bind(&note)
+        .execute(st.db.pool())
+        .await?;
+        n += 1;
+    }
+    if n > 0 {
+        let _ = sqlx::query(
+            "UPDATE workspaces SET activity = 'idle' WHERE id = ?1 AND activity = 'errored'",
+        )
+        .bind(ws)
+        .execute(st.db.pool())
+        .await;
+        st.emit(ServerEvent::WorkspacesChanged);
+        st.emit(ServerEvent::InboxChanged);
+    }
+    Ok(n)
 }
 
 pub async fn handle(st: &AppState, ws: &str, session: Option<&str>) -> ApiResult<Vec<String>> {
@@ -315,6 +368,57 @@ mod tests {
         st.db.append_event(sid, ws, &entry).await.unwrap();
     }
 
+    /// exit 96, folder created, message sent again and the run finished: the
+    /// first 「没跑成」 card is settled with a note, not left in 「需要你处理」.
+    #[tokio::test]
+    async fn a_later_good_run_settles_earlier_failures_in_the_workspace() {
+        let (st, ws, failed) = fixture("online").await;
+        sqlx::query("INSERT INTO inbox (id, kind, title, body, workspace_id, session_id, created_at) VALUES ('i1', 'run_failed', '没跑成', 'exit code 96', ?1, ?2, '1')")
+            .bind(ws.to_string()).bind(failed.to_string()).execute(st.db.pool()).await.unwrap();
+        let ok = SessionId::new();
+        sqlx::query("INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at) VALUES (?1, ?2, 'claude', 'done', '2')")
+            .bind(ok.to_string()).bind(ws.to_string()).execute(st.db.pool()).await.unwrap();
+        // A failure that started after the good run is not touched.
+        let later = SessionId::new();
+        sqlx::query("INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at) VALUES (?1, ?2, 'claude', 'failed', '3')")
+            .bind(later.to_string()).bind(ws.to_string()).execute(st.db.pool()).await.unwrap();
+        assert_eq!(
+            recovered_by(&st, &ws.to_string(), &ok.to_string())
+                .await
+                .unwrap(),
+            1
+        );
+        let (resolved, body): (Option<String>, String) =
+            sqlx::query_as("SELECT resolved_at, body FROM inbox WHERE id = 'i1'")
+                .fetch_one(st.db.pool())
+                .await
+                .unwrap();
+        assert!(resolved.is_some());
+        assert!(body.contains(&format!("已由后续会话 {ok} 恢复")), "{body}");
+        let handled = |sid: SessionId| {
+            let st = st.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT handled_at FROM sessions WHERE id = ?1",
+                )
+                .bind(sid.to_string())
+                .fetch_one(st.db.pool())
+                .await
+                .unwrap()
+            }
+        };
+        assert!(handled(failed).await.is_some());
+        assert!(handled(later).await.is_none());
+        assert_eq!(activity(&st, ws).await, "idle");
+        assert_eq!(
+            recovered_by(&st, &ws.to_string(), &ok.to_string())
+                .await
+                .unwrap(),
+            0,
+            "只处理一次"
+        );
+    }
+
     async fn activity(st: &AppState, ws: WorkspaceId) -> String {
         sqlx::query_scalar("SELECT activity FROM workspaces WHERE id = ?1")
             .bind(ws.to_string())
@@ -375,7 +479,11 @@ mod tests {
 
     async fn pin_native_failure(st: &Shared, sid: SessionId) {
         sqlx::query("UPDATE accounts SET auth_mode='token',status='unknown',egress_node='ama-0',native_config_dir='/fixture/native',native_login_email='worker@example.test' WHERE id='claude-default'").execute(st.db.pool()).await.unwrap();
-        let tag=crate::accounts::get(st,"claude-default").await.unwrap().native_binding_tag().unwrap();
+        let tag = crate::accounts::get(st, "claude-default")
+            .await
+            .unwrap()
+            .native_binding_tag()
+            .unwrap();
         sqlx::query("UPDATE sessions SET account_id='claude-default',claude_credential_tag=?,claude_execution_node='ama-0',
             claude_location_grant=(SELECT claude_location_grant FROM workspaces WHERE id=sessions.workspace_id) WHERE id=?")
             .bind(tag).bind(sid.to_string()).execute(st.db.pool()).await.unwrap();
@@ -392,8 +500,13 @@ mod tests {
             .bind(other.to_string()).execute(st.db.pool()).await.unwrap();
         sqlx::query("INSERT INTO sessions (id, workspace_id, runtime_kind, status, failure_cause, created_at) VALUES (?1, ?2, 'claude', 'failed', 'busy', '1')")
             .bind(busy.to_string()).bind(other.to_string()).execute(st.db.pool()).await.unwrap();
-        pin_native_failure(&st,sid).await;
-        sqlx::query("UPDATE sessions SET request = ? WHERE id=?").bind(r#"{"text":"go"}"#).bind(sid.to_string()).execute(st.db.pool()).await.unwrap();
+        pin_native_failure(&st, sid).await;
+        sqlx::query("UPDATE sessions SET request = ? WHERE id=?")
+            .bind(r#"{"text":"go"}"#)
+            .bind(sid.to_string())
+            .execute(st.db.pool())
+            .await
+            .unwrap();
         let resumed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = resumed.clone();
         let send = move |_: Shared, ws: String, req: crate::api::PromptRequest| {
@@ -438,8 +551,13 @@ mod tests {
                 record_with_link_check(&st, sid, false).await,
                 Some(FailureCause::Node)
             );
-            pin_native_failure(&st,sid).await;
-            sqlx::query("UPDATE sessions SET request = ? WHERE id=?").bind(r#"{"text":"fixture prompt"}"#).bind(sid.to_string()).execute(st.db.pool()).await.unwrap();
+            pin_native_failure(&st, sid).await;
+            sqlx::query("UPDATE sessions SET request = ? WHERE id=?")
+                .bind(r#"{"text":"fixture prompt"}"#)
+                .bind(sid.to_string())
+                .execute(st.db.pool())
+                .await
+                .unwrap();
             sqlx::query("UPDATE nodes SET status='online' WHERE id='n1'")
                 .execute(st.db.pool())
                 .await

@@ -36,7 +36,7 @@ pub async fn overview(State(st): State<Shared>, Query(q): Query<RangeQuery>) -> 
     .unwrap_or_default();
     let cost_daily: Vec<(String, f64)> = sqlx::query_as(
         "SELECT substr(datetime(ts, ?2), 1, 10) AS day, COALESCE(SUM(json_extract(payload, '$.cost_usd')), 0.0)
-         FROM events WHERE ts >= ?1 AND payload LIKE '{\"type\":\"token_usage\"%' GROUP BY day",
+         FROM events WHERE ts >= ?1 AND type = 'token_usage' GROUP BY day",
     )
     .bind(&since)
     .bind(&shift)
@@ -62,8 +62,7 @@ pub async fn overview(State(st): State<Shared>, Query(q): Query<RangeQuery>) -> 
     let board = sqlx::query(
         "SELECT COALESCE(a.name, s.runtime_kind) AS who, a.avatar, s.runtime_kind AS runtime, a.id AS agent_id,
                 COUNT(*) AS runs, SUM(s.status = 'done') AS done, SUM(s.status = 'failed') AS failed,
-                COALESCE(SUM((SELECT SUM(json_extract(e.payload, '$.cost_usd')) FROM events e
-                              WHERE e.session_id = s.id AND e.payload LIKE '{\"type\":\"token_usage\"%')), 0.0) AS cost,
+                COALESCE(SUM((SELECT u.cost_usd FROM session_usage u WHERE u.session_id = s.id)), 0.0) AS cost,
                 AVG((SELECT (julianday(MAX(e.ts)) - julianday(MIN(e.ts))) * 86400.0 FROM events e WHERE e.session_id = s.id)) AS avg_secs
          FROM sessions s LEFT JOIN agents a ON a.id = s.agent_profile
          WHERE s.created_at >= ?1 GROUP BY who, s.runtime_kind ORDER BY runs DESC LIMIT 20",
@@ -86,7 +85,7 @@ pub async fn overview(State(st): State<Shared>, Query(q): Query<RangeQuery>) -> 
     let reasons: Vec<(String, i64)> = sqlx::query_as(
         "SELECT substr(COALESCE(json_extract(e.payload, '$.message'), '（没有留下原因）'), 1, 90) AS why, COUNT(*) AS n
          FROM events e JOIN sessions s ON s.id = e.session_id
-         WHERE s.created_at >= ?1 AND e.payload LIKE '{\"type\":\"finished\"%' AND json_extract(e.payload, '$.status') = 'failed'
+         WHERE s.created_at >= ?1 AND e.type = 'finished' AND json_extract(e.payload, '$.status') = 'failed'
          GROUP BY why ORDER BY n DESC LIMIT 8",
     )
     .bind(&since)

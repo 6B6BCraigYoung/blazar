@@ -99,7 +99,10 @@ pub fn family_needs_you(
         if needs_you(&shown(x)) {
             return true;
         }
-        for c in all.iter().filter(|c| c.parent.as_deref() == Some(x.id.as_str())) {
+        for c in all
+            .iter()
+            .filter(|c| c.parent.as_deref() == Some(x.id.as_str()))
+        {
             if !seen.contains(&c.id.as_str()) {
                 seen.push(&c.id);
                 queue.push(c);
@@ -122,7 +125,10 @@ pub fn active_descendants(
     let mut queue = vec![w];
     let mut found: Vec<(u8, &WorkspaceView)> = Vec::new();
     while let Some(x) = queue.pop() {
-        for c in all.iter().filter(|c| c.parent.as_deref() == Some(x.id.as_str())) {
+        for c in all
+            .iter()
+            .filter(|c| c.parent.as_deref() == Some(x.id.as_str()))
+        {
             if seen.contains(&c.id.as_str()) {
                 continue;
             }
@@ -164,7 +170,10 @@ pub fn hot_first(
         .map(|(i, k)| (rank(&k), i, k))
         .collect();
     ranked.sort_by_key(|(r, i, _)| (r.unwrap_or(usize::MAX), *i));
-    ranked.into_iter().map(|(r, _, k)| (k, r.is_some())).collect()
+    ranked
+        .into_iter()
+        .map(|(r, _, k)| (k, r.is_some()))
+        .collect()
 }
 
 #[must_use]
@@ -263,6 +272,76 @@ fn classify(
         urgency: 0,
         active,
     }
+}
+
+/// Every running workspace for the console header, children and grandchildren
+/// included, wherever it runs: work the console dispatches lands in child
+/// workspaces, and their top-level parent is usually idle.
+#[must_use]
+pub fn running_labels(all: &[WorkspaceView]) -> Vec<String> {
+    all.iter()
+        .filter(|w| !w.archived && running(&w.activity))
+        .map(|w| blazar_core_types::api::workspace_label(&w.name, &w.node))
+        .collect()
+}
+
+/// The card is in 「运行中」 only because of work below it: the parent itself
+/// is not running and no child is picked to stand for the card.
+#[must_use]
+pub fn runs_below_only(row: &Row, shown: &impl Fn(&WorkspaceView) -> String) -> bool {
+    row.group == Group::Running && row.child.is_none() && !running(&shown(&row.ws))
+}
+
+fn runs(c: &WorkspaceView, shown: &impl Fn(&WorkspaceView) -> String) -> bool {
+    running(&shown(c)) || running(&c.activity)
+}
+
+/// Workspaces actually running across `rows`: each card's own workspace when it
+/// runs, plus every running workspace below it.
+#[must_use]
+pub fn running_count(rows: &[Row], shown: &impl Fn(&WorkspaceView) -> String) -> usize {
+    rows.iter()
+        .map(|r| {
+            usize::from(runs(&r.ws, shown)) + r.active.iter().filter(|c| runs(c, shown)).count()
+        })
+        .sum()
+}
+
+/// When the card's work last moved: its subject or anything active below it,
+/// whichever is newest.
+#[must_use]
+pub fn latest_active(row: &Row) -> Option<&str> {
+    std::iter::once(row.subject())
+        .chain(row.active.iter())
+        .filter_map(|w| w.last_active_at.as_deref())
+        .max()
+}
+
+/// The second line of a card that runs only below: the most recently active
+/// running child and what it is doing, not the parent's stale last words.
+#[must_use]
+pub fn below_line(row: &Row, shown: &impl Fn(&WorkspaceView) -> String) -> Option<StepText> {
+    if !runs_below_only(row, shown) {
+        return None;
+    }
+    let mut running_kids: Vec<&WorkspaceView> =
+        row.active.iter().filter(|c| runs(c, shown)).collect();
+    running_kids.sort_by(|a, b| last_active(b).cmp(last_active(a)));
+    let c = running_kids.first()?;
+    let name = blazar_core_types::api::workspace_title(&c.name, &c.node);
+    let line = card_line(c, &shown(c), &c.path);
+    let more = match running_kids.len() {
+        1 => String::new(),
+        n => format!("（共 {n} 个在跑）"),
+    };
+    Some(if line == StepText::default() {
+        StepText::plain(format!("{name} 在跑{more}"))
+    } else {
+        StepText {
+            label: format!("{name}{more}：{}", line.label),
+            code: line.code,
+        }
+    })
 }
 
 #[must_use]
@@ -549,14 +628,23 @@ mod tests {
             ws("calm-kid", "running", None, Some("calm")),
         ];
         assert!(family_needs_you(&all[0], &all, &shown));
-        assert!(!family_needs_you(&all[3], &all, &shown), "running alone needs nothing from you");
-        let waiting = vec![ws("p", "idle", None, None), ws("c", "awaiting_approval", None, Some("p"))];
+        assert!(
+            !family_needs_you(&all[3], &all, &shown),
+            "running alone needs nothing from you"
+        );
+        let waiting = vec![
+            ws("p", "idle", None, None),
+            ws("c", "awaiting_approval", None, Some("p")),
+        ];
         assert!(family_needs_you(&waiting[0], &waiting, &shown));
     }
 
     #[test]
     fn a_parent_cycle_does_not_loop() {
-        let all = vec![ws("a", "idle", None, Some("b")), ws("b", "idle", None, Some("a"))];
+        let all = vec![
+            ws("a", "idle", None, Some("b")),
+            ws("b", "idle", None, Some("a")),
+        ];
         assert!(!family_needs_you(&all[0], &all, &shown));
     }
 
@@ -700,7 +788,11 @@ mod tests {
         assert!(rows[0].child.is_none());
         assert_eq!(rows[0].subject().id, "parent");
         assert_eq!(
-            rows[0].active.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            rows[0]
+                .active
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
             ["kid"]
         );
     }
@@ -715,10 +807,17 @@ mod tests {
             ws("deep", "running", None, Some("mid")),
             ws("l5", "running", None, Some("cad")),
         ];
-        let kids: Vec<WorkspaceView> = all[1..].iter().filter(|w| w.parent.as_deref() == Some("cad")).cloned().collect();
+        let kids: Vec<WorkspaceView> = all[1..]
+            .iter()
+            .filter(|w| w.parent.as_deref() == Some("cad"))
+            .cloned()
+            .collect();
         let order = hot_first(kids, &all, &shown);
         assert_eq!(
-            order.iter().map(|(w, hot)| (w.id.as_str(), *hot)).collect::<Vec<_>>(),
+            order
+                .iter()
+                .map(|(w, hot)| (w.id.as_str(), *hot))
+                .collect::<Vec<_>>(),
             [("l5", true), ("mid", true), ("old", false), ("calm", false)],
             "running itself, then active below, then the rest in their usual order"
         );
@@ -728,10 +827,30 @@ mod tests {
     fn every_active_descendant_is_listed_most_pressing_first() {
         let all = vec![
             ws("cad", "idle", Some("2026-11-16T00:00:00+00:00"), None),
-            ws("l5", "running", Some("2026-11-21T03:00:00+00:00"), Some("cad")),
-            ws("cad-kid", "running", Some("2026-11-21T04:00:00+00:00"), Some("cad")),
-            ws("deep", "errored", Some("2026-11-21T02:00:00+00:00"), Some("l5")),
-            ws("quiet", "completed", Some("2026-11-21T05:00:00+00:00"), Some("cad")),
+            ws(
+                "l5",
+                "running",
+                Some("2026-11-21T03:00:00+00:00"),
+                Some("cad"),
+            ),
+            ws(
+                "cad-kid",
+                "running",
+                Some("2026-11-21T04:00:00+00:00"),
+                Some("cad"),
+            ),
+            ws(
+                "deep",
+                "errored",
+                Some("2026-11-21T02:00:00+00:00"),
+                Some("l5"),
+            ),
+            ws(
+                "quiet",
+                "completed",
+                Some("2026-11-21T05:00:00+00:00"),
+                Some("cad"),
+            ),
             ws("loop-a", "running", None, Some("loop-b")),
             ws("loop-b", "running", None, Some("loop-a")),
         ];
@@ -745,7 +864,11 @@ mod tests {
         assert_eq!(rows[0].group, Group::Running);
         assert_eq!(rows[0].ws.id, "cad");
         assert_eq!(rows[0].active.len(), 3);
-        assert!(active_descendants(&all[5], &all, &shown).iter().all(|c| c.id == "loop-b"));
+        assert!(
+            active_descendants(&all[5], &all, &shown)
+                .iter()
+                .all(|c| c.id == "loop-b")
+        );
     }
 
     #[test]
@@ -891,5 +1014,93 @@ mod tests {
         assert_eq!(step(0, Move::Up), Some(0));
         assert_eq!(grid_move(&[0, 3, 0], 4, Some(9), Move::Left), Some(1));
         assert_eq!(grid_move(&[3], 0, Some(1), Move::Down), Some(2));
+    }
+    #[test]
+    fn a_parent_running_only_below_shows_its_children() {
+        let mut parent = ws("root", "completed", Some("2026-11-24T08:31:44Z"), None);
+        parent.summary = Some("上一次检查使用旧版快照".into());
+        let mut a = ws(
+            "duck",
+            "running",
+            Some("2026-11-24T09:20:51Z"),
+            Some("root"),
+        );
+        a.summary = Some("校对第 8 页".into());
+        let b = ws(
+            "line",
+            "running",
+            Some("2026-11-24T09:20:40Z"),
+            Some("root"),
+        );
+        let mid = ws("mid", "idle", Some("2026-11-20T00:00:00Z"), Some("root"));
+        let c = ws(
+            "devin",
+            "running",
+            Some("2026-11-24T09:20:53Z"),
+            Some("mid"),
+        );
+        let other = ws("solo", "running", Some("2026-11-24T09:00:00Z"), None);
+        let all = vec![parent.clone(), a, b, mid, c, other.clone()];
+        let rows = group_rows(vec![parent, other], &all, shown);
+        let root = rows.iter().find(|r| r.ws.id == "root").unwrap();
+        assert_eq!(root.group, Group::Running);
+        assert!(runs_below_only(root, &shown));
+        // Header counts running workspaces, not cards.
+        let running_rows: Vec<Row> = rows
+            .iter()
+            .filter(|r| r.group == Group::Running)
+            .cloned()
+            .collect();
+        assert_eq!(running_rows.len(), 2);
+        assert_eq!(running_count(&running_rows, &shown), 4);
+        // Time comes from the freshest workspace below, not the parent.
+        assert_eq!(latest_active(root), Some("2026-11-24T09:20:53Z"));
+        // The line names the freshest running child, never the parent's summary.
+        let line = below_line(root, &shown).unwrap();
+        assert!(
+            line.label.starts_with("devin（共 3 个在跑）"),
+            "{}",
+            line.label
+        );
+        assert!(!line.label.contains("旧版快照"));
+        let solo = rows.iter().find(|r| r.ws.id == "solo").unwrap();
+        assert!(!runs_below_only(solo, &shown) && below_line(solo, &shown).is_none());
+        assert_eq!(latest_active(solo), Some("2026-11-24T09:00:00Z"));
+    }
+
+    #[test]
+    fn below_line_carries_the_child_summary() {
+        let parent = ws("root", "idle", None, None);
+        let mut a = ws(
+            "duck",
+            "running",
+            Some("2026-11-24T09:20:51Z"),
+            Some("root"),
+        );
+        a.summary = Some("校对第 8 页".into());
+        let all = vec![parent.clone(), a];
+        let rows = group_rows(vec![parent], &all, shown);
+        assert_eq!(
+            below_line(&rows[0], &shown).unwrap().label,
+            "duck：校对第 8 页"
+        );
+    }
+
+    #[test]
+    fn header_counts_dispatched_children_on_any_machine() {
+        let mut gone = ws("old", "running", None, None);
+        gone.archived = true;
+        let mut remote = ws("duck", "running", None, Some("atlas"));
+        remote.node = "runner-a".into();
+        let all = vec![
+            ws("console", "completed", None, None),
+            ws("atlas", "completed", None, None),
+            remote,
+            ws("line", "running", None, Some("atlas")),
+            ws("research", "starting", None, Some("line")),
+            ws("tidy", "idle", None, Some("atlas")),
+            gone,
+        ];
+        assert_eq!(running_labels(&all).len(), 3);
     }
 }

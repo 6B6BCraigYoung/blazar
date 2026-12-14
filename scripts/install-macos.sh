@@ -51,8 +51,9 @@ if [ -f "$DB" ]; then
     echo "an agent is running on a remote machine ($remote); install when it is idle"
     exit 2
   fi
-  backup="blazar.sqlite.bak-$(stamp)-$$"
-  (umask 077 && cd "$PROFILE_DIR" && sqlite3 -readonly blazar.sqlite ".backup $backup")
+  # Compressed, mode 600, rotated (newest 5, at most 14 days) — see
+  # db-backup.sh. Older uncompressed *.bak-* files are left alone.
+  backup=$("$ROOT/scripts/db-backup.sh" --label install "$DB")
   echo "database backed up: $backup"
 fi
 

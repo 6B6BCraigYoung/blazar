@@ -80,7 +80,15 @@ impl NodeTransport for FakeTransport {
                     .unwrap()
                     .parse()
                     .unwrap();
-                self.log[start - 1..].to_owned()
+                let rest = &self.log[start - 1..];
+                if script.contains("head -n 1") {
+                    rest.split_inclusive('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                } else {
+                    rest.to_owned()
+                }
             } else if script.contains("in.inode") && script.contains(">> in.jsonl") {
                 if self.append_failed.load(Ordering::SeqCst) {
                     return Err(TransportError::Command {
@@ -211,6 +219,44 @@ async fn fixture(log: String) -> (tempfile::TempDir, Ctx, Arc<FakeTransport>) {
         }),
     };
     (dir, ctx, transport)
+}
+
+#[tokio::test]
+async fn overdue_reminder_reopens_the_same_card_once() {
+    let (_dir, ctx, _) = fixture(String::new()).await;
+    let db = ctx.st.db.pool();
+    let sid = ctx.sid.to_string();
+    sqlx::query("UPDATE sessions SET status='running' WHERE id=?")
+        .bind(&sid)
+        .execute(db)
+        .await
+        .unwrap();
+    for (id, age, decision) in [
+        ("late", 11, None),
+        ("recent", 9, None),
+        ("done", 11, Some("allow")),
+    ] {
+        sqlx::query("INSERT INTO approvals(id,session_id,workspace_id,request,created_at,decision) VALUES(?,?,?,'{}',?,?)")
+            .bind(id).bind(&sid).bind(ctx.ws.to_string()).bind((Utc::now()-chrono::Duration::minutes(age)).to_rfc3339()).bind(decision).execute(db).await.unwrap();
+        sqlx::query("INSERT INTO inbox(id,kind,title,ref_id,created_at,read_at) VALUES(?,'approval','approve',?,'0','0')")
+            .bind(id).bind(id).execute(db).await.unwrap();
+    }
+    crate::inbox::remind_overdue(&ctx.st, 10).await.unwrap();
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM inbox WHERE read_at IS NULL")
+        .fetch_all(db)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["late"]);
+    sqlx::query("UPDATE inbox SET read_at='1'")
+        .execute(db)
+        .await
+        .unwrap();
+    crate::inbox::remind_overdue(&ctx.st, 10).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM inbox WHERE read_at IS NULL")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 fn progress() -> Progress {
@@ -544,7 +590,8 @@ async fn approval_fixture() -> (tempfile::TempDir, Ctx, Arc<FakeTransport>, Appr
     let raw =
         serde_json::json!({"type":"control_request","request_id":"request","request":request});
     let (dir, ctx, fake) = fixture(format!("{raw}\n")).await;
-    sqlx::query("UPDATE accounts SET auth_mode = 'endpoint' WHERE id = 'claude-default'")
+    sqlx::query("UPDATE accounts SET auth_mode='endpoint', endpoint=? WHERE id='claude-default'")
+        .bind(serde_json::json!({"base_url":"http://localhost","models":["test"],"default_model":"test"}).to_string())
         .execute(ctx.st.db.pool())
         .await
         .unwrap();
@@ -593,6 +640,8 @@ async fn decide(
         axum::extract::State(ctx.st.clone()),
         axum::extract::Path(id.to_string()),
         axum::Json(crate::api::DecideRequest {
+            remember_session: false,
+            cancel: false,
             allow,
             message: message.into(),
             answers: answers.and_then(|value| value.as_object().cloned()),
@@ -1505,6 +1554,80 @@ async fn an_auto_approval_uses_the_sessions_bound_credential() {
 }
 
 #[tokio::test]
+async fn an_approved_verification_scope_lets_its_steps_through_and_cards_everything_else() {
+    let inside = "ssh runner-a 'cd /srv/demo/build; grep -c error run.log; tail -8 post.log'";
+    let outside = "ssh runner-a 'cd /srv/demo/build; rm -f run.log'";
+    let bash = |c: &str| serde_json::json!({"tool_name": "Bash", "input": {"command": c}});
+    let lines: Vec<String> = [inside, inside, outside]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            serde_json::json!({"type":"control_request", "request_id":format!("r{i}"), "request":bash(c)})
+                .to_string()
+                + "\n"
+        })
+        .collect();
+    let (dir, ctx, fake) = fixture(lines.concat()).await;
+    bind_test_subscription(&dir, &ctx).await;
+    running(&ctx).await;
+    let steps = serde_json::json!([{"command": inside, "why": "读取构建错误和发布日志"}]);
+    sqlx::query(
+        "INSERT INTO approval_scopes (id, workspace_id, thread_id, session_id, title, steps, minutes, status, created_at, approved_at, expires_at)
+         VALUES ('scope', ?1, ?2, ?2, '构建日志检查', ?3, 30, 'approved', '0', '0', '2999-01-01T00:00:00+00:00')",
+    )
+    .bind(ctx.ws.to_string())
+    .bind(ctx.sid.to_string())
+    .bind(steps.to_string())
+    .execute(ctx.st.db.pool())
+    .await
+    .unwrap();
+    let approvals: Vec<NewApproval> = [inside, inside, outside]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| NewApproval {
+            id: ApprovalId::new(),
+            provider_request_id: format!("r{i}"),
+            src_offset: lines[..i].iter().map(String::len).sum::<usize>() as u64,
+            request: bash(c),
+        })
+        .collect();
+    ctx.st
+        .db
+        .record_line(
+            ctx.sid,
+            ctx.ws,
+            &[],
+            &approvals,
+            lines.concat().len() as u64,
+        )
+        .await
+        .unwrap();
+    triage_approvals(&ctx, &approvals).await;
+    for ap in &approvals[..2] {
+        let a = ctx.st.db.approval(ap.id).await.unwrap().unwrap();
+        assert_eq!(a.decision.as_deref(), Some("allow"));
+        assert!(a.delivered, "{}", ap.provider_request_id);
+    }
+    let by: Option<String> = sqlx::query_scalar("SELECT decided_by FROM approvals WHERE id = ?1")
+        .bind(approvals[0].id.to_string())
+        .fetch_one(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(by.as_deref(), Some("scope:scope"));
+    let out = ctx.st.db.approval(approvals[2].id).await.unwrap().unwrap();
+    assert!(
+        out.decision.is_none(),
+        "outside the scope still waits for the user"
+    );
+    let cards: Vec<String> = sqlx::query_scalar("SELECT ref_id FROM inbox WHERE kind = 'approval'")
+        .fetch_all(ctx.st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(cards, vec![approvals[2].id.to_string()]);
+    assert_eq!(fake.inputs.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn rotating_claude_credentials_cancels_denial_locally_and_revokes_saved_approval_retries() {
     for saved in [None, Some(true), Some(false)] {
         let (dir, ctx, fake, id) = approval_fixture().await;
@@ -2180,29 +2303,102 @@ async fn stragglers_after_a_finished_turn_leave_activity_alone() {
     assert_eq!(activity(&ctx).await, "running");
 }
 
-/// Codex confirms MCP tool calls through `mcpServer/elicitation/request`;
-/// Blazar has no card for it, so it must answer instead of letting Codex wait.
 #[tokio::test]
-async fn unsupported_codex_requests_are_declined_and_noted() {
-    let (_dir, mut ctx, fake) = fixture(String::new()).await;
-    ctx.runtime = Arc::new(CliRuntime::by_id(fake.clone(), "codex").unwrap());
+async fn codex_mcp_confirmation_waits_for_each_decision() {
     let request = r#"{"method":"mcpServer/elicitation/request","id":0,"params":{"serverName":"blazar-fleet","threadId":"th","mode":"form","message":"Allow memory_list?","requestedSchema":{"type":"object","properties":{}}}}"#;
-    assert!(matches!(
-        process_line(&ctx, request, 0, &mut progress()).await,
-        Line::Done
-    ));
-    let inputs = fake.inputs.lock().unwrap().clone();
-    let reply: serde_json::Value = serde_json::from_str(&inputs.last().unwrap().1).unwrap();
-    assert_eq!(reply["id"], 0);
-    assert_eq!(reply["result"]["action"], "decline");
-    let notice: String = sqlx::query_scalar(
-        "SELECT json_extract(payload, '$.message') FROM events WHERE session_id = ?1",
-    )
-    .bind(ctx.sid.to_string())
-    .fetch_one(ctx.st.db.pool())
-    .await
-    .unwrap();
-    assert!(notice.contains("blazar-fleet") && notice.contains("Allow memory_list?"));
+    for (id, decision) in [
+        (0, Some(true)),
+        (1, Some(false)),
+        (2, None),
+        (3, None),
+        (4, Some(false)),
+        (5, Some(false)),
+    ] {
+        let request = request.replace("\"id\":0", &format!("\"id\":{id}"));
+        let request = if id >= 3 {
+            request.replace(
+                "Allow memory_list?",
+                r#"Allow the blazar-fleet MCP server to run tool \"report\"?"#,
+            )
+        } else {
+            request
+        };
+        let (_dir, mut ctx, fake) = fixture(format!("{request}\n")).await;
+        let db = ctx.st.db.pool();
+        if id >= 3 {
+            let selector = if id == 5 {
+                "devin:mcp__blazar-fleet__report"
+            } else {
+                "codex:mcp__blazar-fleet__*"
+            };
+            sqlx::query("INSERT INTO approval_rules(id,workspace_id,tool,pattern,created_at) VALUES('allow',?,?,'','0')")
+                .bind(ctx.ws.to_string()).bind(selector).execute(db).await.unwrap();
+            if id == 4 {
+                sqlx::query("INSERT INTO approval_rules(id,tool,pattern,created_at) VALUES('manual','!codex:mcp__blazar-fleet__report','','0')").execute(db).await.unwrap();
+            }
+        }
+        sqlx::query("UPDATE accounts SET auth_mode = 'endpoint' WHERE id = 'codex-default'")
+            .execute(ctx.st.db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET runtime_kind = 'codex', account_id = 'codex-default' WHERE id = ?1").bind(ctx.sid.to_string()).execute(ctx.st.db.pool()).await.unwrap();
+        ctx.runtime = Arc::new(CliRuntime::by_id(fake.clone(), "codex").unwrap());
+        ctx.st.running.write().await.insert(
+            ctx.sid,
+            RunningSession {
+                workspace_id: ctx.ws,
+                task: tokio::spawn(std::future::pending()),
+                killer: None,
+                live: Some(ctx.live.clone()),
+            },
+        );
+        process_line(&ctx, &request, 0, &mut progress()).await;
+        let cards = ctx.st.db.pending_approvals(Some(ctx.ws)).await.unwrap();
+        if id == 3 {
+            assert!(cards.is_empty());
+            let inputs = fake.inputs.lock().unwrap();
+            assert_eq!(inputs.len(), 1);
+            let reply: serde_json::Value = serde_json::from_str(&inputs[0].1).unwrap();
+            assert_eq!(reply["result"]["action"], "accept");
+            continue;
+        }
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].provider_request_id, Some(id.to_string()));
+        assert!(fake.inputs.lock().unwrap().is_empty());
+        if let Some(allow) = decision {
+            let result = decide(&ctx, cards[0].id, allow, "", None).await;
+            assert_eq!(result["delivered"], true, "{result}");
+            let inputs = fake.inputs.lock().unwrap();
+            assert_eq!(inputs.len(), 1);
+            let reply: serde_json::Value = serde_json::from_str(&inputs[0].1).unwrap();
+            assert_eq!(reply["id"], id);
+            assert_eq!(
+                reply["result"],
+                if allow {
+                    serde_json::json!({"action":"accept","content":{}})
+                } else {
+                    serde_json::json!({"action":"decline"})
+                }
+            );
+        } else {
+            let mut offset = request.len() as u64 + 1;
+            for resolved in [99, id] {
+                let line = serde_json::json!({"method":"serverRequest/resolved","params":{"requestId":resolved}});
+                process_line(&ctx, &line.to_string(), offset, &mut progress()).await;
+                assert_eq!(
+                    ctx.st
+                        .db
+                        .pending_approvals(Some(ctx.ws))
+                        .await
+                        .unwrap()
+                        .len(),
+                    usize::from(resolved != id)
+                );
+                offset += line.to_string().len() as u64 + 1;
+            }
+            assert!(fake.inputs.lock().unwrap().is_empty());
+        }
+    }
 }
 
 async fn devin_ctx(dir: &tempfile::TempDir, ctx: &Ctx, fake: &Arc<FakeTransport>) -> Ctx {
@@ -2266,6 +2462,39 @@ async fn kinds(ctx: &Ctx, kind: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn devin_model_rejection_fails_start_without_sending_the_prompt() {
+    let (dir, base, fake) = fixture(String::new()).await;
+    let ctx = devin_ctx(&dir, &base, &fake).await;
+    let mut progress = progress();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    progress.started = Some(tx);
+    let opened = serde_json::json!({"id":"blazar-new","result":{"sessionId":"s","configOptions":[
+        {"id":"model","currentValue":"swe-2-high","options":[{"value":"claude-fable-5-2-medium"}]}
+    ]}})
+    .to_string();
+    process_line(&ctx, &opened, 0, &mut progress).await;
+    assert!(saved_acp_opening(&ctx.st, ctx.sid).await.unwrap().is_some());
+    let error = serde_json::json!({"id":"blazar-model","error":{"message":"Invalid model value"}})
+        .to_string();
+    process_line(&ctx, &error, opened.len() as u64 + 1, &mut progress).await;
+    assert!(
+        rx.await
+            .unwrap()
+            .unwrap_err()
+            .contains("claude-fable-5-2-medium")
+    );
+    assert_eq!(kinds(&ctx, "finished").await, 1);
+    assert!(saved_acp_opening(&ctx.st, ctx.sid).await.unwrap().is_none());
+    assert!(
+        fake.inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, s)| !s.contains("session/prompt"))
+    );
+}
+
+#[tokio::test]
 async fn devin_turns_open_with_the_session_and_end_on_the_last_prompt() {
     let (dir, base, fake) = fixture(String::new()).await;
     let ctx = devin_ctx(&dir, &base, &fake).await;
@@ -2283,6 +2512,12 @@ async fn devin_turns_open_with_the_session_and_end_on_the_last_prompt() {
         serde_json::json!({ "jsonrpc": "2.0", "id": "blazar-new", "result": { "sessionId": "maddening-mallet",
             "modes": { "currentModeId": "accept-edits" },
             "configOptions": [{ "id": "model", "currentValue": "swe-2-flash-medium", "options": [] }] } }),
+    )
+    .await;
+    assert_eq!(fake.inputs.lock().unwrap().len(), 2);
+    feed(
+        &ctx,
+        serde_json::json!({"jsonrpc":"2.0","id":"blazar-model","result":{}}),
     )
     .await;
     {
@@ -2558,7 +2793,17 @@ async fn devin_opens_its_session_only_after_initialize_answers() {
         .iter()
         .map(|(id, _)| id.clone())
         .collect();
-    assert_eq!(ids, ["session", "mode", "model", "blazar-prompt-u-1"]);
+    // The opening prompt waits for the model switch to be acknowledged.
+    assert_eq!(ids, ["session", "mode", "model"]);
+    assert!(
+        ctx.live
+            .state
+            .lock()
+            .await
+            .app
+            .pending_model_prompt
+            .is_some()
+    );
     assert_eq!(kinds(&ctx, "finished").await, 0);
 }
 
@@ -2619,4 +2864,222 @@ async fn a_failed_devin_turn_keeps_the_agent_for_the_next_one() {
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!fake.group_cleared.load(Ordering::SeqCst));
+}
+
+async fn codex_ctx(dir: &tempfile::TempDir, base: &Ctx, fake: &Arc<FakeTransport>) -> Ctx {
+    let mut ctx = base.clone();
+    sqlx::query("UPDATE accounts SET auth_mode = 'endpoint' WHERE id = 'codex-default'")
+        .execute(ctx.st.db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET runtime_kind = 'codex', account_id = 'codex-default' WHERE id = ?1",
+    )
+    .bind(ctx.sid.to_string())
+    .execute(ctx.st.db.pool())
+    .await
+    .unwrap();
+    ctx.runtime = Arc::new(CliRuntime::by_id(fake.clone(), "codex").unwrap());
+    ctx.live = Arc::new(Live {
+        run: DetachedRun::attach(
+            fake.clone(),
+            dir.path().join("run").display().to_string(),
+            ctx.sid.to_string(),
+        ),
+        interactive: true,
+        state: Mutex::new(LiveState {
+            next_seq: 1,
+            pending_user: 1,
+            unreplayed: Vec::new(),
+            user_no: 1,
+            eof_sent: false,
+            interrupt_requested: false,
+            interrupted_at: None,
+            bg: Default::default(),
+            idle: false,
+            test_review_until: None,
+            finished_at: None,
+            app: AppTurn {
+                enabled: true,
+                first: Some(("fix calc.py".into(), Vec::new())),
+                mode: Some("acceptEdits".into()),
+                ..AppTurn::default()
+            },
+        }),
+    });
+    running(&ctx).await;
+    ctx
+}
+
+fn sent(fake: &FakeTransport, id: &str) -> serde_json::Value {
+    let inputs = fake.inputs.lock().unwrap();
+    let (_, json) = inputs
+        .iter()
+        .rev()
+        .find(|(key, _)| key == id)
+        .unwrap_or_else(|| panic!("nothing sent as {id}: {inputs:?}"));
+    serde_json::from_str(json).unwrap()
+}
+
+/// A Codex sub-agent's own turn must neither end the session's turn nor become
+/// the turn a steer or an interrupt is aimed at; its work nests under a Task.
+#[tokio::test]
+async fn codex_sub_agents_leave_the_main_turn_alone() {
+    let (dir, base, fake) = fixture(String::new()).await;
+    let ctx = codex_ctx(&dir, &base, &fake).await;
+    let mut p = progress();
+    let mut at = 0;
+    let mut feed = async |ctx: &Ctx, v: serde_json::Value| {
+        let l = v.to_string();
+        process_line(ctx, &l, at, &mut p).await;
+        at += l.len() as u64 + 1;
+    };
+    let reported = serde_json::json!({"type":"workspaceWrite","writableRoots":["/extra"],"networkAccess":true});
+    feed(&ctx, serde_json::json!({"id":"blazar-thread","result":{"thread":{"id":"main"},"sandbox":reported}})).await;
+    // The first turn carries the session's mode, keeping the thread's own settings.
+    let first = sent(&fake, "u-1");
+    assert_eq!(first["method"], "turn/start");
+    assert_eq!(first["params"]["sandboxPolicy"], reported);
+    assert_eq!(first["params"]["approvalPolicy"], "on-request");
+    feed(&ctx, serde_json::json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t1"}}})).await;
+
+    feed(&ctx, serde_json::json!({"method":"thread/started","params":{"thread":{"id":"kid","parentThreadId":"main","agentNickname":"Ada"}}})).await;
+    feed(
+        &ctx,
+        serde_json::json!({"method":"turn/started","params":{"threadId":"kid","turn":{"id":"kt"}}}),
+    )
+    .await;
+    feed(&ctx, serde_json::json!({"method":"item/completed","params":{"threadId":"kid","item":{"type":"agentMessage","id":"m","text":"done looking"}}})).await;
+    assert_eq!(ctx.live.state.lock().await.app.turn.as_deref(), Some("t1"));
+    feed(&ctx, serde_json::json!({"method":"turn/completed","params":{"threadId":"kid","turn":{"id":"kt","status":"completed"}}})).await;
+    {
+        let s = ctx.live.state.lock().await;
+        assert_eq!(s.app.turn.as_deref(), Some("t1"));
+        assert!(!s.eof_sent && s.finished_at.is_none());
+    }
+    assert_eq!(kinds(&ctx, "finished").await, 0);
+    let nested: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT json_extract(payload, '$.type'), parent_tool_id FROM events WHERE session_id = ?1 ORDER BY seq",
+    )
+    .bind(ctx.sid.to_string())
+    .fetch_all(ctx.st.db.pool())
+    .await
+    .unwrap();
+    let task = |kind: &str, parent: Option<&str>| {
+        nested
+            .iter()
+            .any(|(k, p)| k == kind && p.as_deref() == parent)
+    };
+    assert!(task("tool_use", None), "{nested:?}");
+    assert!(task("assistant_message", Some("kid")), "{nested:?}");
+    assert!(task("tool_result", None), "{nested:?}");
+
+    // An interjection steers the main turn.
+    interject(&ctx.st, ctx.sid, "also x", "also x", &[])
+        .await
+        .unwrap();
+    let steer = sent(&fake, "u-2");
+    assert_eq!(steer["method"], "turn/steer");
+    assert_eq!(steer["params"]["threadId"], "main");
+    assert_eq!(steer["params"]["expectedTurnId"], "t1");
+
+    // A mode switched mid-thread holds from the next turn/start.
+    control(
+        &ctx.st,
+        ctx.sid,
+        serde_json::json!({"subtype":"set_permission_mode","mode":"plan"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        control(
+            &ctx.st,
+            ctx.sid,
+            serde_json::json!({"subtype":"set_permission_mode","mode":"yolo"})
+        )
+        .await
+        .is_err()
+    );
+    // The steer missed the turn, so it starts one of its own.
+    feed(&ctx, serde_json::json!({"id":"blazar-steer-u-2","error":{"code":-32600,"message":"no active turn"}})).await;
+    let retry = sent(&fake, "t-u-2");
+    assert_eq!(retry["method"], "turn/start");
+    assert_eq!(
+        retry["params"]["sandboxPolicy"],
+        serde_json::json!({"type":"readOnly"})
+    );
+    assert_eq!(retry["params"]["approvalPolicy"], "on-request");
+
+    // An interrupt goes to the main turn too.
+    interrupt(&ctx.st, ctx.live.clone(), ctx.sid).await;
+    let stop = fake
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(_, json)| json.contains("turn/interrupt"))
+        .map(|(_, json)| serde_json::from_str::<serde_json::Value>(json).unwrap())
+        .unwrap();
+    assert_eq!(stop["params"]["threadId"], "main");
+    assert_eq!(stop["params"]["turnId"], "t1");
+
+    // Only the main thread's turn ends the turn.
+    feed(&ctx, serde_json::json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t1","status":"interrupted"}}})).await;
+    assert_eq!(kinds(&ctx, "finished").await, 1);
+    assert!(ctx.live.state.lock().await.app.turn.is_none());
+}
+
+/// Codex's "allow for this session" and a dismissed card reach Codex as such.
+#[tokio::test]
+async fn codex_mcp_confirmation_can_be_remembered_or_cancelled() {
+    let request = r#"{"method":"mcpServer/elicitation/request","id":0,"params":{"serverName":"github","threadId":"th","mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call","persist":["session","always"],"tool_name":"create_issue"},"message":"Allow create_issue?","requestedSchema":{"type":"object","properties":{}}}}"#;
+    for (allow, remember_session, cancel, expected) in [
+        (
+            true,
+            true,
+            false,
+            serde_json::json!({"action":"accept","content":{},"_meta":{"persist":"session"}}),
+        ),
+        (
+            true,
+            false,
+            false,
+            serde_json::json!({"action":"accept","content":{}}),
+        ),
+        (false, false, true, serde_json::json!({"action":"cancel"})),
+        (false, true, false, serde_json::json!({"action":"decline"})),
+    ] {
+        let (dir, base, fake) = fixture(format!("{request}\n")).await;
+        let ctx = codex_ctx(&dir, &base, &fake).await;
+        // Another server's tool is never answered by a rule.
+        sqlx::query("INSERT INTO approval_rules (id, tool, pattern, created_at) VALUES ('rule', 'mcp__github__*', '', '0')")
+            .execute(ctx.st.db.pool()).await.unwrap();
+        process_line(&ctx, request, 0, &mut progress()).await;
+        let cards = ctx.st.db.pending_approvals(Some(ctx.ws)).await.unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].request["tool_name"], "mcp__github__create_issue");
+        assert_eq!(cards[0].request["codex_mcp_session"], true);
+        assert!(fake.inputs.lock().unwrap().is_empty());
+        let result = crate::api::decide_approval(
+            axum::extract::State(ctx.st.clone()),
+            axum::extract::Path(cards[0].id.to_string()),
+            axum::Json(crate::api::DecideRequest {
+                remember_session,
+                cancel,
+                allow,
+                message: String::new(),
+                answers: None,
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()))
+        .0;
+        assert_eq!(result["delivered"], true, "{result}");
+        let inputs = fake.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 1);
+        let reply: serde_json::Value = serde_json::from_str(&inputs[0].1).unwrap();
+        assert_eq!(reply["id"], 0);
+        assert_eq!(reply["result"], expected);
+    }
 }

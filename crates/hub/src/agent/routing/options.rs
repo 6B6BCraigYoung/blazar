@@ -246,6 +246,9 @@ pub async fn of_channel(st: &Shared, ch: &Channel, remote: bool, first: bool) ->
         None => None,
     };
     let small = endpoint.as_ref().and_then(|e| e.small_model.clone());
+    if ch.runtime == "codex" {
+        crate::agent::codex_models::warm(st);
+    }
     shapes(endpoint.as_ref(), ch)
         .into_iter()
         .map(|(label, model, effort, about)| {

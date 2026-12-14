@@ -11,6 +11,7 @@ pub mod codex;
 pub mod codex_app;
 pub mod discover;
 pub mod droid;
+pub mod permission;
 pub mod spec;
 
 pub use cli_runtime::CliRuntime;
@@ -98,6 +99,30 @@ impl RemoteHands {
         )
     }
 
+    /// Codex tells the model its own sandbox ("The sandbox only permits
+    /// reading files"). With remote hands that sandbox only fences the empty
+    /// local placeholder, and a model that takes it at face value refuses to
+    /// write on the remote. Say what actually applies.
+    #[must_use]
+    pub fn codex_sandbox_note(&self, writable: bool) -> String {
+        if writable {
+            format!(
+                "Codex 环境说明里的沙箱只约束本机的占位目录，不约束 {node}。\n\
+                 在 {node} 上可以直接用 {srv} 的 Bash / Write / Edit 写文件、跑命令、git 提交，不需要额外的沙箱提权参数；\n\
+                 远端能写哪里由那台机器的文件权限决定，不限于 {root}。",
+                node = self.node,
+                root = self.root,
+                srv = REMOTE_HANDS_SERVER,
+            )
+        } else {
+            format!(
+                "本轮是只读模式（plan）：{srv} 只开放 Read / Glob / Grep，不要尝试在 {node} 上写文件或跑命令。",
+                node = self.node,
+                srv = REMOTE_HANDS_SERVER,
+            )
+        }
+    }
+
     #[must_use]
     pub fn mcp_json(&self) -> String {
         serde_json::json!({ "mcpServers": { REMOTE_HANDS_SERVER: {
@@ -117,6 +142,11 @@ pub struct McpServerSpec {
     pub url: String,
     pub env: std::collections::BTreeMap<String, String>,
     pub headers: std::collections::BTreeMap<String, String>,
+    /// Blazar's own coordination server (blazar-fleet, blazar-office). Its
+    /// tools are approved without asking: they only talk to this Hub, which
+    /// does its own checks, and a confirmation Codex cannot show anywhere
+    /// would otherwise stall or be declined.
+    pub own: bool,
 }
 
 impl McpServerSpec {

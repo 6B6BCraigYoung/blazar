@@ -177,16 +177,26 @@ pub async fn put(st: &Shared, key: &str, p: Put, by: Option<&Caller>) -> Result<
         .ok_or_else(|| "Couldn't read the fact back".into())
 }
 
+/// Deletes a fact. A bot may delete only the facts it owns; a fact with no
+/// owner (registered by the user) may be deleted by the lead bot (中控). The
+/// user, calling without a bot identity, may delete any fact.
 pub async fn remove(st: &Shared, key: &str, by: Option<&Caller>) -> Result<(), String> {
     let f = get(st, key).await.ok_or("No such fact")?;
-    if let (Some(c), Some(o)) = (by, &f.owner_bot)
-        && o != &c.bot
-        && !c.is_lead()
-    {
-        return Err(format!(
-            "{key} is owned by bot:{}",
-            f.owner_handle.as_deref().unwrap_or("?")
-        ));
+    if let Some(c) = by {
+        match &f.owner_bot {
+            Some(o) if o != &c.bot => {
+                return Err(format!(
+                    "{key} is owned by bot:{}; only its owner can delete it",
+                    f.owner_handle.as_deref().unwrap_or("?")
+                ));
+            }
+            None if !c.is_lead() => {
+                return Err(format!(
+                    "{key} was registered by the user; only the lead bot or the user can delete it"
+                ));
+            }
+            _ => {}
+        }
     }
     sqlx::query("DELETE FROM facts WHERE key = ?1")
         .bind(key)

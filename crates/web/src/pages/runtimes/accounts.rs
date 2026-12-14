@@ -114,14 +114,39 @@ pub(crate) fn quota(a: &Account) -> AnyView {
         } else {
             "还没有数据 —— 用它跑一次对话就有了"
         };
+        let times = mirrored.then(|| quota_times(a));
         return view! {
             <span class="muted small" title=hint>
                 {if from_sessions && !mirrored { "待会话上报" } else { "暂无数据" }}
             </span>
+            {times.map(|t| view! { <div class="muted small">{t}</div> })}
         }
         .into_any();
     }
-    quota_bars(a).unwrap_or_else(|| ().into_any())
+    let bars = quota_bars(a).unwrap_or_else(|| ().into_any());
+    if !mirrored {
+        return bars;
+    }
+    view! {
+        {bars}
+        <div class="muted small">{quota_times(a)}</div>
+    }
+    .into_any()
+}
+
+/// 「上次同步：… · 额度观测：…」 for a mirrored account: when this hub last
+/// copied the quota, and when the newest window was actually observed.
+fn quota_times(a: &Account) -> String {
+    let observed = a
+        .windows
+        .iter()
+        .filter_map(|w| w.observed_at.as_deref())
+        .max()
+        .map(fmt::ago);
+    super::verify_view::quota_times(
+        a.quota_synced_at.as_deref().map(fmt::ago).as_deref(),
+        observed.as_deref(),
+    )
 }
 
 /// The 5-hour / 7-day bars, shared by the accounts page and the chat account
@@ -147,13 +172,20 @@ pub(crate) fn quota_bars(a: &Account) -> Option<AnyView> {
                 );
             let pct = super::freshness::percent(w.utilization);
             let lvl = super::freshness::bar_level(pct, old);
-            let recorded = w.observed_at.as_deref().filter(|_| from_sessions).map(|at| {
-                if old {
-                    format!("{}记录（{at}），已超过这个窗口的时长，现在的用量未知", fmt::ago(at))
-                } else {
-                    format!("{}记录（{at}）", fmt::ago(at))
-                }
-            });
+            let recorded = w
+                .observed_at
+                .as_deref()
+                .filter(|_| from_sessions)
+                .map(|at| {
+                    if old {
+                        format!(
+                            "额度观测于{}（{at}），已超过这个窗口的时长，现在的用量未知",
+                            fmt::ago(at)
+                        )
+                    } else {
+                        format!("额度观测于{}（{at}）", fmt::ago(at))
+                    }
+                });
             view! {
                 <div class="qbar" data-lvl=lvl title=recorded>
                     <span class="l">{fmt::window_label(&w.name)}</span>
@@ -162,7 +194,11 @@ pub(crate) fn quota_bars(a: &Account) -> Option<AnyView> {
                     </span>
                     <span class="v">{format!("{pct}%")}</span>
                     <span class="r">
-                        {if old { "已过期".to_owned() } else { fmt::resets(w.resets_at.as_deref()) }}
+                        {if old {
+                            "已过期".to_owned()
+                        } else {
+                            fmt::resets(w.resets_at.as_deref())
+                        }}
                     </span>
                 </div>
             }
@@ -262,6 +298,16 @@ pub(super) fn AccountRow(
                                         "quota" => {
                                             api::refresh_quota(&a.id).await?;
                                         }
+                                        "verify" => {
+                                            let r = api::verify_account(&a.id).await?;
+                                            toast(
+                                                super::verify_view::result_line(
+                                                    &a.label,
+                                                    &r.verdict.outcome,
+                                                    &r.verdict.detail,
+                                                ),
+                                            );
+                                        }
                                         "check" => {
                                             let r = api::send::<
                                                 Account,
@@ -343,7 +389,10 @@ pub(super) fn AccountRow(
     };
     let blocks = a.model_blocks.clone();
     let aid = a.id.clone();
-    let email = a.email.clone().filter(|e| !e.is_empty() && a.endpoint.is_none());
+    let email = a
+        .email
+        .clone()
+        .filter(|e| !e.is_empty() && a.endpoint.is_none());
     let off = a.disabled;
     let signed_out = !a.disabled && pending.is_none() && a.status == "logged_out";
     let expired = signed_out && a.checked_at.is_some();
@@ -392,13 +441,27 @@ pub(super) fn AccountRow(
             <span class="name">
                 <b title=title>{a.label.clone()}</b>
                 {email.map(|e| view! { <div class="acc-sub">{e}</div> })}
-                {a.native_config_dir.clone().map(|path| {
-                    let label = format!("CLI 配置目录 · {path}");
-                    view! { <div class="acc-sub" title=label.clone()>{label.clone()}</div> }
-                })}
-                {a.native_login_email.clone().map(|email| view! {
-                    <div class="acc-sub">{format!("原生 CLI 登录邮箱 · {email}")}</div>
-                })}
+                {a
+                    .native_config_dir
+                    .clone()
+                    .map(|path| {
+                        let label = format!("CLI 配置目录 · {path}");
+                        view! {
+                            <div class="acc-sub" title=label.clone()>
+                                {label.clone()}
+                            </div>
+                        }
+                    })}
+                {a
+                    .native_login_email
+                    .clone()
+                    .map(|email| {
+                        view! {
+                            <div class="acc-sub">
+                                {format!("原生 CLI 登录邮箱 · {email}")}
+                            </div>
+                        }
+                    })}
                 {(!blocks.is_empty())
                     .then(|| {
                         view! {
@@ -455,22 +518,36 @@ pub(super) fn AccountRow(
             </span>
             <span class="acc-state">
                 {status(&a)}
-                {pending.map(|hint| view! {
-                    <span class="muted small">{hint}</span>
-                    <button type="button" class="btn small" aria-haspopup="dialog"
-                        disabled=move || busy.get() on:click=move |_| form.set(Some(Form::NativeEnrollment(enroll_account.clone())))>
-                        "登记原 AMA 账号…"
-                    </button>
-                })}
+                {pending
+                    .map(|hint| {
+                        view! {
+                            <span class="muted small">{hint}</span>
+                            <button
+                                type="button"
+                                class="btn small"
+                                aria-haspopup="dialog"
+                                disabled=move || busy.get()
+                                on:click=move |_| {
+                                    form.set(Some(Form::NativeEnrollment(enroll_account.clone())))
+                                }
+                            >
+                                "登记原 AMA 账号…"
+                            </button>
+                        }
+                    })}
                 {signed_out
                     .then(|| {
                         view! {
                             <button class="btn small" disabled=move || busy.get() on:click=sign_in>
-                                {if ep {
+                                {if ep && a.can_verify {
+                                    "重新验证…"
+                                } else if ep {
                                     "更换密钥"
                                 } else if a.native_claude() {
                                     "恢复使用…"
-                                } else if a.provider == "claude" { "导入 token" } else if expired {
+                                } else if a.provider == "claude" {
+                                    "导入 token"
+                                } else if expired {
                                     "重新登录"
                                 } else {
                                     "登录…"
@@ -481,7 +558,8 @@ pub(super) fn AccountRow(
             </span>
             <div class="quota">{(!off).then(|| quota(&a))}</div>
             <span class="last">
-                {(!off).then(|| a.last_used_at.as_deref().map_or_else(|| "—".to_owned(), fmt::ago))}
+                {(!off)
+                    .then(|| a.last_used_at.as_deref().map_or_else(|| "—".to_owned(), fmt::ago))}
             </span>
             <span class="act">
                 <span class="more">
@@ -514,6 +592,8 @@ pub(super) fn AccountRow(
                                     false,
                                     "login",
                                 ))}
+                            {(a.can_verify && !a.disabled)
+                                .then(|| item("重新验证", false, "verify"))}
                             {(a.provider == "codex" || a.mirrors_quota())
                                 .then(|| item("刷新额度", false, "quota"))}
                             {tok.then(|| item("订阅类型", false, "plan"))}

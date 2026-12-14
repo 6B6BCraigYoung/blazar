@@ -396,9 +396,7 @@ async fn turn_of(st: &Shared, sid: SessionId) -> Turn {
     let id = sid.to_string();
     let payloads: Vec<String> = sqlx::query_scalar(
         "SELECT payload FROM events WHERE session_id = ?1
-           AND (payload LIKE '{\"type\":\"user_message\"%'
-             OR payload LIKE '{\"type\":\"assistant_message\"%'
-             OR payload LIKE '{\"type\":\"finished\"%')
+           AND type IN ('user_message', 'assistant_message', 'finished')
          ORDER BY seq",
     )
     .bind(&id)

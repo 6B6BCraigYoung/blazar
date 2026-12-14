@@ -20,7 +20,7 @@ fn new_session(state: &mut State) {
             "modes": { "currentModeId": "accept-edits", "availableModes": [{ "id": "accept-edits", "name": "Code" }] },
             "configOptions": [
                 { "id": "mode", "type": "select", "currentValue": "accept-edits", "options": [] },
-                { "id": "model", "type": "select", "currentValue": "swe-2-flash-medium", "options": [] }
+                { "id": "model", "type": "select", "currentValue": "swe-2-flash-medium", "options": [{"value":"claude-fable-5-2-medium"}] }
             ]
         } }),
     );
@@ -285,6 +285,19 @@ fn chunks_become_whole_messages_and_the_turn_ends_on_the_response() {
     assert!(
         parse_line(&mut state, "not json").is_empty(),
         "坏行不出条目"
+    );
+}
+
+#[test]
+fn fleet_job_approval_keeps_its_identity_even_with_an_execute_kind() {
+    let out = feed(
+        &mut State::default(),
+        &json!({"id":7,"method":"session/request_permission",
+        "params":{"toolCall":{"kind":"execute","rawInput":{"command":"uptime"},
+        "_meta":{"cognition.ai/inferenceToolName":"mcp__blazar-fleet__job_spawn"}}}}),
+    );
+    assert!(
+        matches!(&out[..], [EntryKind::Approval{request,..}] if request["tool_name"]=="mcp__blazar-fleet__job_spawn")
     );
 }
 
@@ -608,7 +621,7 @@ fn failures_keep_the_reason_devin_gave() {
                  "data": "Invalid value 'claude-opus-5-5-medium' for config option 'model'" } }),
     );
     assert!(
-        matches!(model.as_slice(), [EntryKind::Notice { message }] if message.contains("Invalid value 'claude-opus-5-5-medium'")),
+        matches!(model.as_slice(), [EntryKind::Error{..}, EntryKind::InputConsumed{..}, EntryKind::Finished(Outcome::Failed { message })] if message.contains("Invalid value 'claude-opus-5-5-medium'") && message.contains("claude-fable-5-2-medium")),
         "{model:?}"
     );
     let turn = feed(

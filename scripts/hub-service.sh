@@ -24,6 +24,15 @@ environment:
                    own downloads must not become the hub's way out
   BLAZAR_AMA_VIA   SSH jump host for AMA egress channels ("direct" when this
                    machine reaches the AMAs itself; default: ali)
+  BLAZAR_AMA_NODES AMA machines Claude subscription accounts may be bound to,
+                   comma-separated SSH aliases; "!name" keeps an entry listed
+                   but disabled. Overrides BLAZAR_AMA_HOSTS. Names only; the
+                   machines' credentials stay on the machines
+  BLAZAR_AMA_HOSTS shared AMA hosts file (default: ~/.config/ama/hosts.tsv;
+                   tab-separated name, port, egress IP, time zone, enabled
+                   1/0, account reference). Only enabled rows count; without
+                   the file or BLAZAR_AMA_NODES no AMA is enabled and every
+                   Claude subscription request is refused (fail closed)
   BLAZAR_PROXY_PORT
                    pin the credential proxy to a fixed loopback port instead of
                    a random one, so workspace nodes can reach it through a
@@ -61,7 +70,7 @@ need_bin() {
 }
 
 service_vars() {
-  for v in BLAZAR_AMA_VIA BLAZAR_PROXY_PORT; do
+  for v in BLAZAR_AMA_VIA BLAZAR_AMA_NODES BLAZAR_AMA_HOSTS BLAZAR_PROXY_PORT; do
     val=${!v:-}
     [ -n "$val" ] && printf '%s\t%s\n' "$v" "$val"
   done

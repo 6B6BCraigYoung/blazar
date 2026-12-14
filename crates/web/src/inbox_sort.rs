@@ -73,9 +73,52 @@ impl Entry<'_> {
     }
 }
 
+/// Only these requests use the approvals endpoint. Keep the key stable when
+/// e.g. a workspace title changes or the same cards are sorted differently.
+pub fn approval_ids<'a>(entries: impl Iterator<Item = Entry<'a>>) -> Vec<String> {
+    let mut ids: Vec<_> = entries
+        .filter(|e| e.open_request() && !e.ref_id.starts_with("ask:"))
+        .map(|e| e.ref_id.to_owned())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_keys_ignore_order_duplicates_questions_with_own_data_and_closed_cards() {
+        let card = |ref_id| Entry {
+            kind: "approval",
+            ref_id,
+            ..Entry::default()
+        };
+        let question = Entry {
+            kind: "question",
+            ..card("b")
+        };
+        let closed = Entry {
+            resolved: true,
+            ..card("c")
+        };
+        let ask = Entry {
+            kind: "question",
+            ..card("ask:d")
+        };
+        let cards = [
+            question.clone(),
+            closed.clone(),
+            card("a"),
+            ask.clone(),
+            card("a"),
+        ];
+        assert_eq!(approval_ids(cards.into_iter()), ["a", "b"]);
+        assert_eq!(approval_ids([card("a"), question].into_iter()), ["a", "b"]);
+        assert!(approval_ids([ask, closed].into_iter()).is_empty());
+    }
 
     fn shelf(kind: &str, ref_id: &str, cause: Option<FailureCause>) -> Shelf {
         let e = Entry {

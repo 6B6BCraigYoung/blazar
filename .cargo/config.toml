@@ -1,2 +1,8 @@
 [target.wasm32-unknown-unknown]
 rustflags = ["--cfg", "leptos_debuginfo"]
+
+# Test fixtures bind Claude accounts to these AMA names. There is no built-in
+# roster any more (an unconfigured Hub enables no AMA), so cargo-launched
+# processes get this one unless the real environment sets its own.
+[env]
+BLAZAR_AMA_NODES = { value = "ama-0,ama-1,ama-2", force = false }

@@ -46,6 +46,9 @@ impl MenuKeys {
 /// a menu.
 const ACCOUNTS_PAGE: &str = "go:/runtimes";
 
+/// 视图菜单里的「重新加载界面」（⌘R）。
+const RELOAD: &str = "reload";
+
 pub fn install(
     app: &AppHandle,
     hub: Arc<Hub>,
@@ -94,6 +97,13 @@ pub fn install(
                 let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
+            }
+        } else if id == RELOAD {
+            // 只重载网页，不动 hub 和正在跑的会话；草稿存在 localStorage 里，重载后还在。
+            if let Some(w) = app.get_webview_window("main")
+                && let Err(e) = w.reload()
+            {
+                tracing::warn!("重新加载界面失败：{e}");
             }
         } else if id == "help-repo" {
             if let Ok(url) = REPO.parse() {
@@ -286,6 +296,7 @@ fn view_menu(app: &AppHandle) -> tauri::Result<Submenu<Wry>> {
             &bound(app, "diff", "act:diff", "更改")?,
             &bound(app, "preview", "act:preview", "预览")?,
             &PredefinedMenuItem::separator(app)?,
+            &item(app, RELOAD, "重新加载界面", Some("CmdOrCtrl+R"))?,
             &PredefinedMenuItem::fullscreen(app, Some("进入全屏幕"))?,
         ],
     )

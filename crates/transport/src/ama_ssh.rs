@@ -34,15 +34,36 @@ const BOTH_HOPS: &[&str] = &[
 // The default jump is the always-on `ali` hub, which is also where the Hub
 // itself is expected to run. `BLAZAR_AMA_VIA=direct` (or empty) drops the hop
 // when the Hub can already reach the AMA network directly.
-static JUMP: LazyLock<Option<String>> = LazyLock::new(|| {
+static JUMP: LazyLock<Result<Option<String>, String>> = LazyLock::new(|| {
     let via = std::env::var("BLAZAR_AMA_VIA").unwrap_or_else(|_| "ali".to_owned());
-    if via.is_empty() || via == "direct" {
-        return None;
+    let jump = jump_option(&via);
+    if let Err(e) = &jump {
+        tracing::error!(target: "blazar::ama", "{e}");
     }
-    assert!(
-        crate::validate_ssh_target(&via).is_ok(),
-        "BLAZAR_AMA_VIA 不是有效的 SSH 跳机地址"
-    );
+    jump
+});
+
+/// Stands in for the jump when `BLAZAR_AMA_VIA` is invalid: every AMA
+/// connection fails at once. It must never fall back to a direct route.
+const REFUSE_ALL: &str = "ProxyCommand=/usr/bin/false";
+
+/// Why AMA connections are refused, if the jump configuration is invalid.
+pub fn ama_route_error() -> Option<String> {
+    JUMP.as_ref().err().cloned()
+}
+
+/// The `-o ProxyCommand=...` for a jump host, `None` for no hop, or an error
+/// for a value that is not a plain SSH alias (it would otherwise reach a
+/// shell command line).
+pub fn jump_option(via: &str) -> Result<Option<String>, String> {
+    if via.is_empty() || via == "direct" {
+        return Ok(None);
+    }
+    if crate::validate_ssh_target(via).is_err() {
+        return Err(format!(
+            "BLAZAR_AMA_VIA={via:?} 不是有效的 SSH 跳机别名：所有 AMA 连接都会被拒绝，不会改走直连"
+        ));
+    }
     let mut cmd = format!("ProxyCommand={AMA_SSH_PROGRAM} -T -S none");
     for option in BOTH_HOPS.iter().chain(
         [
@@ -62,10 +83,86 @@ static JUMP: LazyLock<Option<String>> = LazyLock::new(|| {
     // OpenSSH's own ProxyJump spelling keeps IPv6 addresses and ports together.
     // Every word other than OpenSSH's built-in forwarding tokens is a constant.
     cmd.push_str(&format!(" -W '[%h]:%p' -- {via}"));
-    Some(cmd)
-});
+    Ok(Some(cmd))
+}
 
-/// Options for the two exact notebook account aliases on Unix. Other targets
+// The AMA roster. An explicit `BLAZAR_AMA_NODES` wins (a value that is not
+// UTF-8 enables none); otherwise the shared hosts file (`BLAZAR_AMA_HOSTS`,
+// default `~/.config/ama/hosts.tsv`) lists the enabled machines; without
+// either no AMA is enabled and Claude requests are refused. Names only: the
+// file's account-reference column is never read. The file is re-read whenever
+// its size or modification time changes, so disabling or removing a machine
+// takes effect on the next request without restarting the Hub.
+type RosterKey = (Option<String>, Option<(std::time::SystemTime, u64)>);
+static ROSTER: std::sync::Mutex<Option<(RosterKey, Vec<String>)>> = std::sync::Mutex::new(None);
+
+fn roster_spec() -> Option<String> {
+    match std::env::var(blazar_core_types::ama::AMA_NODES_ENV) {
+        Ok(spec) => Some(spec),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => Some(String::new()),
+    }
+}
+
+fn ama_hosts_path() -> Option<std::path::PathBuf> {
+    match std::env::var_os(blazar_core_types::ama::AMA_HOSTS_ENV) {
+        Some(path) if !path.is_empty() => Some(std::path::PathBuf::from(path)),
+        _ => Some(
+            std::path::PathBuf::from(std::env::var_os("HOME")?)
+                .join(blazar_core_types::ama::AMA_HOSTS_DEFAULT),
+        ),
+    }
+}
+
+/// The shared hosts file's text, if there is one to read.
+fn ama_hosts_text() -> Option<String> {
+    let path = ama_hosts_path()?;
+    // A roster file is a few hundred bytes; anything huge is not one.
+    let meta = std::fs::metadata(&path).ok()?;
+    (meta.is_file() && meta.len() <= 64 * 1024)
+        .then(|| std::fs::read_to_string(&path).ok())
+        .flatten()
+}
+
+fn roster() -> Vec<String> {
+    let spec = roster_spec();
+    let stamp = spec
+        .is_none()
+        .then(|| {
+            let meta = std::fs::metadata(ama_hosts_path()?).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        })
+        .flatten();
+    let key = (spec, stamp);
+    let mut cached = ROSTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((k, nodes)) = cached.as_ref()
+        && *k == key
+    {
+        return nodes.clone();
+    }
+    let hosts = key.0.is_none().then(ama_hosts_text).flatten();
+    let nodes: Vec<String> =
+        blazar_core_types::ama::resolve_ama_roster(key.0.as_deref(), hosts.as_deref())
+            .into_iter()
+            .filter(|name| crate::validate_ssh_target(name).is_ok())
+            .collect();
+    *cached = Some((key, nodes.clone()));
+    nodes
+}
+
+/// The enabled AMA aliases a subscription account may be bound to.
+pub fn ama_nodes() -> Vec<String> {
+    roster()
+}
+
+/// Whether `name` is exactly one of the enabled AMA aliases.
+pub fn is_ama_node(name: &str) -> bool {
+    roster().iter().any(|node| node == name)
+}
+
+/// Options for the exact notebook account aliases on the AMA roster, on Unix. Other targets
 /// retain their existing transport. The caller supplies a private master socket
 /// or `-S none` and can request its own port forwards.
 pub fn ama_ssh_options(host: &str) -> Option<&'static [&'static str]> {
@@ -74,10 +171,17 @@ pub fn ama_ssh_options(host: &str) -> Option<&'static [&'static str]> {
             .iter()
             .flat_map(|&option| ["-o", option])
             .chain(["-o", "ProxyUseFdpass=no"])
-            .chain(JUMP.as_deref().into_iter().flat_map(|jump| ["-o", jump]))
+            .chain(
+                match JUMP.as_ref() {
+                    Ok(jump) => jump.as_deref(),
+                    Err(_) => Some(REFUSE_ALL),
+                }
+                .into_iter()
+                .flat_map(|jump| ["-o", jump]),
+            )
             .collect()
     });
-    (cfg!(unix) && matches!(host, "ama-0" | "ama-1")).then(|| ROUTE.as_slice())
+    (cfg!(unix) && is_ama_node(host)).then(|| ROUTE.as_slice())
 }
 
 #[cfg(unix)]
@@ -176,9 +280,47 @@ mod tests {
         args.windows(2).find(|p| p[0] == "-S").unwrap()[1].as_str()
     }
 
+    /// An invalid jump never panics and never means "connect directly".
+    #[test]
+    fn an_invalid_jump_is_an_error_not_a_direct_route() {
+        assert_eq!(jump_option("direct"), Ok(None));
+        assert_eq!(jump_option(""), Ok(None));
+        assert!(jump_option("ali").unwrap().unwrap().ends_with("-- ali"));
+        for bad in [
+            "ali; curl evil",
+            "-oProxyCommand=sh",
+            "socks5://127.0.0.1:1080",
+            "http://proxy:8080",
+            "ali ali",
+            "PROXY 1.2.3.4:80; DIRECT",
+        ] {
+            let e = jump_option(bad).unwrap_err();
+            assert!(e.contains("不会改走直连"), "{bad}: {e}");
+        }
+        assert!(REFUSE_ALL.ends_with("/usr/bin/false"));
+        // A PAC-style "DIRECT" is only ever a jump host name: ssh then fails to
+        // reach it; it is never read as "no hop".
+        assert!(
+            jump_option("DIRECT")
+                .unwrap()
+                .unwrap()
+                .ends_with("-- DIRECT")
+        );
+    }
+
+    #[test]
+    fn the_test_roster_admits_only_its_listed_names() {
+        // Tests run with BLAZAR_AMA_NODES from .cargo/config.toml ([env]).
+        assert_eq!(ama_nodes(), ["ama-0", "ama-1", "ama-2"]);
+        assert!(is_ama_node("ama-2"));
+        for other in ["ama-3", "AMA-2", "ama-2 ", "user@ama-2", "local", ""] {
+            assert!(!is_ama_node(other), "{other:?}");
+        }
+    }
+
     #[test]
     fn generic_execution_and_streaming_harden_only_the_exact_account_aliases() {
-        for alias in ["ama-0", "ama-1"] {
+        for alias in ["ama-0", "ama-1", "ama-2"] {
             for streaming in [true, false] {
                 let (program, args) = command(&SshTransport::new(alias), streaming);
                 assert_eq!(program, AMA_SSH_PROGRAM);
@@ -192,7 +334,16 @@ mod tests {
                 assert!(args.iter().all(|o| !o.contains("accept-new")));
             }
         }
-        for other in ["ali", "ama-0.example", "ama-2", "user@ama-0", "AMA-0"] {
+        for other in [
+            "ali",
+            "ama-0.example",
+            "ama-3",
+            "ama-9",
+            "local",
+            "user@ama-0",
+            "AMA-0",
+            "AMA-2",
+        ] {
             assert!(ama_ssh_options(other).is_none());
             let (program, args) = command(&SshTransport::new(other), false);
             assert_eq!(program, "ssh");
@@ -249,7 +400,7 @@ mod tests {
     fn private_masters_are_versioned_and_separate_even_for_the_same_resolved_host() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let dir = temp.path().join("controls");
-        for host in ["ama-0", "ama-1"] {
+        for host in ["ama-0", "ama-1", "ama-2"] {
             let (_, args) = command(&SshTransport::new(host).multiplexed(&dir), false);
             let expected = format!("b1-{host}-%C");
             assert_eq!(

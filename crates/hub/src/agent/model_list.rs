@@ -295,7 +295,7 @@ pub async fn last_runs(st: &Shared, node: &str, installed: Option<i64>) -> HashM
                     s.created_at AS created_at
              FROM sessions s JOIN events e ON e.session_id = s.id
              WHERE COALESCE(s.node, 'local') = ?1 AND s.created_at > ?2
-               AND e.payload LIKE '{\"type\":\"session_started\"%'
+               AND e.type = 'session_started'
            ) x
            WHERE x.asked IN ('fable', 'opus', 'sonnet', 'haiku') AND x.model IS NOT NULL
          ) WHERE rn = 1",
@@ -448,7 +448,7 @@ pub async fn workspace_models(
         .clone()
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| "claude".to_owned());
-    if !matches!(runtime.as_str(), "claude" | "droid" | "devin") {
+    if !matches!(runtime.as_str(), "claude" | "droid" | "devin" | "codex") {
         return Ok(Json(crate::api::fixed_models(&runtime)));
     }
     let (node, _) = crate::api::locate(&st, &ws).await?;
@@ -460,6 +460,20 @@ pub async fn workspace_models(
     if runtime == "droid" {
         return Ok(Json(
             crate::agent::droid_models::models(&st, &run_node).await,
+        ));
+    }
+    if runtime == "codex" {
+        // Same machine and the same CODEX_HOME the session would get. A
+        // remote Codex is asked without the account (that needs the proxy
+        // tunnel); its own built-in catalogue is the fallback there.
+        let account = q.account.as_deref().filter(|a| !a.is_empty());
+        let home = if run_node == "local" {
+            crate::agent::codex_models::account_home(&st, &run_node, account, None).await
+        } else {
+            None
+        };
+        return Ok(Json(
+            crate::agent::codex_models::models(&st, &run_node, home, q.refresh).await,
         ));
     }
     if runtime == "devin" {

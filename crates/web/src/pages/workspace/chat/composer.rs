@@ -18,7 +18,9 @@ use crate::storage;
 use super::dock::Dock;
 use super::state::{ACC_RUNTIMES, Attach, Chat};
 
+mod draft;
 mod fit;
+mod height;
 mod pickers;
 mod presentation;
 mod queue;
@@ -240,27 +242,97 @@ pub fn Composer(
     let bar = NodeRef::<html::Div>::new();
     fit::keep_fitting(bar);
 
-    let grow = move || {
-        if let Some(t) = ta.try_get_untracked().flatten() {
+    // 支持 `field-sizing: content` 时高度交给 CSS（chat.css 里的 .prompt）。旧内核才用 JS 量，
+    // 而且只有这一处：草稿一变（打字、发送清空、插入引用都算）就排到下一帧量一次，
+    // 只在内容跨过行高边界时写高度（规则见 composer/height.rs）。
+    let sized_by_css =
+        web_sys::css::supports_with_value("field-sizing", "content").unwrap_or(false);
+    if !sized_by_css {
+        // 写上去的高度；None 表示自然高度。
+        let written = StoredValue::new(None::<i32>);
+        let shrunk = StoredValue::new(false);
+        let queued = StoredValue::new(false);
+        let grow = move || {
+            // 这一帧可能落在输入框卸载之后。
+            if queued.try_set_value(false).is_some() {
+                return;
+            }
+            let shrunk = shrunk.try_update_value(std::mem::take).unwrap_or(false);
+            let Some(t) = ta.try_get_untracked().flatten() else {
+                return;
+            };
             let s = web_sys::HtmlElement::style(&t);
-            let _ = s.set_property("height", "auto");
-            let h = t.scroll_height().min(220);
-            let _ = s.set_property("height", &format!("{h}px"));
+            let write = |h: Option<i32>| {
+                let _ = match h {
+                    Some(h) => s.set_property("height", &format!("{h}px")),
+                    None => s.remove_property("height").map(drop),
+                };
+                written.set_value(h);
+            };
+            let explicit = written.get_value().is_some();
+            match height::plan(shrunk, explicit, t.client_height(), t.scroll_height()) {
+                height::Plan::Keep => {}
+                height::Plan::Set(h) if written.get_value() == Some(h) => {}
+                height::Plan::Set(h) => write(Some(h)),
+                height::Plan::Measure => {
+                    let _ = s.set_property("height", "auto");
+                    write(height::after_auto(t.client_height(), t.scroll_height()));
+                }
+            }
+        };
+        Effect::new(move |prev: Option<(usize, usize)>| {
+            let now = chat
+                .prompt
+                .with(|p| (p.len(), p.bytes().filter(|&b| b == b'\n').count()));
+            if prev.is_some_and(|(len, lines)| now.0 < len || now.1 < lines) {
+                shrunk.set_value(true);
+            }
+            if !queued.get_value() {
+                queued.set_value(true);
+                request_animation_frame(grow);
+            }
+            now
+        });
+    }
+
+    // 草稿存 localStorage：攒 250ms 写一次，清空立刻删，卸载、页面隐藏（含重载）前补写。
+    let drafts = StoredValue::new_local(draft::Drafts::default());
+    let draft_timer = StoredValue::new_local(None::<gloo_timers::callback::Timeout>);
+    let save_draft = move || {
+        if let Some(w) = drafts.try_update_value(draft::Drafts::flush).flatten() {
+            write_draft(w);
         }
     };
-    Effect::new(move |_| {
-        chat.prompt.track();
-        request_animation_frame(grow);
-    });
-    Effect::new(move |_| {
+    let flush_draft = move || {
+        draft_timer.try_set_value(None);
+        save_draft();
+    };
+    Effect::new(move |prev: Option<()>| {
         let key = format!("blazar.draft.{}", chat.ws_id());
-        chat.prompt.with(|p| {
-            if p.is_empty() {
-                storage::remove(&key);
-            } else {
-                storage::save_raw(&key, p);
-            }
+        let now = chat.prompt.with(|p| {
+            // 第一次是从 localStorage 读出来的，不用写回去。
+            prev.and_then(|()| drafts.try_update_value(|d| d.changed(&key, p)).flatten())
         });
+        if let Some(w) = now {
+            draft_timer.try_set_value(None);
+            write_draft(w);
+        } else if drafts.try_with_value(draft::Drafts::is_pending) == Some(true) {
+            draft_timer.try_set_value(Some(gloo_timers::callback::Timeout::new(
+                draft::DELAY_MS,
+                save_draft,
+            )));
+        }
+    });
+    let draft_hide = window_event_listener(ev::pagehide, move |_| flush_draft());
+    let draft_hidden = window_event_listener(ev::visibilitychange, move |_| {
+        if document().visibility_state() == web_sys::VisibilityState::Hidden {
+            flush_draft();
+        }
+    });
+    on_cleanup(move || {
+        draft_hide.remove();
+        draft_hidden.remove();
+        flush_draft();
     });
     let recall = StoredValue::new(None::<(usize, String)>);
     let focus = move || {
@@ -569,7 +641,6 @@ pub fn Composer(
         recall.set_value(None);
         let v = event_target_value(&e);
         chat.prompt.set(v.clone());
-        grow();
         let is_slash = v.starts_with('/') && !v.contains(char::is_whitespace);
         if is_slash {
             sel.set(0);
@@ -838,9 +909,16 @@ pub fn Composer(
 
     view! {
         <Show when=move || test_open.get() || chat.block_draft.with(Option::is_some)>
-            <super::super::test_task::TestDialog workspace=chat.ws_id() target=test_target files=chat.files
-                shell_draft=chat.block_draft.with_untracked(|d| d.as_ref().map(|d|d.input.clone()))
-                close=Callback::new(move|()| { test_open.set(false); chat.block_draft.set(None); })/>
+            <super::super::test_task::TestDialog
+                workspace=chat.ws_id()
+                target=test_target
+                files=chat.files
+                shell_draft=chat.block_draft.with_untracked(|d| d.as_ref().map(|d| d.input.clone()))
+                close=Callback::new(move |()| {
+                    test_open.set(false);
+                    chat.block_draft.set(None);
+                })
+            />
         </Show>
         <div
             class="composer"
@@ -866,7 +944,9 @@ pub fn Composer(
                             }
                                 .into_any()
                         }
-                        Some(Pop::Plus) => plus_pop(chat, pop, file_in, test_target, test_open).into_any(),
+                        Some(Pop::Plus) => {
+                            plus_pop(chat, pop, file_in, test_target, test_open).into_any()
+                        }
                         Some(Pop::Mode) => mode_pop(chat, pop).into_any(),
                         Some(Pop::Model) => model_pop(chat, pop).into_any(),
                         Some(Pop::Agent) => agent_pop(chat, pop).into_any(),
@@ -1086,9 +1166,7 @@ pub fn Composer(
             {move || chat.no_agent().then(|| view! { <NoAgent chat /> })}
             <div
                 class="cc-box"
-                hidden=move || {
-                    deciding.get() || failed.with(Option::is_some) || chat.no_agent()
-                }
+                hidden=move || { deciding.get() || failed.with(Option::is_some) || chat.no_agent() }
                 data-bash=move || chat.prompt.with(|p| p.trim_start().starts_with('!')).to_string()
                 on:dragover=move |e: ev::DragEvent| {
                     if e
@@ -1115,21 +1193,38 @@ pub fn Composer(
                 }
             >
                 <Tray chat log_h />
-                {move || chat.selected_claude_account().and_then(|a| {
-                    let hint = a.registration_needed()?;
-                    Some(view! {
-                        <div class="muted small" role="status">
-                            {format!("「{}」已导入，待登记。{hint} ", a.label)}
-                            <a href=a.registration_url()>"登记此账号"</a>
-                        </div>
-                    })
-                })}
+                {move || {
+                    chat.selected_claude_account()
+                        .and_then(|a| {
+                            let hint = a.registration_needed()?;
+                            Some(
+                                view! {
+                                    <div class="muted small" role="status">
+                                        {format!(
+                                            "「{}」已导入，待登记。{hint} ",
+                                            a.label,
+                                        )}
+                                        <a href=a.registration_url()>"登记此账号"</a>
+                                    </div>
+                                },
+                            )
+                        })
+                }}
                 {move || {
                     let reason = chat.account_block_reason()?;
-                    if chat.selected_claude_account().is_some_and(|a| a.registration_needed().is_some()) {
+                    if chat
+                        .selected_claude_account()
+                        .is_some_and(|a| a.registration_needed().is_some())
+                    {
                         return None;
                     }
-                    Some(view! { <div class="muted small" role="status">{reason}</div> })
+                    Some(
+                        view! {
+                            <div class="muted small" role="status">
+                                {reason}
+                            </div>
+                        },
+                    )
                 }}
                 {move || {
                     let list = chat.attach.get();
@@ -1483,7 +1578,10 @@ pub fn Composer(
                         }}
                         <button
                             class="cb-send"
-                            disabled=move || !stop_mode() && chat.account_block_reason().is_some() && !chat.prompt.with(|p| p.trim_start().starts_with('!'))
+                            disabled=move || {
+                                !stop_mode() && chat.account_block_reason().is_some()
+                                    && !chat.prompt.with(|p| p.trim_start().starts_with('!'))
+                            }
                             data-mode=move || if stop_mode() { "stop" } else { "send" }
                             data-busy=move || (chat.busy.get() > 0).to_string()
                             data-pmode=move || chat.effective_mode().map(|m| m.0).unwrap_or("")
@@ -1533,6 +1631,13 @@ pub fn Composer(
                 </div>
             </div>
         </div>
+    }
+}
+
+fn write_draft(w: draft::Write) {
+    match w {
+        draft::Write::Save(key, text) => storage::save_raw(&key, &text),
+        draft::Write::Remove(key) => storage::remove(&key),
     }
 }
 

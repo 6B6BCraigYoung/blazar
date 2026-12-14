@@ -148,7 +148,7 @@ pub async fn detail(State(st): State<Shared>, Path(id): Path<String>) -> Respons
                     (SELECT MIN(e.ts) FROM events e WHERE e.session_id = s.id) AS first_at,
                     (SELECT MAX(e.ts) FROM events e WHERE e.session_id = s.id) AS last_at,
                     (SELECT e.payload FROM events e WHERE e.session_id = s.id
-                       AND e.payload LIKE '%token_usage%' ORDER BY e.seq DESC LIMIT 1) AS usage
+                       AND e.type = 'token_usage' ORDER BY e.seq DESC LIMIT 1) AS usage
              FROM sessions s WHERE COALESCE(s.thread_id, s.id) = ?1 ORDER BY s.created_at",
         )
         .bind(thread)
@@ -716,7 +716,7 @@ pub async fn on_run_finished(st: Shared, sid: SessionId, status: &'static str) {
 
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT payload FROM events WHERE session_id = ?1
-           AND (payload LIKE '%assistant_message%' OR payload LIKE '%\"finished\"%')
+           AND type IN ('assistant_message', 'finished')
          ORDER BY seq DESC LIMIT 6",
     )
     .bind(sid.to_string())

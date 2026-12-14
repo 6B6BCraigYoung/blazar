@@ -114,7 +114,11 @@ pub(super) async fn recheck(st: &Shared, only_stale: bool, provider: Option<&str
 pub async fn check_on_start(st: Shared) {
     super::mode::spread_subscription_endpoints(&st).await;
     for a in super::all(&st, None).await {
-        if let Some(e) = a.endpoint.as_ref().filter(|e| super::endpoint::points_at_anthropic(&e.base_url)) {
+        if let Some(e) = a
+            .endpoint
+            .as_ref()
+            .filter(|e| super::endpoint::points_at_anthropic(&e.base_url))
+        {
             tracing::error!(
                 target: "blazar::accounts",
                 "账号「{}」的接口地址 {} 直接指向 Anthropic，违反“Claude 只从账号的 AMA 出去”；配置保留未改，请改成经 AMA 的地址",
@@ -234,8 +238,7 @@ async fn check_as(st: &Shared, a: &Account, just_signed_in: bool) -> Option<Acco
     if st.services == crate::services::Services::Isolated {
         return None;
     }
-    if a.provider == "claude" || QUOTA_ONLY.contains(&a.provider.as_str())
-    {
+    if a.provider == "claude" || QUOTA_ONLY.contains(&a.provider.as_str()) {
         return get(st, &a.id).await;
     }
     if a.kind == "endpoint" {

@@ -6,7 +6,7 @@ use axum::routing::{delete, get, post, put};
 use super::{
     AppState, accounts, agents, analytics, api, asset, auth, autopilot, bots, catalog, chat,
     checkpoint, failures, git, inbox, library, mesh, model_list, office, remote_cli, review,
-    routing, rules, scripts, sims, skillhub, snippets, tasks, titles, v2_redirect, web,
+    routing, rules, scopes, scripts, sims, skillhub, snippets, tasks, titles, v2_redirect, web,
 };
 
 pub fn build_router(st: Arc<AppState>) -> Router {
@@ -176,6 +176,10 @@ pub fn build_router(st: Arc<AppState>) -> Router {
             get(api::workspace_file).put(api::workspace_file_write),
         )
         .route("/api/workspaces/{id}/rename", post(api::workspace_rename))
+        .route(
+            "/api/workspaces/{id}/relocate",
+            post(api::relocate_workspace),
+        )
         .route("/api/workspaces/{id}/remove", post(api::workspace_remove))
         .route("/api/workspaces/{id}/diff", get(api::workspace_diff))
         .route("/api/workspaces/{id}/discard", post(git::discard::discard))
@@ -301,6 +305,11 @@ pub fn build_router(st: Arc<AppState>) -> Router {
         .route("/api/asks/{id}/close", post(api::close_ask))
         .route("/api/approval-rules", get(rules::list).post(rules::create))
         .route(
+            "/api/approval-scopes",
+            get(scopes::list).post(scopes::request),
+        )
+        .route("/api/approval-scopes/{id}", delete(scopes::revoke))
+        .route(
             "/api/approval-rules/{id}",
             put(rules::toggle).delete(rules::delete),
         )
@@ -309,7 +318,10 @@ pub fn build_router(st: Arc<AppState>) -> Router {
             "/api/snippets/{id}",
             put(snippets::update).delete(snippets::delete),
         )
-        .route("/api/workspaces/{id}/queue", get(chat::list).put(chat::put_bound))
+        .route(
+            "/api/workspaces/{id}/queue",
+            get(chat::list).put(chat::put_bound),
+        )
         .route("/api/workspaces/{id}/queue/{qid}", delete(chat::remove))
         .route("/api/workspaces/{id}/queue/{qid}/steer", post(chat::steer))
         .route(
@@ -344,7 +356,10 @@ pub fn build_router(st: Arc<AppState>) -> Router {
         .route("/api/workspaces/{id}/context/{kind}", put(api::put_context))
         .route("/api/sessions/{id}/events", get(api::session_events))
         .route("/api/sessions/{id}/interrupt", post(api::interrupt))
-        .route("/api/sessions/{id}/end-background", post(api::end_background))
+        .route(
+            "/api/sessions/{id}/end-background",
+            post(api::end_background),
+        )
         .route("/api/usage", get(api::usage))
         .route("/api/accounts", get(accounts::list).post(accounts::create))
         .route("/api/accounts/mode", put(accounts::set_mode))
@@ -395,6 +410,7 @@ pub fn build_router(st: Arc<AppState>) -> Router {
             put(accounts::update).delete(accounts::remove),
         )
         .route("/api/accounts/{id}/check", post(accounts::check_one))
+        .route("/api/accounts/{id}/verify", post(accounts::verify_one))
         .route("/api/accounts/{id}/token", put(accounts::set_token))
         .route(
             "/api/accounts/{id}/native-recovery",

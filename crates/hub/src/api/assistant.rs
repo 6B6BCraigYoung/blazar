@@ -97,9 +97,7 @@ async fn summary(st: &AppState, thread: &str) -> String {
     let payload: Option<String> = sqlx::query_scalar(
         "SELECT (SELECT e.payload FROM events e
                   WHERE e.session_id = x.id AND e.parent_tool_id IS NULL
-                    AND (e.payload LIKE '{\"type\":\"assistant_message\"%'
-                      OR e.payload LIKE '{\"type\":\"finished\"%'
-                      OR e.payload LIKE '{\"type\":\"user_message\"%')
+                    AND e.type IN ('assistant_message', 'finished', 'user_message')
                   ORDER BY e.seq DESC LIMIT 1) AS payload
          FROM sessions x
          WHERE COALESCE(x.thread_id, x.id) = ?1 AND payload IS NOT NULL

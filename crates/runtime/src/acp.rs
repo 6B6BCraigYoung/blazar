@@ -177,10 +177,14 @@ pub fn set_mode(session: &str, mode: &str, id: &str) -> Option<String> {
 
 #[must_use]
 pub fn set_model(session: &str, model: &str) -> Option<String> {
+    set_model_with_id(session, model, MODEL_ID)
+}
+
+pub fn set_model_with_id(session: &str, model: &str, id: &str) -> Option<String> {
     let model = model.trim();
     (!model.is_empty()).then(|| {
         request(
-            MODEL_ID,
+            id,
             "session/set_config_option",
             json!({ "sessionId": session, "configId": "model", "value": model }),
         )
@@ -270,6 +274,8 @@ pub fn unsupported_reply(raw_request: &str) -> Option<String> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Ids {
     pub session: Option<String>,
+    pub model_ready: bool,
+    pub model_rejected: bool,
     pub prompt_done: bool,
     pub request: bool,
     /// `initialize` answered: the session can be opened now.
@@ -303,6 +309,8 @@ pub fn ids(line: &str) -> Ids {
             out.session = Some(s.to_owned());
         }
     }
+    out.model_rejected = id == MODEL_ID && v.get("error").is_some();
+    out.model_ready = id == MODEL_ID && v.get("result").is_some() && v.get("error").is_none();
     out.prompt_done = id.starts_with(PROMPT_PREFIX);
     out
 }
@@ -322,6 +330,7 @@ pub struct State {
     session: Option<String>,
     model: Option<String>,
     mode: Option<String>,
+    model_options: Vec<String>,
     text: String,
     thought: String,
     last_text: Option<String>,
@@ -343,6 +352,9 @@ fn diff_of(content: &Value) -> Option<&Value> {
 
 #[must_use]
 pub fn tool(name: &str, kind: &str, raw: &Value, content: &Value) -> (String, Value) {
+    if name.starts_with("mcp__") {
+        return (name.to_owned(), raw.clone());
+    }
     let path = || s(raw, "file_path").or_else(|| s(raw, "path"));
     let query = || s(raw, "pattern").or_else(|| s(raw, "query"));
     let mapped = match (name, kind) {
@@ -507,6 +519,16 @@ fn started(state: &State) -> Vec<EntryKind> {
 }
 
 fn open(state: &mut State, r: &Value, session: String) -> Vec<EntryKind> {
+    state.model_options = r["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| o["id"] == "model")
+        .and_then(|o| o["options"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|o| s(o, "value"))
+        .collect();
     state.open = true;
     state.session = Some(session);
     state.model = config_value(&r["configOptions"], "model");
@@ -543,9 +565,22 @@ fn response(state: &mut State, v: &Value, id: &str) -> Vec<EntryKind> {
         }
         return match id {
             INIT_ID | NEW_ID => vec![EntryKind::Finished(Outcome::Failed { message })],
-            MODEL_ID => vec![EntryKind::Notice {
-                message: format!("Devin kept its current model: {message}"),
-            }],
+            MODEL_ID => {
+                state.ended = true;
+                let message = format!(
+                    "Devin rejected the model: {message}. Available ACP model values: {}",
+                    state.model_options.join(", ")
+                );
+                vec![
+                    EntryKind::Error {
+                        message: message.clone(),
+                    },
+                    EntryKind::InputConsumed {
+                        text: String::new(),
+                    },
+                    EntryKind::Finished(Outcome::Failed { message }),
+                ]
+            }
             _ if id.starts_with(LOAD_PREFIX) => {
                 vec![EntryKind::Finished(Outcome::Failed { message })]
             }
@@ -609,7 +644,9 @@ fn permission(state: &mut State, v: &Value, rid: &str) -> Vec<EntryKind> {
         None => match s(&call["_meta"], "cognition.ai/editableCommand") {
             Some(command) => ("Bash".to_owned(), json!({ "command": command })),
             None => tool(
-                "",
+                call["_meta"]["cognition.ai/inferenceToolName"]
+                    .as_str()
+                    .unwrap_or_default(),
                 call["kind"].as_str().unwrap_or_default(),
                 call.get("rawInput").unwrap_or(&Value::Null),
                 call.get("content").unwrap_or(&Value::Null),

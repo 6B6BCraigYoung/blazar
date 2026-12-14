@@ -161,6 +161,12 @@ pub(crate) async fn detached_plan(
         "--workspace-grant",
         workspace_grant,
     ]);
+    // The helper decides on its own whether the account's AMA is enabled; it
+    // gets exactly the Hub's roster, not whatever its environment holds.
+    spec = spec.env(
+        blazar_core_types::ama::AMA_NODES_ENV,
+        blazar_transport::ama_nodes().join(","),
+    );
     if writable {
         spec.args.push("--writable".into());
     }

@@ -19,6 +19,7 @@ mod mode;
 mod probe;
 mod quota;
 pub mod selection;
+mod verify;
 
 pub use endpoint::{Endpoint, KEY_FILE};
 pub use failover::{
@@ -26,20 +27,24 @@ pub use failover::{
 };
 pub use login::{LoginQuery, login_ws, node_login_ws};
 pub use manage::{
-    LocalSubscriptionImport, NewAccount, NewToken, PLANS, Patch, check_all, check_one, clear_model_block, create, import_subscription, list,
-    recover_native, remove, set_token, update, valid_token,
+    LocalSubscriptionImport, NewAccount, NewToken, PLANS, Patch, check_all, check_one,
+    clear_model_block, create, import_subscription, list, recover_native, remove, set_token,
+    update, valid_token,
 };
 pub use mode::{GlobalBody, Mode, global_get, global_put, set_mode};
 pub use probe::{
     FRESH_HOURS, Probe, check_on_start, fresh, parse_claude_status, parse_codex_status, probe,
 };
+#[cfg(test)]
+pub use quota::vouch_direct_egress_for_test;
 pub use quota::{
-    Quota, cli_models, note_cli_models, note_quota_headers, parse_codex_rate_limits, parse_oauth_usage, parse_quota_headers,
-    quota, quota_all,
+    Quota, cli_models, note_cli_models, note_quota_headers, parse_codex_rate_limits,
+    parse_oauth_usage, parse_quota_headers, quota, quota_all, verify_direct_egress,
 };
 pub use selection::{
     Candidate, Chosen, SeatInfo, Window, best, model_family, outlook, resolve, score, seats,
 };
+pub use verify::{Outcome as VerifyOutcome, Verdict, verify_one};
 
 pub const PROVIDERS: &[&str] = &["claude", "codex"];
 
@@ -199,7 +204,8 @@ pub fn native_binding_tag(
 }
 
 pub(crate) fn valid_native_identity(dir: &str, email: &str) -> bool {
-    manage::valid_native_dir(dir) && (email.is_empty() || manage::native_email(email).as_deref() == Some(email))
+    manage::valid_native_dir(dir)
+        && (email.is_empty() || manage::native_email(email).as_deref() == Some(email))
 }
 
 impl Account {
@@ -214,7 +220,9 @@ impl Account {
         }
         Some(native_binding_tag(
             &self.id,
-            self.egress_node.as_deref().filter(|n| matches!(*n,"ama-0" | "ama-1"))?,
+            self.egress_node
+                .as_deref()
+                .filter(|n| crate::link::is_ama(n))?,
             dir,
             email,
             self.workspace_grant_revision,

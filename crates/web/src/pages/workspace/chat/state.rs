@@ -5,6 +5,7 @@ use leptos::prelude::*;
 
 use crate::api::Accounts;
 use crate::chat_model::{Model, Row, Transcript};
+use crate::refresh_gate::RefreshGate;
 use crate::storage;
 
 use super::super::diff_panel::{Comment, DiffState};
@@ -102,6 +103,7 @@ pub struct Chat {
     pub no_local_agent: RwSignal<bool>,
     pub profiles: RwSignal<Vec<Profile>>,
     pub accounts: RwSignal<Option<Accounts>>,
+    accounts_fetch: StoredValue<RefreshGate>,
     pub models: RwSignal<HashMap<String, ModelList>>,
     pub models_busy: RwSignal<HashSet<String>>,
     pub catalog: RwSignal<Option<Catalog>>,
@@ -128,7 +130,8 @@ impl Chat {
     ) -> Self {
         let view = RwSignal::new(None::<String>);
         let threads = RwSignal::new(Vec::<Thread>::new());
-        let running = Signal::derive(move || {
+        // A refreshed thread list need not rebuild the transcript if liveness is unchanged.
+        let running = Memo::new(move |_| {
             let Some(id) = view.get() else {
                 return false;
             };
@@ -145,7 +148,7 @@ impl Chat {
             files,
             diff,
             git,
-            running,
+            running: running.into(),
             show_aux,
             show_diff,
             tabs: RwSignal::new(Vec::new()),
@@ -208,6 +211,7 @@ impl Chat {
             no_local_agent: RwSignal::new(false),
             profiles: RwSignal::new(Vec::new()),
             accounts: RwSignal::new(None),
+            accounts_fetch: StoredValue::new(RefreshGate::default()),
             models: RwSignal::new(HashMap::new()),
             models_busy: RwSignal::new(HashSet::new()),
             catalog: RwSignal::new(None),

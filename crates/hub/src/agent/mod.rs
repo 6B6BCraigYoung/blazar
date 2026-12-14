@@ -7,6 +7,7 @@ pub mod brief;
 pub mod catalog;
 pub mod chat;
 pub mod checkpoint;
+pub mod codex_models;
 pub mod codex_proxy;
 pub mod devin_models;
 pub mod droid_models;

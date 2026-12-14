@@ -211,11 +211,15 @@ mod spread_tests {
     async fn a_pinned_subscription_endpoint_becomes_auto_once() {
         let (_tmp, st) = state().await;
         endpoint(&st, "ep-ama-b", true).await;
-        crate::office::kv_put(&st, &mode_key("claude"), &json!("ep-ama-b")).await.unwrap();
+        crate::office::kv_put(&st, &mode_key("claude"), &json!("ep-ama-b"))
+            .await
+            .unwrap();
         spread_subscription_endpoints(&st).await;
         assert_eq!(mode_of(&st, "claude").await, "auto");
         // The user picks a single account again later: it stays.
-        crate::office::kv_put(&st, &mode_key("claude"), &json!("ep-ama-b")).await.unwrap();
+        crate::office::kv_put(&st, &mode_key("claude"), &json!("ep-ama-b"))
+            .await
+            .unwrap();
         spread_subscription_endpoints(&st).await;
         assert_eq!(mode_of(&st, "claude").await, "ep-ama-b");
     }
@@ -224,7 +228,9 @@ mod spread_tests {
     async fn other_modes_are_left_alone() {
         let (_tmp, st) = state().await;
         endpoint(&st, "deepseek", false).await;
-        crate::office::kv_put(&st, &mode_key("claude"), &json!("deepseek")).await.unwrap();
+        crate::office::kv_put(&st, &mode_key("claude"), &json!("deepseek"))
+            .await
+            .unwrap();
         spread_subscription_endpoints(&st).await;
         assert_eq!(mode_of(&st, "claude").await, "deepseek");
     }

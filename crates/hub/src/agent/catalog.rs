@@ -167,7 +167,7 @@ async fn catalog_for(
             "SELECT e.payload FROM sessions_at_current_location s JOIN events e ON e.session_id=s.id
              WHERE s.workspace_id=? AND s.account_id=? AND s.claude_credential_tag=? AND s.claude_execution_node=?
                AND (? IS NULL OR COALESCE(s.thread_id,s.id)=?)
-               AND json_extract(e.payload,'$.type')='session_started'
+               AND e.type='session_started'
              ORDER BY s.created_at DESC,e.seq DESC LIMIT 1",
         )
         .bind(workspace?)

@@ -49,11 +49,11 @@ mod git_preferences;
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod home_rows;
+#[cfg(target_arch = "wasm32")]
+mod images_js;
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod inbox_sort;
-#[cfg(target_arch = "wasm32")]
-mod images_js;
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod link_state;
@@ -81,6 +81,8 @@ mod queue_note;
 mod realtime;
 #[cfg(target_arch = "wasm32")]
 mod refocus;
+#[cfg(any(target_arch = "wasm32", test))]
+mod refresh_gate;
 #[cfg(target_arch = "wasm32")]
 mod rt_logo;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -103,6 +105,9 @@ mod version_check;
 mod vocab;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod vocab_en;
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod workspace_missing;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {

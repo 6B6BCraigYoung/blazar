@@ -54,7 +54,15 @@ async fn call(app: &axum::Router, method: &str, path: &str, body: Value) -> (Sta
     )
 }
 
+/// Folders the tests use; create_workspace refuses a folder that is missing.
+fn make_folders() {
+    for d in ["parent", "other", "child", "glance", "long", "listed"] {
+        std::fs::create_dir_all(format!("/tmp/blazar-child-ws-tests/{d}")).unwrap();
+    }
+}
+
 async fn workspace(app: &axum::Router, path: &str, name: &str) -> String {
+    make_folders();
     let (status, body) = call(
         app,
         "POST",
@@ -69,14 +77,14 @@ async fn workspace(app: &axum::Router, path: &str, name: &str) -> String {
 #[tokio::test]
 async fn a_child_cannot_take_over_another_workspace() {
     let (_dir, state, app) = fixture().await;
-    let parent = workspace(&app, "/srv/parent", "主控").await;
-    let other = workspace(&app, "/srv/other", "别的").await;
+    let parent = workspace(&app, "/tmp/blazar-child-ws-tests/parent", "主控").await;
+    let other = workspace(&app, "/tmp/blazar-child-ws-tests/other", "别的").await;
 
     let (status, _) = call(
         &app,
         "POST",
         &format!("/api/workspaces/{parent}/children"),
-        json!({"node":"local","path":"/srv/other/"}),
+        json!({"node":"local","path":"/tmp/blazar-child-ws-tests/other/"}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -92,7 +100,7 @@ async fn a_child_cannot_take_over_another_workspace() {
         &app,
         "POST",
         &format!("/api/workspaces/{parent}/children"),
-        json!({"node":"local","path":"/srv/child"}),
+        json!({"node":"local","path":"/tmp/blazar-child-ws-tests/child"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{child}");
@@ -103,7 +111,7 @@ async fn a_child_cannot_take_over_another_workspace() {
         &app,
         "POST",
         &format!("/api/workspaces/{parent}/children"),
-        json!({"node":"local","path":"/srv/child"}),
+        json!({"node":"local","path":"/tmp/blazar-child-ws-tests/child"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{again}");
@@ -113,7 +121,7 @@ async fn a_child_cannot_take_over_another_workspace() {
 #[tokio::test]
 async fn glance_reports_the_newest_prompt_and_reply_of_a_workspace() {
     let (_dir, state, app) = fixture().await;
-    let ws = workspace(&app, "/srv/glance", "看一眼").await;
+    let ws = workspace(&app, "/tmp/blazar-child-ws-tests/glance", "看一眼").await;
     let pool = state.db.pool();
     sqlx::query(
         "INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at)
@@ -169,7 +177,7 @@ async fn glance_reports_the_newest_prompt_and_reply_of_a_workspace() {
 #[tokio::test]
 async fn glance_reads_back_past_a_long_run_to_its_prompt() {
     let (_dir, state, app) = fixture().await;
-    let ws = workspace(&app, "/srv/long", "长跑").await;
+    let ws = workspace(&app, "/tmp/blazar-child-ws-tests/long", "长跑").await;
     let pool = state.db.pool();
     sqlx::query(
         "INSERT INTO sessions (id, workspace_id, runtime_kind, status, created_at)
@@ -229,7 +237,7 @@ async fn glance_reads_back_past_a_long_run_to_its_prompt() {
 #[tokio::test]
 async fn workspaces_and_nodes_are_listed_on_their_own() {
     let (_dir, _state, app) = fixture().await;
-    let id = workspace(&app, "/srv/listed", "列出来").await;
+    let id = workspace(&app, "/tmp/blazar-child-ws-tests/listed", "列出来").await;
     let (status, workspaces) = call(&app, "GET", "/api/workspaces", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     let workspaces = workspaces.as_array().unwrap();

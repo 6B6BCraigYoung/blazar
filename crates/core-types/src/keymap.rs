@@ -93,6 +93,7 @@ pub const RESERVED: &[(&str, &str)] = &[
     ("Mod+Tab", "切换应用"),
     ("Mod+`", "切换窗口"),
     ("Mod+Space", "聚焦搜索"),
+    ("Mod+R", "重新加载界面"),
     ("Mod+Shift+3", "截屏"),
     ("Mod+Shift+4", "截屏"),
     ("Mod+Shift+5", "截屏"),

@@ -100,14 +100,34 @@ pub struct AppTurn {
     /// ACP: the `session/new`/`session/load` line, held until `initialize` answers.
     pub open: Option<(String, String)>,
     pub steers: std::collections::HashMap<String, (String, Vec<ImageInput>)>,
+    /// The session's permission mode now. Codex: every `turn/start` carries it.
     pub mode: Option<String>,
+    /// Codex: the sandbox policy the app server reported for the thread.
+    pub sandbox: Option<serde_json::Value>,
     pub model: Option<String>,
+    pub pending_model_prompt: Option<(String, String)>,
     pub outstanding: u32,
 }
 
+impl AppTurn {
+    /// Codex: the sandbox and approval policy a new turn starts with.
+    #[must_use]
+    pub fn turn_policy(&self) -> serde_json::Value {
+        blazar_runtime::codex_app::turn_policy(self.mode.as_deref(), self.sandbox.as_ref())
+    }
+}
+
+/// Only the session's own thread moves its turn: a sub-agent's turn starting
+/// or ending must not be steered, interrupted or taken for the end of the turn.
 pub fn apply_ids(app: &mut AppTurn, ids: &blazar_runtime::codex_app::Ids) {
     if let Some(t) = &ids.thread {
         app.thread = Some(t.clone());
+    }
+    if let Some(sandbox) = &ids.sandbox {
+        app.sandbox = Some(sandbox.clone());
+    }
+    if !ids.main_turn(app.thread.as_deref()) {
+        return;
     }
     if let Some(t) = &ids.turn {
         app.turn = Some(t.clone());
@@ -132,12 +152,12 @@ async fn retry_steer(ctx: &Ctx, line: &str) {
         let mut s = ctx.live.state.lock().await;
         let pending = s.app.steers.remove(cid);
         match (v.get("error").is_some(), pending, s.app.thread.clone()) {
-            (true, Some(p), Some(thread)) => Some((thread, p)),
+            (true, Some(p), Some(thread)) => Some((thread, p, s.app.turn_policy())),
             _ => None,
         }
     };
-    if let Some((thread, (text, images))) = retry {
-        let json = blazar_runtime::codex_app::turn_start(&thread, &text, &images, cid);
+    if let Some((thread, (text, images), policy)) = retry {
+        let json = blazar_runtime::codex_app::turn_start(&thread, &text, &images, cid, &policy);
         if let Err(e) = ctx.live.run.append(&format!("t-{cid}"), &json).await {
             tracing::warn!(target: "blazar::run", "插话没赶上这一轮，另起一轮也失败了：{e}");
         }
@@ -163,19 +183,31 @@ async fn drive_app(ctx: &Ctx, line: &str) {
         let mut s = ctx.live.state.lock().await;
         apply_ids(&mut s.app, &ids);
         match (s.app.thread.clone(), ids.thread.is_some()) {
-            (Some(thread), true) => s.app.first.take().map(|f| (thread, f)),
+            (Some(thread), true) => s.app.first.take().map(|f| (thread, f, s.app.turn_policy())),
             _ => None,
         }
     };
-    if let Some((thread, (text, images))) = first {
-        let json = blazar_runtime::codex_app::first_turn(&thread, &text, &images, "u-1");
+    if let Some((thread, (text, images), policy)) = first {
+        let json = blazar_runtime::codex_app::first_turn(&thread, &text, &images, "u-1", &policy);
         if let Err(e) = ctx.live.run.append("u-1", &json).await {
             tracing::warn!(target: "blazar::run", "发不出第一轮：{e}");
         }
     }
 }
 
-async fn drive_acp(ctx: &Ctx, line: &str) -> bool {
+async fn saved_acp_opening(
+    st: &Shared,
+    sid: SessionId,
+) -> anyhow::Result<Option<Vec<(String, String)>>> {
+    let saved: Option<String> =
+        sqlx::query_scalar("SELECT lines FROM acp_openings WHERE session_id=?")
+            .bind(sid.to_string())
+            .fetch_optional(st.db.pool())
+            .await?;
+    Ok(saved.map(|json| serde_json::from_str(&json)).transpose()?)
+}
+
+async fn drive_acp(ctx: &Ctx, line: &str) -> anyhow::Result<bool> {
     let ids = blazar_runtime::acp::ids(line);
     if ids.request {
         if let Some(reply) = blazar_runtime::acp::unsupported_reply(line) {
@@ -184,7 +216,7 @@ async fn drive_acp(ctx: &Ctx, line: &str) -> bool {
                 tracing::warn!(target: "blazar::run", "回不了 Devin 的请求：{e}");
             }
         }
-        return true;
+        return Ok(true);
     }
     if ids.initialized {
         let open = ctx.live.state.lock().await.app.open.take();
@@ -193,7 +225,7 @@ async fn drive_acp(ctx: &Ctx, line: &str) -> bool {
         {
             tracing::warn!(target: "blazar::run", "开不了 Devin 会话：{e}");
         }
-        return true;
+        return Ok(true);
     }
     if ids.start_failed {
         // No session came up, so nothing will ever reach this process again:
@@ -205,41 +237,65 @@ async fn drive_acp(ctx: &Ctx, line: &str) -> bool {
                 tracing::warn!(target: "blazar::run", "{sid} 启动失败后结束进程失败：{e}");
             }
         });
-        return true;
+        return Ok(true);
     }
     if let Some(session) = ids.session {
         crate::agent::devin_models::remember(line);
-        let opening = {
-            let mut s = ctx.live.state.lock().await;
-            s.app.thread = Some(session.clone());
-            let first = s.app.first.take();
-            first.map(|(text, images)| {
-                s.app.outstanding += 1;
-                blazar_runtime::acp::opening(
-                    &session,
-                    s.app.mode.as_deref(),
-                    s.app.model.as_deref(),
-                    &text,
-                    &images,
-                    &format!("{}u-1", blazar_runtime::acp::PROMPT_PREFIX),
-                )
-            })
-        };
-        for (id, json) in opening.unwrap_or_default() {
-            if let Err(e) = ctx.live.run.append(&id, &json).await {
-                tracing::warn!(target: "blazar::run", "发不出第一轮：{e}");
-                break;
+        let mut state = ctx.live.state.lock().await;
+        let app = &mut state.app;
+        app.thread = Some(session.clone());
+        let opening = if let Some((text, images)) = &app.first {
+            let lines = blazar_runtime::acp::opening(
+                &session,
+                app.mode.as_deref(),
+                app.model.as_deref(),
+                text,
+                images,
+                &format!("{}u-1", blazar_runtime::acp::PROMPT_PREFIX),
+            );
+            if lines.iter().any(|(id, _)| id == "model") {
+                sqlx::query("INSERT OR REPLACE INTO acp_openings(session_id,lines) VALUES(?,?)")
+                    .bind(ctx.sid.to_string())
+                    .bind(serde_json::to_string(&lines)?)
+                    .execute(ctx.st.db.pool())
+                    .await?;
             }
+            Some(lines)
+        } else {
+            saved_acp_opening(&ctx.st, ctx.sid).await?
+        };
+        if let Some(mut lines) = opening {
+            if lines.iter().any(|(id, _)| id == "model") {
+                app.pending_model_prompt = lines.pop();
+            }
+            for (id, json) in lines {
+                ctx.live.run.append(&id, &json).await?;
+            }
+            app.first = None;
+            app.outstanding = 1;
         }
-        return true;
+        return Ok(true);
+    }
+    if ids.model_ready || ids.model_rejected {
+        let mut state = ctx.live.state.lock().await;
+        if ids.model_ready
+            && let Some((id, json)) = &state.app.pending_model_prompt
+        {
+            ctx.live.run.append(id, json).await?;
+        }
+        sqlx::query("DELETE FROM acp_openings WHERE session_id=?")
+            .bind(ctx.sid.to_string())
+            .execute(ctx.st.db.pool())
+            .await?;
+        state.app.pending_model_prompt = None;
     }
     if ids.prompt_done {
         let mut s = ctx.live.state.lock().await;
         s.app.outstanding = s.app.outstanding.saturating_sub(1);
-        return s.app.outstanding == 0;
+        return Ok(s.app.outstanding == 0);
     }
     crate::agent::devin_models::remember(line);
-    true
+    Ok(true)
 }
 
 pub async fn sessions_in(st: &Shared, ws: WorkspaceId) -> Vec<(SessionId, Option<Arc<Live>>)> {
@@ -305,9 +361,11 @@ async fn has_registered_test(ctx: &Ctx) -> bool {
         "SELECT EXISTS(SELECT 1 FROM workspace_test_sessions s
          JOIN workspace_test_tasks t ON t.workspace_id=s.workspace_id
          JOIN accounts a ON a.id=s.account_id AND a.egress_node=s.claude_execution_node
-         WHERE s.id=? AND a.disabled=0 AND a.status!='logged_out' AND a.native_config_dir IS NOT NULL)",
+         WHERE s.id=? AND a.disabled=0 AND a.status!='logged_out' AND a.native_config_dir IS NOT NULL
+           AND a.egress_node IN (SELECT value FROM json_each(?)))",
     )
     .bind(ctx.sid.to_string())
+    .bind(crate::link::ama_roster_json())
     .fetch_one(ctx.st.db.pool())
     .await
     .unwrap_or(false)
@@ -442,7 +500,7 @@ pub enum Gate {
 impl Gate {
     #[must_use]
     pub fn of(live: &Live, s: &LiveState) -> Self {
-        if !live.interactive {
+        if !live.interactive || s.app.pending_model_prompt.is_some() {
             return Self::Busy;
         }
         if s.eof_sent {
@@ -569,8 +627,7 @@ pub async fn end_background(st: &Shared, sid: SessionId) -> Result<usize, String
 async fn last_event_is_finished(st: &Shared, sid: SessionId) -> bool {
     sqlx::query_scalar::<_, String>(
         "SELECT payload FROM events WHERE session_id = ?1
-           AND (payload LIKE '{\"type\":\"finished\"%' OR payload LIKE '{\"type\":\"user_message\"%'
-                OR payload LIKE '{\"type\":\"assistant_message\"%' OR payload LIKE '{\"type\":\"tool_use\"%')
+           AND type IN ('finished', 'user_message', 'assistant_message', 'tool_use')
          ORDER BY seq DESC LIMIT 1",
     )
     .bind(sid.to_string())
@@ -982,7 +1039,13 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
     }
 
     let turn_over = if ctx.runtime.acp() {
-        drive_acp(ctx, t).await
+        match drive_acp(ctx, t).await {
+            Ok(done) => done,
+            Err(error) => {
+                tracing::warn!(target:"blazar::run","Devin input at offset {at} will be retried: {error}");
+                return Line::Partial;
+            }
+        }
     } else {
         if ctx.runtime.app_server() {
             drive_app(ctx, t).await;
@@ -1008,6 +1071,13 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
     let mut turn_done = state.finished_at.is_some();
     let mut settled = Vec::new();
     for (mut kind, parent) in parsed {
+        if ctx.runtime.app_server()
+            && let EntryKind::Finished(Outcome::Failed { message }) | EntryKind::Error { message } =
+                &mut kind
+            && message.starts_with("workspace routing discovery timed out")
+        {
+            message.push_str(&format!(" [Codex run_node={}]", ctx.node));
+        }
         if state.interrupt_requested
             && matches!(&kind, EntryKind::BackgroundTask { status, .. }
                 if matches!(status.as_str(), "killed" | "stopped"))
@@ -1143,7 +1213,22 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
         }
     }
 
+    let awaiting_model = if p.started.is_some() && ctx.runtime.acp() {
+        let state = ctx.live.state.lock().await;
+        state.app.pending_model_prompt.is_some()
+            || (state.app.model.is_some() && state.app.first.is_some())
+    } else {
+        false
+    };
     for e in &entries {
+        if awaiting_model
+            && !matches!(
+                e.kind,
+                EntryKind::Error { .. } | EntryKind::Finished(Outcome::Failed { .. })
+            )
+        {
+            continue;
+        }
         if let Some(tx) = p.started.take() {
             let verdict = match &e.kind {
                 EntryKind::Finished(Outcome::Failed { message }) | EntryKind::Error { message } => {
@@ -1153,6 +1238,13 @@ async fn process_line(ctx: &Ctx, line: &str, at: u64, p: &mut Progress) -> Line 
             };
             let _ = tx.send(verdict);
         }
+    }
+    if p.started.is_some()
+        && ctx.runtime.acp()
+        && blazar_runtime::acp::ids(t).model_ready
+        && let Some(tx) = p.started.take()
+    {
+        let _ = tx.send(Ok(()));
     }
     let finished = entries
         .iter()
@@ -1379,7 +1471,7 @@ const ABANDON_TIMEOUT: Duration = Duration::from_secs(20);
 async fn last_turn_succeeded(ctx: &Ctx) -> Option<bool> {
     sqlx::query_scalar::<_, String>(
         "SELECT payload FROM events WHERE session_id = ?1
-           AND (payload LIKE '{\"type\":\"finished\"%' OR payload LIKE '{\"type\":\"user_message\"%')
+           AND type IN ('finished', 'user_message')
          ORDER BY seq DESC LIMIT 1",
     )
     .bind(ctx.sid.to_string())
@@ -1423,7 +1515,7 @@ async fn finalize(ctx: &Ctx, code: Option<i32>, p: &mut Progress) -> Result<(), 
 
     if !p.saw_finished {
         p.saw_finished = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 AND payload LIKE '{\"type\":\"finished\"%')",
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 AND type = 'finished')",
         )
         .bind(ctx.sid.to_string())
         .fetch_one(ctx.st.db.pool())
@@ -1436,6 +1528,14 @@ async fn finalize(ctx: &Ctx, code: Option<i32>, p: &mut Progress) -> Result<(), 
         } else {
             let tail = ctx.live.run.stderr_tail().await.unwrap_or_default();
             let tail = tail.trim();
+            let gone_dir = if code == Some(96) {
+                crate::api::locate(&ctx.st, &ctx.ws.to_string())
+                    .await
+                    .map(|(_, path)| path)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             Outcome::Failed {
                 message: match code {
                     Some(c) => format!(
@@ -1445,7 +1545,10 @@ async fn finalize(ctx: &Ctx, code: Option<i32>, p: &mut Progress) -> Result<(), 
                         } else {
                             format!(". stderr: {tail}")
                         },
-                        if c == 127 && tail.contains("not found") {
+                        if c == 96 {
+                            // run.sh's `cd <workspace> || exit 96`.
+                            format!(". {}", crate::api::workspace_missing_message(&ctx.node, &gone_dir))
+                        } else if c == 127 && tail.contains("not found") {
                             let program = ctx.runtime.spec().label;
                             if ctx.node == "local" {
                                 format!(". {program} was not found on this machine: install it, or pick another agent")
@@ -1935,7 +2038,16 @@ pub(crate) async fn deliver_saved_approval(
             return Err("The original approval request has changed; interrupt the session and make the request again".into());
         }
         blazar_runtime::acp::permission_reply(&raw, allow)
-            .or_else(|| blazar_runtime::codex_app::approval_reply(&raw, allow))
+            .or_else(|| {
+                blazar_runtime::codex_app::approval_reply(
+                    &raw,
+                    blazar_runtime::codex_app::Answer {
+                        allow,
+                        remember_session: response.remember_session,
+                        cancel: response.cancel,
+                    },
+                )
+            })
             .ok_or("This agent didn't send an approval request here")?
     } else {
         let rid = v["request_id"]
@@ -2031,15 +2143,31 @@ async fn retry_approvals(ctx: Ctx) {
 async fn triage_approvals(ctx: &Ctx, approvals: &[NewApproval]) {
     for ap in approvals {
         let ws = ctx.ws.to_string();
-        if let Some(rule) = crate::rules::find(&ctx.st, &ws, &ap.request).await
-            && check_input_account(&ctx.st, ctx.sid).await.is_ok()
+        let manual = ap.request["manual_only"] == true;
+        let auto = if manual {
+            None
+        } else if let Some(hit) =
+            crate::scopes::find(&ctx.st, &ctx.sid.to_string(), &ap.request).await
+        {
+            Some((
+                format!("核验范围「{}」第 {} 步", hit.title, hit.step),
+                format!("scope:{}", hit.id),
+            ))
+        } else if let Some(rule) =
+            crate::rules::find(&ctx.st, &ws, ctx.runtime.spec().id, &ap.request).await
         {
             let label = if rule.pattern.is_empty() {
                 rule.tool.clone()
             } else {
                 format!("{} {}", rule.tool, rule.pattern)
             };
-            let by = format!("rule:{}", rule.id);
+            Some((label, format!("rule:{}", rule.id)))
+        } else {
+            None
+        };
+        if let Some((label, by)) = auto
+            && check_input_account(&ctx.st, ctx.sid).await.is_ok()
+        {
             let response = blazar_db::ApprovalResponse {
                 auto_rule: Some(label.clone()),
                 ..Default::default()
@@ -2155,12 +2283,27 @@ pub async fn control(
     if !live.interactive {
         return Err("This agent doesn't support switching mid-turn".into());
     }
-    let s = live.state.lock().await;
+    let mut s = live.state.lock().await;
     if s.eof_sent {
         return Err("This turn has already finished".into());
     }
+    if s.app.enabled && request["subtype"] == "set_permission_mode" {
+        // Codex has no mid-turn switch; every turn/start carries the mode,
+        // so it holds from the next turn of this thread.
+        let mode = request["mode"]
+            .as_str()
+            .filter(|m| blazar_runtime::permission::codex_sandbox(m).is_some())
+            .ok_or("Codex doesn't know this permission mode")?;
+        check_input_account(st, sid).await?;
+        revoke_workspace_tests(st, sid).await?;
+        s.app.mode = Some(mode.to_owned());
+        return Ok(());
+    }
     let id = format!("c-{}", uuid::Uuid::now_v7());
     if s.app.acp {
+        if s.app.pending_model_prompt.is_some() || s.app.thread.is_none() {
+            return Err("Devin is still opening the session".into());
+        }
         let session = s
             .app
             .thread
@@ -2172,7 +2315,7 @@ pub async fn control(
                 .and_then(|m| blazar_runtime::acp::set_mode(&session, m, &id)),
             Some("set_model") => request["model"]
                 .as_str()
-                .and_then(|m| blazar_runtime::acp::set_model(&session, m)),
+                .and_then(|m| blazar_runtime::acp::set_model_with_id(&session, m, &id)),
             _ => None,
         }
         .ok_or("Devin can't switch this mid-turn; the next message will use the new settings")?;
@@ -2276,7 +2419,7 @@ pub async fn settle_voided_approvals(st: &Shared) {
          FROM approvals a JOIN sessions s ON s.id = a.session_id
          WHERE a.decision = 'aborted' AND s.status <> 'running'
            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id = a.session_id
-               AND e.payload LIKE '{\"type\":\"approval_resolved\",\"id\":\"' || a.id || '\"%')",
+               AND e.type = 'approval_resolved' AND json_extract(e.payload, '$.id') = a.id)",
     )
     .fetch_all(st.db.pool())
     .await
@@ -2363,7 +2506,7 @@ const LAST_EVENT: &str =
     "SELECT payload FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1";
 
 const LAST_TURN_MARK: &str = "SELECT payload FROM events WHERE session_id = ?1
-       AND (payload LIKE '{\"type\":\"finished\"%' OR payload LIKE '{\"type\":\"user_message\"%')
+       AND type IN ('finished', 'user_message')
        AND payload NOT LIKE '{\"type\":\"finished\",\"status\":\"failed\",\"message\":\"agent process is gone%'
      ORDER BY seq DESC LIMIT 1";
 
@@ -2410,11 +2553,29 @@ pub(crate) async fn rejoin(st: &Shared, r: Rejoin, adopted: bool) -> bool {
         ..AppTurn::default()
     };
     if recovered.enabled {
-        for line in run.drain(0).await.unwrap_or_default().lines() {
+        let seen = run.drain(0).await.unwrap_or_default();
+        for line in seen.lines() {
             apply_ids(&mut recovered, &blazar_runtime::codex_app::ids(line));
+        }
+        // The parser must know the main thread and its sub-agents again
+        // before it reads the lines that are still unread.
+        let done = usize::try_from(off).unwrap_or(usize::MAX).min(seen.len());
+        for line in seen.get(..done).unwrap_or_default().lines() {
+            runtime.recover(line);
         }
     }
     if recovered.acp {
+        match saved_acp_opening(st, sid).await {
+            Ok(Some(mut lines)) => {
+                recovered.pending_model_prompt = lines.pop();
+                recovered.outstanding = 1;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!("无法恢复 Devin 待发输入: {error}");
+                return false;
+            }
+        }
         let seen = run.drain(0).await.unwrap_or_default();
         let done = usize::try_from(off).unwrap_or(usize::MAX).min(seen.len());
         for line in seen.get(..done).unwrap_or_default().lines() {
@@ -2425,27 +2586,29 @@ pub(crate) async fn rejoin(st: &Shared, r: Rejoin, adopted: bool) -> bool {
         }
     }
 
-    let count = |pat: &'static str| {
+    let count = |kind: &'static str, pat: Option<&'static str>| {
         let st = st.clone();
         async move {
             sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND payload LIKE ?2",
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type = ?2
+                   AND (?3 IS NULL OR payload LIKE ?3)",
             )
             .bind(sid.to_string())
+            .bind(kind)
             .bind(pat)
             .fetch_one(st.db.pool())
             .await
             .unwrap_or(0)
         }
     };
-    let users = count(r#"{"type":"user_message"%"#).await;
+    let users = count("user_message", None).await;
 
-    let slash = count(r#"{"type":"user_message","text":"/%"#).await;
-    let consumed = count(r#"{"type":"input_consumed"%"#).await;
+    let slash = count("user_message", Some(r#"{"type":"user_message","text":"/%"#)).await;
+    let consumed = count("input_consumed", None).await;
     let mut bg = std::collections::HashSet::new();
     for p in sqlx::query_scalar::<_, String>(
         "SELECT payload FROM events WHERE session_id = ?1
-           AND payload LIKE '{\"type\":\"background_task\"%' ORDER BY seq",
+           AND type = 'background_task' ORDER BY seq",
     )
     .bind(sid.to_string())
     .fetch_all(st.db.pool())

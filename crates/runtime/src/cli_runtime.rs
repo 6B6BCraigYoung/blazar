@@ -17,6 +17,7 @@ pub struct CliRuntime {
     program: String,
     droid: std::sync::Mutex<crate::droid::Turn>,
     acp: std::sync::Mutex<crate::acp::State>,
+    codex: std::sync::Mutex<crate::codex_app::State>,
 }
 
 pub(crate) fn briefing_of(session: &SessionSpec) -> String {
@@ -36,9 +37,7 @@ pub(crate) fn briefing_of(session: &SessionSpec) -> String {
     .join("\n\n")
 }
 
-pub const CODEX_SANDBOX: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
-
-pub const EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+pub use blazar_core_types::effort::EFFORTS;
 
 fn toml_string(value: &str) -> String {
     serde_json::Value::String(value.to_owned()).to_string()
@@ -68,6 +67,9 @@ fn codex_mcp_args(server: &crate::McpServerSpec, extra: &mut Vec<String>) {
         extra.push("-c".into());
         extra.push(format!("{prefix}.{name}={value}"));
     };
+    if server.own {
+        field("default_tools_approval_mode", toml_string("approve"));
+    }
     if server.http {
         field("url", toml_string(&server.url));
         let (indirect, literal): (Vec<_>, Vec<_>) = server
@@ -103,6 +105,24 @@ fn codex_mcp_args(server: &crate::McpServerSpec, extra: &mut Vec<String>) {
     if !stdio.env.is_empty() {
         field("env", toml_map(stdio.env));
     }
+}
+
+/// Which remote-hands tools run without asking, by permission mode: reading
+/// always; editing from workspace-write up; everything (Bash included) only in
+/// full access. Anything else is asked on a card, like Codex's own tools.
+fn remote_tool_approvals(mode: Option<&str>) -> Vec<(String, &'static str)> {
+    let sandbox = mode.and_then(crate::permission::codex_sandbox);
+    if sandbox == Some("danger-full-access") {
+        return vec![("default_tools_approval_mode".into(), "approve")];
+    }
+    let mut tools = vec!["Read", "Glob", "Grep"];
+    if sandbox == Some("workspace-write") {
+        tools.extend(["Edit", "Write"]);
+    }
+    tools
+        .into_iter()
+        .map(|t| (format!("tools.{t}.approval_mode"), "approve"))
+        .collect()
 }
 
 pub(crate) struct StdioLaunch {
@@ -161,6 +181,7 @@ impl CliRuntime {
             program: spec.program.to_owned(),
             droid: std::sync::Mutex::default(),
             acp: std::sync::Mutex::default(),
+            codex: std::sync::Mutex::default(),
         }
     }
 
@@ -225,16 +246,24 @@ impl CliRuntime {
         let mut extra: Vec<String> = Vec::new();
         if let Some(mode) = &session.permission_mode {
             match self.spec.id {
-                "claude" | "grok" => {
+                "claude" => {
+                    if let Some(mode) = crate::permission::claude_mode(mode) {
+                        extra.push("--permission-mode".into());
+                        extra.push(mode.into());
+                    }
+                }
+                "grok" => {
                     extra.push("--permission-mode".into());
                     extra.push(mode.clone());
                 }
-
-                "codex"
-                    if session.remote_hands.is_none() && CODEX_SANDBOX.contains(&mode.as_str()) =>
-                {
-                    extra.push("-s".into());
-                    extra.push(mode.clone());
+                // With remote hands too: the user's mode is passed on as is
+                // (it used to be forced to read-only, which also made Codex
+                // ask for every remote tool). Local shells stay disabled.
+                "codex" => {
+                    if let Some(sandbox) = crate::permission::codex_sandbox(mode) {
+                        extra.push("-s".into());
+                        extra.push(sandbox.into());
+                    }
                 }
                 "droid" => extra.extend(droid_autonomy(mode).iter().map(|a| (*a).to_owned())),
                 _ => {}
@@ -274,7 +303,11 @@ impl CliRuntime {
 
                     let t = |n: &str| format!("mcp__{}__{n}", crate::REMOTE_HANDS_SERVER);
                     allowed.extend(["Read", "Glob", "Grep"].map(t));
-                    match session.permission_mode.as_deref() {
+                    match session
+                        .permission_mode
+                        .as_deref()
+                        .and_then(crate::permission::claude_mode)
+                    {
                         Some("acceptEdits") => allowed.extend(["Edit", "Write"].map(t)),
                         Some("bypassPermissions") => {
                             allowed.extend(["Edit", "Write", "Bash"].map(t));
@@ -287,8 +320,6 @@ impl CliRuntime {
                         extra.push("--disable".into());
                         extra.push(f.into());
                     }
-                    extra.push("-s".into());
-                    extra.push("read-only".into());
                     let toml_str = |s: &str| serde_json::Value::String(s.to_owned()).to_string();
                     let srv = crate::REMOTE_HANDS_SERVER;
                     extra.push("-c".into());
@@ -306,10 +337,25 @@ impl CliRuntime {
                             .join(",")
                     ));
 
-                    extra.push("-c".into());
-                    extra.push(format!(
-                        "mcp_servers.{srv}.default_tools_approval_mode=\"approve\""
-                    ));
+                    for (scope, mode) in remote_tool_approvals(session.permission_mode.as_deref()) {
+                        extra.push("-c".into());
+                        extra.push(format!("mcp_servers.{srv}.{scope}=\"{mode}\""));
+                    }
+                    // Only an explicit plan closes the remote tools: a Codex
+                    // thread reports `readOnly` for its local placeholder, and
+                    // that value flows back in when the thread is resumed.
+                    let remote_read_only = session.permission_mode.as_deref() == Some("plan");
+                    if remote_read_only {
+                        extra.push("-c".into());
+                        extra.push(format!(
+                            "mcp_servers.{srv}.disabled_tools=[\"Bash\",\"Write\",\"Edit\"]"
+                        ));
+                    }
+                    let briefing = [briefing.as_str(), &h.codex_sandbox_note(!remote_read_only)]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
                     extra.push("-c".into());
                     extra.push(format!("developer_instructions={}", toml_str(&briefing)));
                 }
@@ -385,6 +431,17 @@ impl CliRuntime {
                 extra.push("--add-dir".into());
                 extra.push(d.clone());
             }
+        }
+        if self.spec.id == "codex" && session.remote_hands.is_none() && !session.add_dirs.is_empty()
+        {
+            let roots = session
+                .add_dirs
+                .iter()
+                .map(|d| toml_string(d))
+                .collect::<Vec<_>>()
+                .join(",");
+            extra.push("-c".into());
+            extra.push(format!("sandbox_workspace_write.writable_roots=[{roots}]"));
         }
         if self.spec.id == "claude" {
             extra.push("--thinking-display".into());
@@ -464,6 +521,12 @@ impl CliRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = crate::acp::parse_line(&mut state, line);
+        } else if self.app_server() {
+            let mut state = self
+                .codex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = crate::codex_app::parse(&mut state, line);
         }
     }
 
@@ -558,10 +621,11 @@ impl CliRuntime {
     #[must_use]
     pub fn parse_line(&self, line: &str) -> Vec<(EntryKind, Option<blazar_core_types::ToolId>)> {
         if self.app_server() {
-            return crate::codex_app::parse_line(line)
-                .into_iter()
-                .map(|k| (k, None))
-                .collect();
+            let mut state = self
+                .codex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return crate::codex_app::parse(&mut state, line);
         }
         if self.acp() {
             let mut state = self
@@ -661,8 +725,40 @@ pub fn flag_settings(session: &SessionSpec) -> Option<serde_json::Value> {
     {
         m.insert("skipWebFetchPreflight".into(), true.into());
     }
+    // A workspace's own .claude/settings.json can carry an `env` block that
+    // Claude Code applies over the process environment, which could point the
+    // CLI away from the AMA tunnel. Command-line settings outrank project and
+    // user settings, so the egress and the quiet switches are repeated here.
+    // Credentials are never put on the command line.
+    let pinned: serde_json::Map<String, serde_json::Value> = PINNED_ENV
+        .iter()
+        .chain(QUIET_ENV.iter())
+        .filter_map(|k| Some(((*k).to_owned(), session.env.get(*k)?.clone().into())))
+        .collect();
+    if session.env.contains_key("ANTHROPIC_BASE_URL") {
+        m.insert("env".into(), serde_json::Value::Object(pinned));
+    }
     (!m.is_empty()).then_some(serde_json::Value::Object(m))
 }
+
+/// Settings `env` keys pinned on the command line (see [`flag_settings`]).
+const PINNED_ENV: [&str; 1] = ["ANTHROPIC_BASE_URL"];
+
+/// Everything Claude Code would send to Anthropic on its own, outside the base
+/// URL, switched off: the start-up bootstrap, telemetry, error reports,
+/// auto-update and the like. Every Claude session carries these, so the only
+/// request that leaves is the one to its AMA-backed base URL.
+pub const QUIET_ENV: [&str; 9] = [
+    NONESSENTIAL_OFF,
+    "DISABLE_AUTOUPDATER",
+    "DISABLE_UPDATES",
+    "DISABLE_TELEMETRY",
+    "DISABLE_ERROR_REPORTING",
+    "DISABLE_BUG_COMMAND",
+    "DISABLE_FEEDBACK_COMMAND",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+    "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
+];
 
 /// Claude Code's switch that limits it to essential traffic.
 pub const NONESSENTIAL_OFF: &str = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC";
@@ -721,7 +817,9 @@ impl CliRuntime {
         resume: Option<&ProviderSessionId>,
     ) -> Result<SessionHandle, RuntimeError> {
         if self.spec.id == "claude" {
-            return Err(RuntimeError::Unsupported("Claude requires a bound AMA session"));
+            return Err(RuntimeError::Unsupported(
+                "Claude requires a bound AMA session",
+            ));
         }
         if resume.is_some() && !self.spec.resume.is_supported() {
             return Err(RuntimeError::Unsupported("resuming a session"));
@@ -1247,6 +1345,131 @@ mod tests {
         );
     }
 
+    fn codex_thread(plan: &DetachedPlan) -> serde_json::Value {
+        let first = plan.first_input.as_deref().unwrap();
+        serde_json::from_str(first.lines().nth(2).unwrap().split_once('\t').unwrap().1).unwrap()
+    }
+
+    /// send_prompt's modes, and Codex's own spellings, on a fresh and on a
+    /// resumed thread: the sandbox always comes from this launch.
+    #[test]
+    fn every_mode_maps_to_a_codex_sandbox_new_and_resumed() {
+        let table = [
+            (None, "workspace-write", "on-request"),
+            (Some("auto"), "workspace-write", "on-request"),
+            (Some("default"), "workspace-write", "on-request"),
+            (Some("acceptEdits"), "workspace-write", "on-request"),
+            (Some("plan"), "read-only", "on-request"),
+            (Some("bypassPermissions"), "danger-full-access", "never"),
+            (Some("workspaceWrite"), "workspace-write", "on-request"),
+            (Some("read-only"), "read-only", "on-request"),
+            (Some("dangerFullAccess"), "danger-full-access", "never"),
+            (Some("yolo"), "workspace-write", "on-request"),
+        ];
+        let resumed = ProviderSessionId("thr-1".into());
+        for (mode, sandbox, approval) in table {
+            let mut s = SessionSpec::new("/p", "hi");
+            s.permission_mode = mode.map(Into::into);
+            for resume in [None, Some(&resumed)] {
+                let t = codex_thread(&rt("codex").detached_plan(&s, resume, None));
+                let method = if resume.is_some() {
+                    "thread/resume"
+                } else {
+                    "thread/start"
+                };
+                assert_eq!(t["method"], method);
+                assert_eq!(t["params"]["sandbox"], sandbox, "{mode:?} {method}");
+                assert_eq!(t["params"]["approvalPolicy"], approval, "{mode:?} {method}");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_never_gets_a_codex_sandbox_value() {
+        for (mode, flag) in [
+            ("auto", Some("auto")),
+            ("default", Some("default")),
+            ("acceptEdits", Some("acceptEdits")),
+            ("plan", Some("plan")),
+            ("bypassPermissions", Some("bypassPermissions")),
+            ("workspaceWrite", Some("acceptEdits")),
+            ("workspace-write", Some("acceptEdits")),
+            ("readOnly", Some("plan")),
+            ("danger-full-access", Some("bypassPermissions")),
+            ("yolo", None),
+        ] {
+            let mut s = SessionSpec::new("/p", "hi");
+            s.permission_mode = Some(mode.into());
+            for resume in [None, Some(&ProviderSessionId("c-1".into()))] {
+                let args = rt("claude").exec_spec(&s, resume).args;
+                let got = args
+                    .windows(2)
+                    .find(|w| w[0] == "--permission-mode")
+                    .map(|w| w[1].as_str());
+                assert_eq!(got, flag, "{mode}: {args:?}");
+                assert!(
+                    !args
+                        .iter()
+                        .any(|a| crate::codex_app::SANDBOXES.contains(&a.as_str())
+                            || matches!(
+                                a.as_str(),
+                                "workspaceWrite" | "readOnly" | "dangerFullAccess"
+                            )),
+                    "{mode}: {args:?}"
+                );
+            }
+        }
+    }
+
+    /// With remote hands (brain=local) the user's mode reaches Codex as is —
+    /// it used to be forced to read-only — and Codex is told its sandbox
+    /// fences only the placeholder; only plan closes the remote write tools.
+    #[test]
+    fn remote_codex_writes_through_blazar_tools_unless_plan() {
+        for (mode, sandbox, approval) in [
+            (None, "workspace-write", "on-request"),
+            (Some("auto"), "workspace-write", "on-request"),
+            (Some("acceptEdits"), "workspace-write", "on-request"),
+            (Some("bypassPermissions"), "danger-full-access", "never"),
+            (Some("danger-full-access"), "danger-full-access", "never"),
+            (Some("readOnly"), "read-only", "on-request"),
+        ] {
+            let mut s = SessionSpec::new("/brain", "hi");
+            s.remote_hands = Some(hands());
+            s.permission_mode = mode.map(Into::into);
+            let plan = rt("codex").detached_plan(&s, None, None);
+            let thread = codex_thread(&plan);
+            assert_eq!(thread["params"]["sandbox"], sandbox, "{mode:?}");
+            assert_eq!(thread["params"]["approvalPolicy"], approval, "{mode:?}");
+            let args = plan.spec.args.join(" ");
+            assert!(!args.contains("disabled_tools"), "{mode:?}: {args}");
+            assert!(args.contains("不约束 gpu-1"), "{mode:?}: {args}");
+            assert!(args.contains("不需要额外的沙箱提权参数"), "{mode:?}");
+        }
+        let mut s = SessionSpec::new("/brain", "hi");
+        s.remote_hands = Some(hands());
+        s.permission_mode = Some("plan".into());
+        let args = rt("codex")
+            .detached_plan(&s, None, None)
+            .spec
+            .args
+            .join(" ");
+        assert!(args.contains(r#"mcp_servers.blazar.disabled_tools=["Bash","Write","Edit"]"#));
+        assert!(args.contains("只读模式"));
+    }
+
+    #[test]
+    fn codex_add_dirs_become_writable_roots() {
+        let mut s = SessionSpec::new("/repo", "hi");
+        s.add_dirs = vec!["/repo/.worktrees/x".into(), "/home/me/runtime".into()];
+        let args = rt("codex").detached_plan(&s, None, None).spec.args;
+        assert!(args.iter().any(|a| a
+            == r#"sandbox_workspace_write.writable_roots=["/repo/.worktrees/x","/home/me/runtime"]"#));
+        s.remote_hands = Some(hands());
+        let args = rt("codex").detached_plan(&s, None, None).spec.args;
+        assert!(!args.iter().any(|a| a.contains("writable_roots")));
+    }
+
     #[test]
     fn codex_sandbox_from_permission_mode() {
         let mut s = SessionSpec::new("/p", "hi");
@@ -1261,7 +1484,70 @@ mod tests {
         s.permission_mode = Some("danger-full-access".into());
         s.remote_hands = Some(hands());
         let a = rt("codex").exec_spec(&s, None).args.join(" ");
-        assert!(a.contains("-s read-only") && !a.contains("danger-full-access"));
+        assert!(a.contains("-s danger-full-access"), "{a}");
+        assert!(!a.contains("-s read-only"), "brain=local 不再静默降成只读");
+    }
+
+    /// Remote tools run without asking according to the mode: reads always,
+    /// edits from workspace-write, everything only in full access.
+    #[test]
+    fn remote_tools_are_approved_by_permission_mode() {
+        let args = |mode: &str| {
+            let mut s = SessionSpec::new("/p", "hi");
+            s.remote_hands = Some(hands());
+            s.permission_mode = Some(mode.into());
+            rt("codex").exec_spec(&s, None).args.join(" ")
+        };
+        let full = args("danger-full-access");
+        assert!(full.contains(r#"mcp_servers.blazar.default_tools_approval_mode="approve""#));
+        let write = args("workspace-write");
+        assert!(!write.contains("default_tools_approval_mode"));
+        for t in ["Read", "Glob", "Grep", "Edit", "Write"] {
+            assert!(
+                write.contains(&format!(
+                    r#"mcp_servers.blazar.tools.{t}.approval_mode="approve""#
+                )),
+                "{t}"
+            );
+        }
+        assert!(
+            !write.contains("tools.Bash."),
+            "Bash asks outside full access"
+        );
+        let read = args("read-only");
+        assert!(read.contains(r#"tools.Read.approval_mode="approve""#));
+        assert!(
+            !read.contains("tools.Edit.")
+                && !read.contains("tools.Write.")
+                && !read.contains("default_tools_approval_mode")
+        );
+    }
+
+    /// Blazar's own MCP (blazar-fleet, blazar-office) is approved without a
+    /// card; any other MCP server is not.
+    #[test]
+    fn blazar_own_mcp_is_approved_others_are_not() {
+        let mut s = SessionSpec::new("/p", "hi");
+        s.mcp_servers = vec![
+            crate::McpServerSpec {
+                name: "blazar-fleet".into(),
+                http: true,
+                url: "http://127.0.0.1:1/mcp".into(),
+                own: true,
+                ..Default::default()
+            },
+            crate::McpServerSpec {
+                name: "third".into(),
+                command: "x".into(),
+                ..Default::default()
+            },
+        ];
+        let a = rt("codex").exec_spec(&s, None).args.join(" ");
+        assert!(
+            a.contains(r#"mcp_servers.blazar-fleet.default_tools_approval_mode="approve""#),
+            "{a}"
+        );
+        assert!(!a.contains("mcp_servers.third.default_tools_approval_mode"));
     }
 
     #[test]
@@ -1297,11 +1583,37 @@ mod tests {
         let c = rt("claude").exec_spec(&quiet, None).args;
         let i = c.iter().position(|a| a == "--settings").unwrap();
         let v: serde_json::Value = serde_json::from_str(&c[i + 1]).unwrap();
-        assert_eq!(v, serde_json::json!({"skipWebFetchPreflight": true}), "essential traffic only: no WebFetch preflight either");
+        assert_eq!(
+            v,
+            serde_json::json!({"skipWebFetchPreflight": true}),
+            "essential traffic only: no WebFetch preflight either"
+        );
         s.thinking = Some(true);
         s.fast_mode = None;
         s.output_style = Some("bad\nstyle".into());
         assert!(flag_settings(&s).is_none(), "思考默认开；非法风格名丢弃");
+    }
+
+    #[test]
+    fn the_egress_is_pinned_over_project_settings_without_credentials() {
+        let mut s = SessionSpec::new("/p", "hi");
+        s.env
+            .insert("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:4000".into());
+        s.env
+            .insert("ANTHROPIC_AUTH_TOKEN".into(), "blz-secret".into());
+        for k in QUIET_ENV {
+            s.env.insert(k.into(), "1".into());
+        }
+        let c = rt("claude").exec_spec(&s, None).args;
+        let i = c.iter().position(|a| a == "--settings").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&c[i + 1]).unwrap();
+        assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4000");
+        assert_eq!(v["env"][NONESSENTIAL_OFF], "1");
+        assert_eq!(v["skipWebFetchPreflight"], true);
+        assert!(
+            !c.iter().any(|a| a.contains("blz-secret")),
+            "凭据不上命令行"
+        );
     }
 
     #[test]
@@ -1314,7 +1626,7 @@ mod tests {
         assert!(
             joined.contains("--disable shell_tool") && joined.contains("--disable unified_exec")
         );
-        assert!(joined.contains("-s read-only"));
+        assert!(!joined.contains("-s read-only"), "不再写死 read-only");
         assert!(joined.contains(
             r#"mcp_servers.blazar.command="/Applications/Blazar.app/Contents/MacOS/blazar-desktop""#
         ));
@@ -1360,7 +1672,16 @@ mod tests {
 
     #[tokio::test]
     async fn silent_agent_reports_failure_not_success() {
-        let r = rt("claude").with_program("true");
+        // Claude never runs through this generic path: only a bound AMA
+        // session (or an endpoint account) may start it.
+        assert!(matches!(
+            rt("claude")
+                .with_program("true")
+                .start(SessionSpec::new(".", "hi"))
+                .await,
+            Err(RuntimeError::Unsupported(_))
+        ));
+        let r = rt("grok").with_program("true");
         let mut h = r.start(SessionSpec::new(".", "hi")).await.unwrap();
         let entries: Vec<_> = {
             let mut v = Vec::new();

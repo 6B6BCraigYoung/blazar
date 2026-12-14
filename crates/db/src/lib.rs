@@ -742,6 +742,151 @@ mod tests {
         Db::open_in_memory().await.expect("迁移应成功");
     }
 
+    /// 0072 indexes event kinds and totals token usage for events that are
+    /// already stored, then keeps the totals current for new ones.
+    #[tokio::test]
+    async fn events_type_migration_backfills_existing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let mut before = sqlx::migrate!("./migrations");
+            before.migrations.to_mut().retain(|m| m.version < 72);
+            before.run(&pool).await.unwrap();
+            for sql in [
+                "INSERT INTO nodes (id, name, transport, created_at) VALUES ('n', 'local', 'local', '0')",
+                "INSERT INTO workspaces (id, node_id, name, path, created_at) VALUES ('w', 'n', 'w', '/w', '0')",
+                "INSERT INTO sessions (id, workspace_id, runtime_kind, created_at) VALUES ('a', 'w', 'claude', '0')",
+                "INSERT INTO sessions (id, workspace_id, runtime_kind, created_at) VALUES ('b', 'w', 'codex', '0')",
+                "INSERT INTO sessions (id, workspace_id, runtime_kind, created_at) VALUES ('c', 'w', 'claude', '0')",
+            ] {
+                sqlx::query(sql).execute(&pool).await.unwrap();
+            }
+            let finished = EntryKind::Finished(Outcome::Success {
+                text: Some("token_usage".into()),
+                usage: Some(blazar_core_types::TokenUsage {
+                    input: 1000,
+                    cost_usd: Some(5.0),
+                    ..Default::default()
+                }),
+                denied: Vec::new(),
+                denials: Vec::new(),
+            });
+            let events = [
+                (
+                    "a",
+                    serde_json::to_string(&usage_of(10, Some(0.25))).unwrap(),
+                ),
+                (
+                    "a",
+                    serde_json::to_string(&usage_of(20, Some(0.5))).unwrap(),
+                ),
+                ("a", serde_json::to_string(&finished).unwrap()),
+                ("b", serde_json::to_string(&usage_of(7, None)).unwrap()),
+                (
+                    "c",
+                    serde_json::to_string(&EntryKind::AssistantMessage {
+                        text: "token_usage".into(),
+                    })
+                    .unwrap(),
+                ),
+                ("c", "not json at all".to_owned()),
+            ];
+            for (seq, (sid, payload)) in events.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO events (session_id, seq, ts, payload) VALUES (?1, ?2, '0', ?3)",
+                )
+                .bind(sid)
+                .bind(i64::try_from(seq).unwrap())
+                .bind(payload)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            pool.close().await;
+        }
+
+        let db = Db::open(&path).await.unwrap();
+        let totals = || async {
+            sqlx::query_as::<_, (String, i64, i64, i64, i64, f64)>(
+                "SELECT session_id, calls, input, output, cache_read, cost_usd FROM session_usage ORDER BY session_id",
+            )
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            totals().await,
+            vec![
+                ("a".to_owned(), 2, 30, 4, 6, 0.75),
+                ("b".to_owned(), 1, 7, 2, 3, 0.0),
+            ]
+        );
+        let kinds: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT type FROM events ORDER BY session_id, seq")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            kinds,
+            [
+                Some("token_usage"),
+                Some("token_usage"),
+                Some("finished"),
+                Some("token_usage"),
+                Some("assistant_message"),
+                None
+            ]
+            .map(|k| k.map(str::to_owned))
+        );
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT payload FROM events WHERE session_id = 'a' AND type = 'finished'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert!(
+            plan.iter().any(|p| p.3.contains("idx_events_session_type")),
+            "{plan:?}"
+        );
+
+        // New events keep the totals current; a replayed seq does not count twice.
+        for seq in [100, 100, 101] {
+            sqlx::query(
+                "INSERT INTO events (session_id, seq, ts, payload) VALUES ('c', ?1, '0', ?2)
+                         ON CONFLICT (session_id, seq) DO NOTHING",
+            )
+            .bind(seq)
+            .bind(serde_json::to_string(&usage_of(5, Some(1.5))).unwrap())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            totals().await.last().cloned(),
+            Some(("c".to_owned(), 2, 10, 4, 6, 3.0))
+        );
+    }
+
+    fn usage_of(input: u64, cost: Option<f64>) -> EntryKind {
+        EntryKind::TokenUsage(blazar_core_types::TokenUsage {
+            input,
+            output: 2,
+            cache_read: 3,
+            cache_creation: 4,
+            cost_usd: cost,
+            context: None,
+            window: None,
+        })
+    }
+
     #[tokio::test]
     async fn events_replay_from_seq() {
         let db = Db::open_in_memory().await.unwrap();

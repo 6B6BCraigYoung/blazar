@@ -19,6 +19,12 @@ pub struct CreateWorkspace {
 
     #[serde(default)]
     pub worktree: bool,
+
+    /// Make the folder (`mkdir -p`, on its machine) when it does not exist yet.
+    /// Without it a missing folder is refused: a workspace never points at a
+    /// folder that is not there.
+    #[serde(default)]
+    pub create: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,15 +268,58 @@ async fn insert_workspace(st: &AppState, req: &CreateWorkspace) -> ApiResult<Pla
     })
 }
 
+/// Makes sure `path` is a folder on `node`, creating it when asked. A worktree
+/// is made by git itself, so it is not checked here.
+pub(crate) async fn ensure_folder(
+    st: &AppState,
+    node: &str,
+    path: &str,
+    create: bool,
+) -> ApiResult<bool> {
+    if !path.starts_with('/') {
+        return Err(ApiError::bad_request(format!("路径要写成绝对路径：{path}")));
+    }
+    let q = blazar_transport::shell_quote(path);
+    let script = if create {
+        format!("test -d {q} && echo there || {{ mkdir -p -- {q} && echo made; }}")
+    } else {
+        format!("test -d {q} && echo there || echo missing")
+    };
+    let out = st
+        .transport(node)
+        .exec(blazar_transport::ExecSpec::new("sh").arg("-c").arg(script))
+        .await
+        .map_err(|e| {
+            ApiError::bad_request(format!("连不上 {node}，没法确认 {path} 在不在：{e}"))
+        })?;
+    match out.stdout.trim() {
+        "there" => Ok(false),
+        "made" => Ok(true),
+        "missing" => Err(ApiError::bad_request(format!(
+            "{node} 上没有目录 {path}：先建好目录，或者带 create=true 让 Blazar 在 {node} 上 mkdir -p"
+        ))),
+        _ => Err(ApiError::bad_request(format!(
+            "在 {node} 上建目录 {path} 失败：{}",
+            out.stderr.trim()
+        ))),
+    }
+}
+
 pub async fn create_workspace(
     State(st): State<Shared>,
     Json(req): Json<CreateWorkspace>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let made = if req.worktree {
+        false
+    } else {
+        ensure_folder(&st, &req.node, &req.path, req.create).await?
+    };
     let placed = insert_workspace(&st, &req).await?;
     Ok(Json(serde_json::json!({
         "id": placed.id,
         "parent": placed.parent,
         "reused": placed.reused,
+        "created_folder": made,
     })))
 }
 
@@ -1278,6 +1327,50 @@ mod tests {
         created.0["id"].as_str().unwrap().to_owned()
     }
 
+    /// create_workspace never records a folder that is not there: it refuses,
+    /// or with create=true makes it first (mkdir -p on that machine).
+    #[tokio::test]
+    async fn a_workspace_is_never_created_on_a_missing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = local_state(dir.path()).await;
+        let path = dir.path().join("runs/demo_build_report");
+        let req = |create: bool| CreateWorkspace {
+            node: "local".into(),
+            path: path.to_string_lossy().into_owned(),
+            top: true,
+            create,
+            ..Default::default()
+        };
+        let Err(refused) = create_workspace(State(st.clone()), Json(req(false))).await else {
+            panic!("a missing folder must be refused");
+        };
+        assert!(
+            refused.message().contains("create=true"),
+            "{}",
+            refused.message()
+        );
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspaces")
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "nothing recorded");
+        let made = create_workspace(State(st.clone()), Json(req(true)))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()));
+        assert!(path.is_dir());
+        assert_eq!(made.0["created_folder"], true);
+        // An existing folder needs no flag and is not "created".
+        let again = create_workspace(State(st.clone()), Json(req(false)))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(again.0["created_folder"], false);
+        assert!(
+            ensure_folder(&st, "local", "relative/path", true)
+                .await
+                .is_err()
+        );
+    }
+
     async fn origin_of(st: &Shared, id: &str) -> String {
         sqlx::query_scalar("SELECT origin FROM workspaces WHERE id = ?1")
             .bind(id)
@@ -1600,3 +1693,93 @@ mod tests {
 #[cfg(test)]
 #[path = "download_tests.rs"]
 mod download_tests;
+
+/// Recovery choices for a workspace whose folder is gone.
+pub(crate) async fn missing_options(st: &AppState, id: &str) -> serde_json::Value {
+    let row: Option<(Option<String>, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT branch, base_commit, repo_root, node_id FROM workspaces WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(st.db.pool())
+    .await
+    .ok()
+    .flatten();
+    let Some((branch, base, repo, node)) = row else {
+        return super::workspace_missing_options(false, None);
+    };
+    let isolated = branch.is_some() && base.is_some() && repo.is_some();
+    let main: Option<String> = match repo.as_deref() {
+        Some(repo) => sqlx::query_scalar(
+            "SELECT id FROM workspaces WHERE node_id = ?1 AND path = ?2 AND id != ?3
+               AND archived_at IS NULL LIMIT 1",
+        )
+        .bind(&node)
+        .bind(repo)
+        .bind(id)
+        .fetch_optional(st.db.pool())
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+    super::workspace_missing_options(isolated, main.as_deref())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RelocateRequest {
+    /// `recreate`: make an empty folder at the recorded path;
+    /// `move`: point the workspace at `path`, which must already exist.
+    pub action: String,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+pub async fn relocate_workspace(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<RelocateRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (node, old) = locate(&st, &id).await?;
+    let (path, script) = match req.action.as_str() {
+        "recreate" => (
+            old.clone(),
+            format!("mkdir -p -- {}", blazar_transport::shell_quote(&old)),
+        ),
+        "move" => {
+            let path = req
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| p.starts_with('/') && !p.contains('\0'))
+                .ok_or_else(|| ApiError::bad_request("新路径要写成绝对路径"))?
+                .trim_end_matches('/')
+                .to_owned();
+            let check = format!("test -d {}", blazar_transport::shell_quote(&path));
+            (path, check)
+        }
+        _ => return Err(ApiError::bad_request("action 只能是 recreate 或 move")),
+    };
+    let out = st
+        .transport(&node)
+        .exec(blazar_transport::ExecSpec::new("sh").arg("-c").arg(script))
+        .await
+        .map_err(|e| ApiError::bad_request(format!("连不上 {node}：{e}")))?;
+    if out.code != 0 {
+        return Err(ApiError::bad_request(if req.action == "move" {
+            format!("{node} 上没有目录 {path}")
+        } else {
+            format!("在 {node} 上建目录 {path} 失败：{}", out.stderr.trim())
+        }));
+    }
+    if path != old {
+        sqlx::query("UPDATE workspaces SET path = ?2 WHERE id = ?1")
+            .bind(&id)
+            .bind(&path)
+            .execute(st.db.pool())
+            .await?;
+    }
+    st.emit(ServerEvent::WorkspacesChanged);
+    Ok(Json(
+        serde_json::json!({ "id": id, "node": node, "path": path }),
+    ))
+}

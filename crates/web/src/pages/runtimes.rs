@@ -14,13 +14,14 @@ use super::agents;
 
 mod account_form;
 pub(crate) mod accounts;
-pub(crate) mod freshness;
-mod listing;
 mod detail;
+pub(crate) mod freshness;
 mod global_sync;
+mod listing;
 mod overview;
 mod quota_line;
 mod routing;
+pub(crate) mod verify_view;
 
 use account_form::AccountForm;
 use accounts::AccountRow;
@@ -42,12 +43,22 @@ pub fn check_is_stale(a: &Account) -> bool {
             .is_none_or(|t| crate::fmt::older_than(t, CHECK_FRESH_SECS))
 }
 
+/// The last 「重新验证」 failed, is not superseded, and is recent enough to
+/// still describe the account. A refused credential stays until replaced.
+fn shown_verdict(a: &Account) -> Option<&api::Verdict> {
+    a.failed_verdict()
+        .filter(|v| v.outcome == "auth_failed" || !crate::fmt::older_than(&v.at, CHECK_FRESH_SECS))
+}
+
 pub fn account_status(a: &Account) -> (&'static str, Tone) {
     let endpoint = a.kind == "endpoint";
     if a.disabled {
         ("已停用", Tone::Other)
     } else if a.registration_needed().is_some() {
         ("已导入 · 待登记", Tone::Attention)
+    } else if let Some(label) = shown_verdict(a).and_then(|v| verify_view::status_label(&v.outcome))
+    {
+        (label, Tone::Attention)
     } else if a.status != "logged_out" && recent_ok_secs(a).is_some() {
         ("正常", Tone::Other)
     } else if a.native_claude() && a.status == "unknown" {
@@ -84,6 +95,9 @@ pub fn account_status_hint(a: &Account) -> String {
     if let Some(hint) = a.registration_needed() {
         return hint.to_owned();
     }
+    if let Some(v) = shown_verdict(a) {
+        return verify_view::status_hint(&v.outcome, &v.detail, &crate::fmt::ago(&v.at));
+    }
     if a.status != "logged_out"
         && let Some(secs) = recent_ok_secs(a)
     {
@@ -100,6 +114,9 @@ pub fn account_status_hint(a: &Account) -> String {
         .as_deref()
         .map(|t| format!("上次检查：{}", crate::fmt::ago(t)));
     match (a.status.as_str(), check_is_stale(a), checked) {
+        ("logged_out", _, Some(c)) if a.kind == "endpoint" && a.can_verify => {
+            format!("上次请求被当作密钥无效。在 AMA 上确认或换好令牌后，点「重新验证」。{c}")
+        }
         ("logged_out", _, Some(c)) if a.kind == "endpoint" => {
             format!("接口不认这个密钥，更换密钥后才能用。{c}")
         }
@@ -180,16 +197,21 @@ pub fn RuntimesPage() -> impl IntoView {
                         .into_any()
                 }
                 Some(Ok(r)) => {
-                    // The notebook hosts the import form even before the first AMA is enrolled.
                     let (available, missing): (Vec<Runtime>, Vec<Runtime>) = r
                         .runtimes
                         .into_iter()
                         .partition(|x| x.installed || x.id == "claude");
-                    let brains = available.iter().any(|x| x.installed && x.remote_hands && x.authed != Some(false))
-                        || accounts.get().and_then(Result::ok).is_some_and(|list| {
-                            list.accounts.iter().any(|a| a.native_claude() && a.usable())
-                        });
+                    let brains = available
+                        .iter()
+                        .any(|x| x.installed && x.remote_hands && x.authed != Some(false))
+                        || accounts
+                            .get()
+                            .and_then(Result::ok)
+                            .is_some_and(|list| {
+                                list.accounts.iter().any(|a| a.native_claude() && a.usable())
+                            });
                     let empty = available.is_empty();
+                    // The notebook hosts the import form even before the first AMA is enrolled.
                     view! {
                         {empty
                             .then(|| {
@@ -301,18 +323,22 @@ pub fn AccountsSection(
                 }
                 Some(Ok(a)) => a,
             };
-            let original = if p2 == "claude" && params.with(|p| p.get("id")).as_deref() == Some("claude") {
+            let original = if p2 == "claude"
+                && params.with(|p| p.get("id")).as_deref() == Some("claude")
+            {
                 query.with(|q| q.get("account")).filter(|id| !id.is_empty())
             } else {
                 None
             };
-            let list = a.accounts.into_iter()
+            let list = a
+                .accounts
+                .into_iter()
                 .filter(|x| x.provider == p2 && original.as_ref().is_none_or(|id| x.id == *id))
                 .collect::<Vec<_>>();
-            // Disabled accounts stay out of the list; the footer menu re-enables them.
             let (list, off) = listing::split_disabled(list, |x| x.disabled, original.is_some());
             if list.is_empty() && !off.is_empty() {
-                return view! {
+                return // Disabled accounts stay out of the list; the footer menu re-enables them.
+                view! {
                     <EmptyState
                         title="账号都已停用"
                         detail="在下方「⋯」里重新启用。"
@@ -326,7 +352,8 @@ pub fn AccountsSection(
                         title="找不到这次对话的原账号"
                         detail="请在笔记本的账号记录中核对此对话使用的 Claude 账号。"
                     />
-                }.into_any();
+                }
+                    .into_any();
             }
             if list.is_empty() {
                 return view! {
@@ -344,25 +371,28 @@ pub fn AccountsSection(
         }}
         {move || {
             let off = disabled_of(accounts, &p3);
-            (head || !off.is_empty()).then(|| {
-                view! {
-                    <div class="pref-bar">
-                        {head.then(|| view! {
-                            <button
-                                type="button"
-                                class="pref-bar-btn"
-                                aria-label="添加账号"
-                                title="添加账号"
-                                aria-haspopup="dialog"
-                                on:click=move |_| form.set(Some(Form::Add))
-                            >
-                                "+"
-                            </button>
-                        })}
-                        {(!off.is_empty()).then(|| view! { <DisabledMenu off /> })}
-                    </div>
-                }
-            })
+            (head || !off.is_empty())
+                .then(|| {
+                    view! {
+                        <div class="pref-bar">
+                            {head
+                                .then(|| {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="pref-bar-btn"
+                                            aria-label="添加账号"
+                                            title="添加账号"
+                                            aria-haspopup="dialog"
+                                            on:click=move |_| form.set(Some(Form::Add))
+                                        >
+                                            "+"
+                                        </button>
+                                    }
+                                })} {(!off.is_empty()).then(|| view! { <DisabledMenu off /> })}
+                        </div>
+                    }
+                })
         }}
         {move || {
             form.get()
@@ -376,6 +406,10 @@ pub fn AccountsSection(
                                 .and_then(Result::ok)
                                 .map(|a| a.endpoint_presets)
                                 .unwrap_or_default()
+                            ama_nodes=accounts
+                                .get_untracked()
+                                .and_then(Result::ok)
+                                .map_or_else(api::default_ama_nodes, |a| a.ama_nodes)
                             on_close=move || form.set(None)
                             on_saved=Callback::new(move |_| accounts.refetch())
                         />
@@ -418,31 +452,33 @@ fn DisabledMenu(off: Vec<Account>) -> impl IntoView {
     });
     let n = off.len();
     let off = StoredValue::new(off);
-    let items = move || off.get_value()
-        .into_iter()
-        .map(|a| {
-            let label = format!("启用「{}」", a.label);
-            view! {
-                <button
-                    role="menuitem"
-                    disabled=move || busy.get()
-                    on:click=move |_| {
-                        close.run(());
-                        let a = a.clone();
-                        busy.set(true);
-                        spawn_local(async move {
-                            if let Err(e) = patch(&a, json!({ "disabled": false })).await {
-                                toast_error("没启用成", &e);
-                            }
-                            let _ = busy.try_set(false);
-                        });
-                    }
-                >
-                    {label}
-                </button>
-            }
-        })
-        .collect_view();
+    let items = move || {
+        off.get_value()
+            .into_iter()
+            .map(|a| {
+                let label = format!("启用「{}」", a.label);
+                view! {
+                    <button
+                        role="menuitem"
+                        disabled=move || busy.get()
+                        on:click=move |_| {
+                            close.run(());
+                            let a = a.clone();
+                            busy.set(true);
+                            spawn_local(async move {
+                                if let Err(e) = patch(&a, json!({ "disabled": false })).await {
+                                    toast_error("没启用成", &e);
+                                }
+                                let _ = busy.try_set(false);
+                            });
+                        }
+                    >
+                        {label}
+                    </button>
+                }
+            })
+            .collect_view()
+    };
     view! {
         <span class="more">
             <button
@@ -465,7 +501,11 @@ fn DisabledMenu(off: Vec<Account>) -> impl IntoView {
                     aria-label="已停用的账号"
                     on:keydown=move |event| {
                         if let Some(r) = root.get_untracked() {
-                            crate::components::menu::menu_keydown(&event, wasm_bindgen::JsCast::unchecked_ref(&*r), close);
+                            crate::components::menu::menu_keydown(
+                                &event,
+                                wasm_bindgen::JsCast::unchecked_ref(&*r),
+                                close,
+                            );
                         }
                     }
                 >
@@ -563,4 +603,3 @@ pub fn RuntimeDetailPage() -> impl IntoView {
         view! { <RuntimeDetail id /> }
     }
 }
-

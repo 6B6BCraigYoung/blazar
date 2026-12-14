@@ -43,6 +43,9 @@ pub struct ApiError {
     pub message: String,
     pub status: Option<u16>,
     pub detail: Option<String>,
+    /// The Hub's whole error body, for answers that carry more than a message
+    /// (for example `code: "workspace_missing"` with its recovery options).
+    pub body: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -51,6 +54,7 @@ impl ApiError {
             message: message.into(),
             status: None,
             detail: None,
+            body: None,
         }
     }
 
@@ -118,6 +122,7 @@ pub(crate) async fn read<T: DeserializeOwned>(
             detail: given.or_else(|| (message != msg && !msg.starts_with("HTTP ")).then_some(msg)),
             message,
             status: Some(resp.status()),
+            body,
         });
     }
     if resp.status() == 204 {
@@ -254,6 +259,9 @@ pub struct Account {
     #[serde(default)]
     pub workspace_grant_revision: i64,
     pub egress_node: Option<String>,
+    /// Hub verdict: `egress_node` is on its AMA roster. Older Hubs omit it.
+    #[serde(default)]
+    pub egress_ama: Option<bool>,
     pub id: String,
     pub provider: String,
     pub label: String,
@@ -288,6 +296,45 @@ pub struct Account {
     pub endpoint: Option<AccountEndpoint>,
     #[serde(default)]
     pub balance: Option<AccountBalance>,
+    /// Mirrored accounts: when this hub last copied the quota from its peer.
+    /// Each window's `observed_at` is when the usage itself was seen.
+    #[serde(default)]
+    pub quota_synced_at: Option<String>,
+    /// The Hub can run 「重新验证」 on this account. Older Hubs omit it.
+    #[serde(default)]
+    pub can_verify: bool,
+    /// The last 「重新验证」 result.
+    #[serde(default)]
+    pub verify: Option<Verdict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Verdict {
+    /// `ok`, `auth_failed`, `rate_limited` or `unreachable`.
+    pub outcome: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Verified {
+    pub verdict: Verdict,
+    #[serde(default)]
+    pub account: Option<Account>,
+}
+
+/// `POST /api/accounts/{id}/verify`: re-check the account's credential
+/// without changing it.
+pub async fn verify_account(id: &str) -> Result<Verified, ApiError> {
+    send(
+        "POST",
+        &format!("/api/accounts/{}/verify", enc(id)),
+        &serde_json::json!({}),
+    )
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -342,6 +389,18 @@ pub struct EndpointQuota {
 impl Account {
     /// Endpoint accounts that mirror another hub's quota show windows and a
     /// refresh action instead of a balance.
+    /// The last 「重新验证」 failed and nothing newer has replaced it.
+    pub fn failed_verdict(&self) -> Option<&Verdict> {
+        let v = self.verify.as_ref().filter(|v| v.outcome != "ok")?;
+        let at = chrono::DateTime::parse_from_rfc3339(&v.at).ok()?;
+        let after = |t: &str| chrono::DateTime::parse_from_rfc3339(t).is_ok_and(|t| t > at);
+        // A later check or a failed session moves checked_at past it, and a
+        // request that went through since then says more than the check did.
+        let superseded = self.checked_at.as_deref().is_some_and(after)
+            || self.last_ok_at.as_deref().is_some_and(after);
+        (!superseded).then_some(v)
+    }
+
     pub fn mirrors_quota(&self) -> bool {
         self.endpoint.as_ref().is_some_and(|e| e.quota.is_some())
     }
@@ -387,15 +446,14 @@ impl Account {
         if self.provider != "claude" || self.kind != "token" || self.linked.is_some() {
             return None;
         }
+        // Only the Hub knows its roster; without its verdict the AMA is unknown.
         self.egress_node
             .as_deref()
-            .filter(|node| matches!(*node, "ama-0" | "ama-1"))
+            .filter(|_| self.egress_ama == Some(true))
     }
 
     pub fn native_claude(&self) -> bool {
-        self.claude_ama().is_some()
-            && self.native_config_dir.is_some()
-
+        self.claude_ama().is_some() && self.native_config_dir.is_some()
     }
 
     pub fn registration_needed(&self) -> Option<&'static str> {
@@ -439,6 +497,14 @@ pub struct Accounts {
     pub root: String,
     #[serde(default)]
     pub endpoint_presets: Vec<EndpointPreset>,
+    /// AMA machines an account may be bound to, from the Hub's roster.
+    #[serde(default = "default_ama_nodes")]
+    pub ama_nodes: Vec<String>,
+}
+
+/// An older Hub that sends no roster offers no AMA to bind to.
+pub fn default_ama_nodes() -> Vec<String> {
+    Vec::new()
 }
 
 impl Accounts {

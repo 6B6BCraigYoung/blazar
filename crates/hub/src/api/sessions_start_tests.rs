@@ -267,6 +267,18 @@ async fn prompt_fake(
     prompt_using(st, ws.to_string(), req, move |_| fake.clone()).await
 }
 
+#[tokio::test]
+async fn interject_without_a_live_target_cannot_start_a_turn() {
+    let (_dir, st, ws, fake) = fixture().await;
+    let req = serde_json::from_value(serde_json::json!({"text":"late","interject":true})).unwrap();
+    let result = prompt_using(st.clone(), ws.to_string(), req, move |_| fake.clone())
+        .await
+        .map_err(|e| e.message())
+        .unwrap();
+    assert_eq!(result.0["admitted"], false);
+    assert_eq!(running_rows(&st).await, 0);
+}
+
 async fn running_rows(st: &Shared) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE status = 'running'")
         .fetch_one(st.db.pool())
@@ -289,7 +301,12 @@ async fn standalone_claude_options_respect_the_selected_account_environment() {
         .await
         .unwrap_or_else(|e| panic!("{}", e.message()));
     let cmd = launched_command(&fake);
-    for expected in ["TEST_VALUE", "private-fixture-value", "--allowedTools", "mcp__other__Read"] {
+    for expected in [
+        "TEST_VALUE",
+        "private-fixture-value",
+        "--allowedTools",
+        "mcp__other__Read",
+    ] {
         assert!(cmd.contains(expected), "{expected}");
     }
     let (dir, st, ws, fake) = pending_fixture().await;
@@ -408,7 +425,10 @@ async fn native_account_controls_where_claude_runs_in_a_different_workspace() {
     assert!(cmd.contains("ANTHROPIC_AUTH_TOKEN"));
     let (account, relay, execution): (String, String, String) =
         sqlx::query_as("SELECT account_id,node,claude_execution_node FROM sessions WHERE id=?")
-            .bind(result["session_id"].as_str().unwrap()).fetch_one(st.db.pool()).await.unwrap();
+            .bind(result["session_id"].as_str().unwrap())
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap();
     assert_eq!(
         (account.as_str(), relay.as_str(), execution.as_str()),
         ("claude-default", "workspace-fixture", "ama-1")
@@ -749,7 +769,14 @@ async fn native_start_preserves_blocking_hooks_without_executing_host_commands()
         ("optional", "cat err.txt", "node", None, 0, 1),
         ("must-check", "deny-start", "hub", Some("*"), 1, 1),
         ("off", "unexpected-native-host-hook", "hub", None, 1, 0),
-        ("tool-only", "unexpected-native-host-hook", "node", Some("Read"), 1, 1),
+        (
+            "tool-only",
+            "unexpected-native-host-hook",
+            "node",
+            Some("Read"),
+            1,
+            1,
+        ),
     ] {
         sqlx::query(
             "INSERT INTO hooks (id,event,command,target,matcher,blocking,enabled,created_at)
@@ -982,7 +1009,9 @@ async fn a_new_turn_leaves_the_conversations_cards_open() {
     let (_dir, st, ws, fake) = fixture().await;
     resumable_prior(&st, ws).await;
     let prior: String = sqlx::query_scalar("SELECT id FROM sessions")
-        .fetch_one(st.db.pool()).await.unwrap();
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
     let ask = blazar_core_types::api::Ask {
         question: "推不推？".into(),
         options: vec!["推".into(), "不推".into()],
@@ -1984,19 +2013,22 @@ async fn an_unhappy_followup_at_the_top_names_another_agent_instead() {
         .unwrap();
     crate::routing::jev::save_key(&st, "ts-key-123456").unwrap();
     let url = moody_jev("haiku through", 0.95).await;
-    crate::office::kv_put(&st, "routing", &serde_json::json!({ "jev_url": url, "first":"codex","channels":["codex"] }))
-        .await
-        .unwrap();
+    crate::office::kv_put(
+        &st,
+        "routing",
+        &serde_json::json!({ "jev_url": url, "first":"codex","channels":["codex"] }),
+    )
+    .await
+    .unwrap();
     auto_turn(&st, ws, &fake, &thread, "no, this is wrong again").await;
     let (_, route, events) = latest_turn(&st).await;
     let route: serde_json::Value = serde_json::from_str(&route.unwrap()).unwrap();
     assert_eq!(route["kept"], true);
     assert_eq!(route["model"], "fable");
     assert!(
-        events
-            .iter()
-            .any(|e| e
-                .contains("Already on the strongest Review API setup · try /model codex high")),
+        events.iter().any(
+            |e| e.contains("Already on the strongest Review API setup · try /model codex high")
+        ),
         "{events:?}"
     );
 }
@@ -2171,7 +2203,10 @@ async fn subscription_followups_never_send_the_prompt_or_history_to_the_model_ju
             "converted endpoint" => {
                 let (endpoint, _) = endpoint_account(&st, _dir.path()).await;
                 sqlx::query("UPDATE sessions SET account_id=?")
-                    .bind(endpoint).execute(st.db.pool()).await.unwrap();
+                    .bind(endpoint)
+                    .execute(st.db.pool())
+                    .await
+                    .unwrap();
             }
             "new credential" => {
                 sqlx::query("UPDATE accounts SET workspace_grant_revision=workspace_grant_revision+1 WHERE id='subscription-a'")
@@ -2202,10 +2237,13 @@ async fn subscription_followups_never_send_the_prompt_or_history_to_the_model_ju
         assert_eq!(hits.load(Ordering::SeqCst), 0, "{change}");
         if change == "explicit named Codex" {
             let Json(result) = result.unwrap_or_else(|e| panic!("{}", e.message()));
-            let actual: (String, String, Option<String>) = sqlx::query_as(
-                "SELECT runtime_kind,account_id,route FROM sessions WHERE id=?"
-            ).bind(result["session_id"].as_str().unwrap()).fetch_one(st.db.pool()).await.unwrap();
-            assert_eq!(actual,("codex".into(),"codex-default".into(),None));
+            let actual: (String, String, Option<String>) =
+                sqlx::query_as("SELECT runtime_kind,account_id,route FROM sessions WHERE id=?")
+                    .bind(result["session_id"].as_str().unwrap())
+                    .fetch_one(st.db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(actual, ("codex".into(), "codex-default".into(), None));
             assert!(fake.launched.load(Ordering::SeqCst));
             continue;
         }
@@ -2441,7 +2479,6 @@ async fn an_implicit_busy_followup_only_enters_the_latest_turn_in_the_workspace(
     }
 }
 
-
 /// The fake transport's follower ends at once and would retire the session
 /// while the test is still arranging it; pin the session as running.
 async fn pin_running(st: &Shared, sid: SessionId) {
@@ -2452,7 +2489,8 @@ async fn pin_running(st: &Shared, sid: SessionId) {
 }
 
 fn long_ago() -> Option<std::time::Instant> {
-    std::time::Instant::now().checked_sub(crate::run::SETTLE_AFTER + std::time::Duration::from_secs(1))
+    std::time::Instant::now()
+        .checked_sub(crate::run::SETTLE_AFTER + std::time::Duration::from_secs(1))
 }
 
 #[tokio::test]
@@ -2527,13 +2565,20 @@ async fn a_session_with_closed_input_keeps_new_messages_waiting_instead_of_a_sec
         .await
         .unwrap_or_else(|e| panic!("{}", e.message()));
     assert_eq!(r["admitted"], false, "{r}");
-    assert!(!fake.killed.load(Ordering::SeqCst), "the old process must not be killed");
-    assert_eq!(st.running.read().await.len(), 1, "no second process was started");
+    assert!(
+        !fake.killed.load(Ordering::SeqCst),
+        "the old process must not be killed"
+    );
+    assert_eq!(
+        st.running.read().await.len(),
+        1,
+        "no second process was started"
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_loopback_endpoint_skips_the_workspace_proxy_but_keeps_it_for_everything_else() {
+async fn a_claude_session_carries_no_proxy_and_only_its_loopback_base_url() {
     let (dir, st, ws, fake) = fixture().await;
     let home = dir.path().join("accounts/claude/tun");
     std::fs::create_dir_all(&home).unwrap();
@@ -2543,6 +2588,7 @@ async fn a_loopback_endpoint_skips_the_workspace_proxy_but_keeps_it_for_everythi
         "models": ["claude-opus-5-5"],
         "default_model": "claude-opus-5-5",
         "direct": true,
+        "quota": {"node": "ali", "account": "peer-tun"},
     });
     sqlx::query(
         "INSERT INTO accounts (id, provider, display_name, auth_mode, status, config_dir, created_at, endpoint)
@@ -2554,29 +2600,81 @@ async fn a_loopback_endpoint_skips_the_workspace_proxy_but_keeps_it_for_everythi
     .await
     .unwrap();
     // A workspace shell's proxy, as node_net_env would inject it.
-    let req = serde_json::from_value(serde_json::json!({"text":"fixture","agent":"claude","account":"tun",
-        "env":{"https_proxy":"http://10.126.126.198:7897","no_proxy":"10.0.0.0/8"}}))
+    let req = serde_json::from_value(
+        serde_json::json!({"text":"fixture","agent":"claude","account":"tun",
+        "env":{"https_proxy":"http://10.126.126.198:7897","no_proxy":"10.0.0.0/8"}}),
+    )
     .unwrap();
+    // A direct endpoint with no peer to vouch for its AMA does not start.
+    // (Asking a real peer is not done in tests; "tun" is vouched for below.)
+    let mut unpeered = endpoint.clone();
+    unpeered.as_object_mut().unwrap().remove("quota");
+    sqlx::query(
+        "INSERT INTO accounts (id, provider, display_name, auth_mode, status, config_dir, created_at, endpoint)
+         VALUES ('tun-unpeered', 'claude', 'Unpeered', 'endpoint', 'ok', ?1, '0', ?2)",
+    )
+    .bind(home.display().to_string())
+    .bind(unpeered.to_string())
+    .execute(st.db.pool())
+    .await
+    .unwrap();
+    let t = fake.clone();
+    let Err(refused) = prompt_using(
+        st.clone(),
+        ws.to_string(),
+        serde_json::from_value(
+            serde_json::json!({"text":"fixture","agent":"claude","account":"tun-unpeered"}),
+        )
+        .unwrap(),
+        move |_| t.clone(),
+    )
+    .await
+    else {
+        panic!("an unverified direct endpoint must not start");
+    };
+    assert!(
+        refused.message().contains("无法核对"),
+        "{}",
+        refused.message()
+    );
+    assert!(!fake.launched.load(Ordering::SeqCst));
+    crate::accounts::vouch_direct_egress_for_test("tun");
     let t = fake.clone();
     let _ = prompt_using(st, ws.to_string(), req, move |_| t.clone())
         .await
         .unwrap_or_else(|e| panic!("{}", e.message()));
     let cmd = launched_command(&fake).replace('\'', "");
-    assert!(cmd.contains("https_proxy=http://10.126.126.198:7897"), "workspace downloads keep their proxy");
-    for key in ["NO_PROXY", "no_proxy"] {
-        let line = cmd
-            .lines()
-            .find(|l| l.contains(&format!("{key}=")))
-            .unwrap_or_else(|| panic!("{key} missing"));
-        assert!(line.contains("127.0.0.1") && line.contains("localhost"), "{line}");
-        assert!(line.contains("10.0.0.0/8"), "existing entries stay: {line}");
+    // Claude 出口审计：Claude 会话不带任何代理，注入的、继承的都不行，
+    // 唯一的出口是指向 AMA 隧道的 base URL。
+    assert!(
+        !cmd.contains("10.126.126.198"),
+        "no proxy reaches a Claude session: {cmd}"
+    );
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ] {
+        assert!(
+            cmd.lines()
+                .any(|l| l.contains("unset") && l.split_whitespace().any(|w| w == key)),
+            "{key} is unset in cmd.sh: {cmd}"
+        );
     }
     assert!(cmd.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:7890"));
     assert!(cmd.contains("DISABLE_TELEMETRY=1") && cmd.contains("DISABLE_AUTOUPDATER=1"));
     // Nothing goes to Anthropic outside the base URL: no bootstrap or other
     // background calls, and no WebFetch domain check.
     assert!(cmd.contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"));
-    assert!(cmd.contains(r#"{"skipWebFetchPreflight":true}"#), "{cmd}");
+    assert!(cmd.contains(r#""skipWebFetchPreflight":true"#), "{cmd}");
+    // The base URL is pinned over project settings, without the credential.
+    assert!(
+        cmd.contains(r#""ANTHROPIC_BASE_URL":"http://127.0.0.1:7890""#),
+        "{cmd}"
+    );
 }
 
 /// CLI stream-json for a turn that leaves `sleep 120` running in the background.
@@ -2592,7 +2690,10 @@ fn turn_leaving_background(task: &str, moved_later: bool) -> Vec<String> {
     }
     lines.push(format!(r#"{{"type":"user","message":{{"role":"user","content":[{{"tool_use_id":"toolu_bg","type":"tool_result","content":"Command running in background with ID: {task}"}}]}},"parent_tool_use_id":null}}"#));
     lines.push(r#"{"type":"assistant","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"started it"}]},"parent_tool_use_id":null}"#.to_owned());
-    lines.push(r#"{"type":"result","subtype":"success","is_error":false,"result":"started it"}"#.to_owned());
+    lines.push(
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"started it"}"#
+            .to_owned(),
+    );
     lines
 }
 
@@ -2613,7 +2714,11 @@ async fn started_session(
 }
 
 fn eof_written(fake: &FakeTransport) -> bool {
-    fake.inputs.lock().unwrap().iter().any(|(_, p)| p.starts_with("EOF\t"))
+    fake.inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, p)| p.starts_with("EOF\t"))
 }
 
 async fn send(
@@ -2638,16 +2743,39 @@ async fn a_turn_that_leaves_a_background_task_keeps_input_open_for_send_interjec
         let lines = turn_leaving_background("bsleep", moved_later);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         crate::run::feed_for_test(&st, sid, fake.clone(), &lines).await;
-        assert!(!eof_written(&fake), "moved_later={moved_later}: input closed with a task still running");
-        assert_eq!(live.state.lock().await.bg.len(), 1, "moved_later={moved_later}");
+        assert!(
+            !eof_written(&fake),
+            "moved_later={moved_later}: input closed with a task still running"
+        );
+        assert_eq!(
+            live.state.lock().await.bg.len(),
+            1,
+            "moved_later={moved_later}"
+        );
         assert_eq!(crate::run::gate(&st, sid).await, crate::run::Gate::Open);
 
         let t0 = std::time::Instant::now();
-        let sent = send(&st, ws, &fake, serde_json::json!({"text":"first: send","agent":"claude","resume":true})).await;
+        let sent = send(
+            &st,
+            ws,
+            &fake,
+            serde_json::json!({"text":"first: send","agent":"claude","resume":true}),
+        )
+        .await;
         assert_eq!(sent["interjected"], true, "{sent}");
-        let joined = send(&st, ws, &fake, serde_json::json!({"text":"second: interject","agent":"claude","interject":true})).await;
+        let joined = send(
+            &st,
+            ws,
+            &fake,
+            serde_json::json!({"text":"second: interject","agent":"claude","interject":true}),
+        )
+        .await;
         assert_eq!(joined["interjected"], true, "{joined}");
-        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            t0.elapsed()
+        );
 
         // Written into the same process, in the order they were sent.
         let payloads: Vec<String> = fake
@@ -2684,7 +2812,7 @@ async fn a_queued_message_goes_straight_into_a_session_that_only_has_background_
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join(crate::accounts::KEY_FILE), "blz-fixture-stand-in").unwrap();
     let endpoint = serde_json::json!({"base_url": "http://127.0.0.1:7890", "models": ["claude-opus-5-5"],
-        "default_model": "claude-opus-5-5", "direct": true});
+        "default_model": "claude-opus-5-5", "direct": true, "quota": {"node": "ali", "account": "peer-ep"}});
     sqlx::query(
         "INSERT INTO accounts (id, provider, display_name, auth_mode, status, config_dir, created_at, endpoint)
          VALUES ('ep', 'claude', 'Endpoint', 'endpoint', 'ok', ?1, '0', ?2)",
@@ -2694,10 +2822,24 @@ async fn a_queued_message_goes_straight_into_a_session_that_only_has_background_
     .execute(st.db.pool())
     .await
     .unwrap();
-    let first = send(&st, ws, &fake, serde_json::json!({"text":"start","agent":"claude","account":"ep"})).await;
+    crate::accounts::vouch_direct_egress_for_test("ep");
+    let first = send(
+        &st,
+        ws,
+        &fake,
+        serde_json::json!({"text":"start","agent":"claude","account":"ep"}),
+    )
+    .await;
     let sid = SessionId(first["session_id"].as_str().unwrap().parse().unwrap());
     pin_running(&st, sid).await;
-    st.running.read().await[&sid].live.clone().unwrap().state.lock().await.pending_user = 0;
+    st.running.read().await[&sid]
+        .live
+        .clone()
+        .unwrap()
+        .state
+        .lock()
+        .await
+        .pending_user = 0;
     let lines = turn_leaving_background("bsleep", false);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     crate::run::feed_for_test(&st, sid, fake.clone(), &lines).await;
@@ -2716,11 +2858,23 @@ async fn a_queued_message_goes_straight_into_a_session_that_only_has_background_
     )
     .await;
     let status = resp.status();
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-    assert!(status.is_success(), "{status} {}", String::from_utf8_lossy(&body));
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(
+        status.is_success(),
+        "{status} {}",
+        String::from_utf8_lossy(&body)
+    );
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
-            if fake.inputs.lock().unwrap().iter().any(|(_, p)| p.contains("queued while background runs")) {
+            if fake
+                .inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p.contains("queued while background runs"))
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -2732,12 +2886,23 @@ async fn a_queued_message_goes_straight_into_a_session_that_only_has_background_
             sqlx::query_as("SELECT request, held FROM queued_messages").fetch_all(st.db.pool()),
         )
         .unwrap();
-        panic!("queued message not delivered within 1 s ({:?}): {rows:?}", t0.elapsed())
+        panic!(
+            "queued message not delivered within 1 s ({:?}): {rows:?}",
+            t0.elapsed()
+        )
     });
-    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queued_messages")
-        .fetch_one(st.db.pool())
-        .await
-        .unwrap();
+    // The row is removed right after the input is written; give it a moment.
+    let mut left: i64 = 1;
+    for _ in 0..100 {
+        left = sqlx::query_scalar("SELECT COUNT(*) FROM queued_messages")
+            .fetch_one(st.db.pool())
+            .await
+            .unwrap();
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(left, 0);
 
     // A message queued for a new conversation is not slipped into this one.
@@ -2754,7 +2919,12 @@ async fn a_queued_message_goes_straight_into_a_session_that_only_has_background_
     .await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
-        !fake.inputs.lock().unwrap().iter().any(|(_, p)| p.contains("for a new conversation")),
+        !fake
+            .inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, p)| p.contains("for a new conversation")),
         "a new conversation's message went into the open one"
     );
 }
@@ -2773,13 +2943,31 @@ async fn closed_input_gets_the_same_reason_on_every_path_and_can_end_its_backgro
         s.bg.insert("bsleep".into());
         s.finished_at = long_ago();
     }
-    let sent = send(&st, ws, &fake, serde_json::json!({"text":"hello","agent":"claude","resume":true})).await;
-    let joined = send(&st, ws, &fake, serde_json::json!({"text":"hello","agent":"claude","interject":true})).await;
+    let sent = send(
+        &st,
+        ws,
+        &fake,
+        serde_json::json!({"text":"hello","agent":"claude","resume":true}),
+    )
+    .await;
+    let joined = send(
+        &st,
+        ws,
+        &fake,
+        serde_json::json!({"text":"hello","agent":"claude","interject":true}),
+    )
+    .await;
     assert_eq!(sent["admitted"], false);
     assert_eq!(joined["admitted"], false);
-    assert_eq!(sent["reason"], joined["reason"], "send and interject must agree");
+    assert_eq!(
+        sent["reason"], joined["reason"],
+        "send and interject must agree"
+    );
     let reason = sent["reason"].as_str().unwrap();
-    assert!(reason.contains("1 background task") && !reason.contains("already running"), "{reason}");
+    assert!(
+        reason.contains("1 background task") && !reason.contains("already running"),
+        "{reason}"
+    );
     assert_eq!(sent["input_closed"], true);
     assert_eq!(sent["background_tasks"], 1);
     assert!(fake.inputs.lock().unwrap().is_empty());
@@ -2810,7 +2998,11 @@ async fn closed_input_gets_the_same_reason_on_every_path_and_can_end_its_backgro
     watcher.await.unwrap();
     assert!(fake.killed.load(Ordering::SeqCst));
     assert_ne!(r["admitted"], false, "{r}");
-    assert_ne!(r["session_id"], sid.to_string(), "a fresh process resumes the conversation");
+    assert_ne!(
+        r["session_id"],
+        sid.to_string(),
+        "a fresh process resumes the conversation"
+    );
 }
 
 #[tokio::test]
@@ -2835,19 +3027,122 @@ async fn recorded_cli_turns_with_background_work_keep_input_open() {
         ),
         (
             "moved to background",
-            include_str!("../../tests/fixtures/claude-2.1.323-turn-moves-command-to-background.jsonl"),
+            include_str!(
+                "../../tests/fixtures/claude-2.1.323-turn-moves-command-to-background.jsonl"
+            ),
         ),
     ] {
         let (_dir, st, ws, fake) = fixture().await;
         let (sid, live) = started_session(&st, ws, &fake).await;
         let lines: Vec<&str> = recorded.lines().filter(|l| !l.is_empty()).collect();
         crate::run::feed_for_test(&st, sid, fake.clone(), &lines).await;
-        assert!(!eof_written(&fake), "{name}: input closed with a task still running");
+        assert!(
+            !eof_written(&fake),
+            "{name}: input closed with a task still running"
+        );
         assert_eq!(live.state.lock().await.bg.len(), 1, "{name}");
-        assert_eq!(crate::run::gate(&st, sid).await, crate::run::Gate::Open, "{name}");
+        assert_eq!(
+            crate::run::gate(&st, sid).await,
+            crate::run::Gate::Open,
+            "{name}"
+        );
         let t0 = std::time::Instant::now();
-        let r = send(&st, ws, &fake, serde_json::json!({"text":"right after","agent":"claude","interject":true})).await;
+        let r = send(
+            &st,
+            ws,
+            &fake,
+            serde_json::json!({"text":"right after","agent":"claude","interject":true}),
+        )
+        .await;
         assert_eq!(r["interjected"], true, "{name}: {r}");
         assert!(t0.elapsed() < std::time::Duration::from_secs(1));
     }
+}
+
+/// A workspace whose folder is gone (worktree merged and removed) is not
+/// started into an `exit 96`: the answer says so plainly and lists what can
+/// be done, and no session or process is created.
+#[tokio::test]
+async fn a_missing_workspace_folder_is_explained_with_recovery_choices() {
+    use axum::response::IntoResponse;
+    let (dir, st, ws, fake) = fixture().await;
+    let gone = dir.path().join("worktrees/merged-and-removed");
+    sqlx::query("UPDATE workspaces SET path=?2, branch='feat/x', base_commit='abc', repo_root=?3 WHERE id=?1")
+        .bind(ws.to_string())
+        .bind(gone.display().to_string())
+        .bind(dir.path().display().to_string())
+        .execute(st.db.pool())
+        .await
+        .unwrap();
+    let main = WorkspaceId::new();
+    sqlx::query("INSERT INTO workspaces (id, node_id, name, path, created_at) VALUES (?1, 'node', 'main', ?2, '0')")
+        .bind(main.to_string()).bind(dir.path().display().to_string()).execute(st.db.pool()).await.unwrap();
+    let req =
+        serde_json::from_value(serde_json::json!({ "text": "hi", "agent": "claude" })).unwrap();
+    let t = fake.clone();
+    let Err(err) = prompt_using(st.clone(), ws.to_string(), req, move |_| t.clone()).await else {
+        panic!("must not start");
+    };
+    assert!(!fake.launched.load(Ordering::SeqCst));
+    let res = err.into_response();
+    assert_eq!(res.status(), axum::http::StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(res.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "workspace_missing");
+    assert!(body["error"].as_str().unwrap().contains("工作区目录不存在"));
+    let actions: Vec<&str> = body["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "rebuild_worktree",
+            "open_main_repo",
+            "recreate",
+            "move",
+            "view_only",
+            "archive"
+        ]
+    );
+    assert_eq!(body["options"][1]["workspace_id"], main.to_string());
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+        .fetch_one(st.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+
+    // 「重新建空目录」 puts the folder back at the recorded path.
+    let out = crate::api::relocate_workspace(
+        axum::extract::State(st.clone()),
+        axum::extract::Path(ws.to_string()),
+        axum::Json(serde_json::from_value(serde_json::json!({"action": "recreate"})).unwrap()),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert!(gone.is_dir(), "{:?}", out.0);
+    // 「改到新路径」 only accepts a folder that exists.
+    let bad = crate::api::relocate_workspace(
+        axum::extract::State(st.clone()),
+        axum::extract::Path(ws.to_string()),
+        axum::Json(
+            serde_json::from_value(
+                serde_json::json!({"action": "move", "path": "/definitely/not/here"}),
+            )
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert!(bad.is_err());
+}
+
+#[test]
+fn exit_96_is_explained_as_a_missing_folder() {
+    let m = crate::api::workspace_missing_message("gpu-1", "/data/wt/x");
+    assert!(m.contains("gpu-1") && m.contains("/data/wt/x") && m.contains("工作区目录不存在"));
+    assert!(crate::api::workspace_missing_message("local", "/a").contains("这台电脑"));
 }

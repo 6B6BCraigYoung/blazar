@@ -57,6 +57,49 @@ fn deny(status: StatusCode, msg: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// The account is known but its AMA is not an enabled roster entry. Kept
+/// apart from `authentication_error` so a checker never reads it as a bad key.
+pub const EGRESS_UNAVAILABLE: &str = "blazar_egress_unavailable";
+
+fn egress_unavailable(node: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(json!({ "type": "error", "error": {
+            "type": EGRESS_UNAVAILABLE,
+            "message": format!(
+                "This account is bound to AMA \"{node}\", which is not an enabled entry of the AMA roster; \
+                 the request was refused and was not sent through any other egress"
+            ),
+        } })),
+    )
+        .into_response()
+}
+
+fn egress_refused(why: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(
+            json!({ "type": "error", "error": { "type": EGRESS_UNAVAILABLE, "message": why } }),
+        ),
+    )
+        .into_response()
+}
+
+/// The AMA a presented key belongs to when that AMA is off the roster.
+async fn unlisted_node(st: &Shared, key: &[u8], presented: &str) -> Option<String> {
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, egress_node FROM accounts WHERE provider = 'claude' AND auth_mode = 'token'
+           AND disabled = 0 AND egress_node IS NOT NULL",
+    )
+    .fetch_all(st.db.pool())
+    .await
+    .ok()?;
+    rows.into_iter()
+        .find(|(id, _)| crate::proxy::secret_for(key, id) == presented)
+        .and_then(|(_, node)| node)
+        .filter(|node| !crate::link::is_ama(node))
+}
+
 struct Bound {
     id: String,
     node: String,
@@ -65,18 +108,19 @@ struct Bound {
 fn bound_rows() -> &'static str {
     "SELECT id, egress_node, native_config_dir, native_login_email FROM accounts
      WHERE provider = 'claude' AND auth_mode = 'token' AND disabled = 0
-       AND status != 'logged_out' AND egress_node IN ('ama-0', 'ama-1')
+       AND status != 'logged_out' AND egress_node IN (SELECT value FROM json_each(?1))
        AND native_config_dir IS NOT NULL"
 }
 
 fn enrolled(row: &(String, String, String, Option<String>)) -> bool {
     let (_, node, dir, email) = row;
-    matches!(node.as_str(), "ama-0" | "ama-1")
+    crate::link::is_ama(node)
         && crate::accounts::valid_native_identity(dir, email.as_deref().unwrap_or_default())
 }
 
 async fn bound_account(st: &Shared, key: &[u8], presented: &str) -> Result<Option<Bound>, String> {
     let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(bound_rows())
+        .bind(crate::link::ama_roster_json())
         .fetch_all(st.db.pool())
         .await
         .map_err(|_| "无法读取账号配置")?;
@@ -130,10 +174,7 @@ fn remote_command() -> String {
     )
 }
 
-async fn master_for(
-    st: &Shared,
-    node: &str,
-) -> Result<Arc<Mutex<Master>>, String> {
+async fn master_for(st: &Shared, node: &str) -> Result<Arc<Mutex<Master>>, String> {
     let mut map = st.proxy.egress.lock().await;
     if let Some(existing) = map.get(node) {
         let alive = matches!(existing.lock().await.child.try_wait(), Ok(None));
@@ -199,8 +240,8 @@ async fn read_head(stdout: &mut tokio::process::ChildStdout) -> Result<(Value, V
     loop {
         if let Some(at) = buf.iter().position(|&b| b == b'\n') {
             let rest = buf.split_off(at + 1);
-            let line: Value = serde_json::from_slice(&buf[..at])
-                .map_err(|_| "出口代理的响应格式无效")?;
+            let line: Value =
+                serde_json::from_slice(&buf[..at]).map_err(|_| "出口代理的响应格式无效")?;
             return Ok((line, rest));
         }
         if buf.len() > MAX_LINE {
@@ -260,9 +301,7 @@ fn respond(mut child: tokio::process::Child, head: &Value, rest: Vec<u8>) -> Res
         futures::channel::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
     tokio::spawn(async move {
         let mut buf = [0u8; 65536];
-        if !rest.is_empty()
-            && tx.send(Ok(axum::body::Bytes::from(rest))).await.is_err()
-        {
+        if !rest.is_empty() && tx.send(Ok(axum::body::Bytes::from(rest))).await.is_err() {
             return;
         }
         loop {
@@ -297,6 +336,9 @@ pub async fn forward(st: &Shared, key: &[u8], req: Request) -> Response {
     let bound = match bound_account(st, key, &presented).await {
         Ok(Some(bound)) => bound,
         Ok(None) => {
+            if let Some(node) = unlisted_node(st, key, &presented).await {
+                return egress_unavailable(&node);
+            }
             return deny(
                 StatusCode::UNAUTHORIZED,
                 "Blazar does not recognize this account key (the account may have been deleted or disabled)",
@@ -304,6 +346,9 @@ pub async fn forward(st: &Shared, key: &[u8], req: Request) -> Response {
         }
         Err(e) => return deny(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    if let Some(e) = blazar_transport::ama_route_error() {
+        return egress_refused(&e);
+    }
     let method = req.method().clone();
     if !METHODS.contains(&method.as_str()) {
         return deny(StatusCode::BAD_REQUEST, "Unsupported request method");
@@ -356,15 +401,74 @@ pub async fn forward(st: &Shared, key: &[u8], req: Request) -> Response {
     }
 }
 
+/// What one authenticated probe through an account's AMA came back with.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Probed {
+    pub status: u16,
+    /// Anthropic answered. `false` means the AMA agent answered for itself
+    /// (no stored credential, a refused or rate-limited refresh, a dead
+    /// upstream), which it does with an empty header list.
+    pub upstream: bool,
+    pub body: Value,
+}
+
+/// Endpoint the verification probe asks for: it needs a valid credential but
+/// spends no model usage.
+pub(crate) const VERIFY_PATH: &str = "/v1/models?limit=1";
+
+/// Send one `GET /v1/models` for `account` through its bound AMA. The AMA
+/// agent supplies the stored credential exactly as for model traffic; nothing
+/// is written and no credential crosses the channel. `Err` means the AMA or
+/// the channel could not be reached.
+pub(crate) async fn probe_credential(
+    st: &Shared,
+    account: &str,
+    node: &str,
+) -> Result<Probed, String> {
+    if !crate::link::is_ama(node) {
+        return Err(format!("{node} 不在 AMA 清单里"));
+    }
+    let run = async {
+        let mut child = channel(st, node).await?;
+        let op = json!({"op": "egress", "account": account});
+        let frame = json!({
+            "method": "GET", "path": VERIFY_PATH, "body": 0,
+            "headers": [
+                ["anthropic-version", "2023-06-01"],
+                ["anthropic-beta", "oauth-2025-04-20"],
+            ],
+        });
+        send_op(&mut child, &op, &frame, &[]).await?;
+        let mut stdout = child.stdout.take().ok_or("出口通道输出不可用")?;
+        let (head, mut body) = read_head(&mut stdout).await?;
+        let status = head_response(&head)?.as_u16();
+        stdout
+            .take(64 * 1024)
+            .read_to_end(&mut body)
+            .await
+            .map_err(|e| format!("出口通道读取失败：{e}"))?;
+        drop(child);
+        Ok(Probed {
+            status,
+            upstream: head["headers"].as_array().is_some_and(|h| !h.is_empty()),
+            body: serde_json::from_slice(&body).unwrap_or_default(),
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), run)
+        .await
+        .map_err(|_| format!("{node} 60 秒内没有回应"))?
+}
+
 /// Deposit a credential on the bound AMA's private account directory. The
 /// credential travels over the SSH channel only; the Hub never stores it.
 pub async fn store(st: &Shared, account: &str, kind: &str, data: &[u8]) -> Result<(), String> {
     let node: Option<String> = sqlx::query_scalar(
         "SELECT egress_node FROM accounts
          WHERE id = ?1 AND provider = 'claude' AND auth_mode = 'token' AND disabled = 0
-           AND egress_node IN ('ama-0', 'ama-1')",
+           AND egress_node IN (SELECT value FROM json_each(?2))",
     )
     .bind(account)
+    .bind(crate::link::ama_roster_json())
     .fetch_optional(st.db.pool())
     .await
     .map_err(|e| e.to_string())?

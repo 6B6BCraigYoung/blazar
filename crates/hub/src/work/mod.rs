@@ -4,6 +4,7 @@ pub mod failures;
 pub mod inbox;
 pub mod review;
 pub mod rules;
+pub mod scopes;
 pub mod scripts;
 pub mod snippets;
 pub mod tasks;

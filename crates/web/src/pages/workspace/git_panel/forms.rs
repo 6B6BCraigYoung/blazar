@@ -384,18 +384,34 @@ fn GitFormReady(
         <Modal label=head_title class="dlg wide" on_close=Callback::new(move |_| close())>
             <h3>{head_title}</h3>
             {fields}
-            {show_ai.then(|| view! {
-                <label class="field">
-                    "AI 起草账号"
-                    <select disabled=move || drafting.get() prop:value=move||account.get()
-                        on:change=move|e|account.set(event_target_value(&e))>
-                        <option value="">{default_label}</option>
-                        {move||choices.get().into_iter().map(|(id,label)|view!{
-                            <option value=id>{format!("单独起草 · {label}")}</option>
-                        }).collect_view()}
-                    </select>
-                </label>
-            })}
+            {show_ai
+                .then(|| {
+                    view! {
+                        <label class="field">
+                            "AI 起草账号"
+                            <select
+                                disabled=move || drafting.get()
+                                prop:value=move || account.get()
+                                on:change=move |e| account.set(event_target_value(&e))
+                            >
+                                <option value="">{default_label}</option>
+                                {move || {
+                                    choices
+                                        .get()
+                                        .into_iter()
+                                        .map(|(id, label)| {
+                                            view! {
+                                                <option value=id>
+                                                    {format!("单独起草 · {label}")}
+                                                </option>
+                                            }
+                                        })
+                                        .collect_view()
+                                }}
+                            </select>
+                        </label>
+                    }
+                })}
             <div class="dlg-foot">
                 {show_ai
                     .then(|| {

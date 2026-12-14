@@ -251,15 +251,7 @@ pub(crate) async fn post(st: &Shared, sid: &str, ask: &Ask, context: &str) -> Ap
     Ok(id)
 }
 
-async fn thread_permission_mode(st: &Shared, thread: &str) -> Option<String> {
-    let sid: String = sqlx::query_scalar(
-        "SELECT id FROM sessions WHERE COALESCE(thread_id, id) = ?1 ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(thread)
-    .fetch_optional(st.db.pool())
-    .await
-    .ok()
-    .flatten()?;
+async fn session_permission_mode(st: &Shared, sid: &str) -> Option<String> {
     let sid = SessionId(sid.parse().ok()?);
     let events = st.db.events_since(sid, 0).await.ok()?;
     events.iter().find_map(|e| match &e.kind {
@@ -268,6 +260,15 @@ async fn thread_permission_mode(st: &Shared, thread: &str) -> Option<String> {
         } => permission_mode.clone(),
         _ => None,
     })
+}
+
+fn answer_mode<'a>(runtime: &str, mode: &'a str) -> &'a str {
+    match (runtime, mode) {
+        ("codex", "workspaceWrite") => "workspace-write",
+        ("codex", "readOnly") => "read-only",
+        ("codex", "dangerFullAccess") => "danger-full-access",
+        _ => mode,
+    }
 }
 
 pub async fn answer_ask(
@@ -280,7 +281,7 @@ pub async fn answer_ask(
         return Err(ApiError::bad_request("回复不能是空的"));
     }
     let row = sqlx::query(
-        "SELECT i.workspace_id, i.thread_id, i.kind, i.ref_id, COALESCE(i.ask, s.ask) AS card_ask,
+        "SELECT i.workspace_id, i.thread_id, i.kind, i.ref_id, s.id AS source_session, s.runtime_kind, s.account_id, COALESCE(i.ask, s.ask) AS card_ask,
                 (SELECT COUNT(*) FROM inbox o WHERE o.session_id = i.session_id AND o.kind = 'question'
                    AND o.ref_id = i.ref_id) AS cards
          FROM inbox i LEFT JOIN sessions s ON s.id = i.session_id
@@ -299,6 +300,7 @@ pub async fn answer_ask(
     if kind != "question" || !ref_id.as_deref().is_some_and(|r| r.starts_with("ask:")) {
         return Err(ApiError::bad_request("这张卡片不是在问你的问题"));
     }
+    crate::scopes::answered(&st, &id, &text).await;
     let workspace_id: Option<String> = row.try_get("workspace_id")?;
     let thread: Option<String> = row.try_get("thread_id")?;
     let (Some(workspace_id), Some(thread)) = (workspace_id, thread) else {
@@ -309,13 +311,28 @@ pub async fn answer_ask(
         Some(ask) if cards > 1 => format!("关于「{}」：{text}", ask.question),
         _ => text,
     };
-    let permission_mode = thread_permission_mode(&st, &thread).await;
+    let source: String = row
+        .try_get::<Option<String>, _>("source_session")?
+        .ok_or_else(|| ApiError::bad_request("找不到发起问题的会话"))?;
+    let runtime: String = row.try_get("runtime_kind")?;
+    let runtime = match runtime.as_str() {
+        "claude_cli" => "claude",
+        "codex_app_server" => "codex",
+        other => other,
+    };
+    let permission_mode = session_permission_mode(&st, &source)
+        .await
+        .map(|mode| answer_mode(runtime, &mode).to_owned());
     let prompt = PromptRequest {
         text,
         resume: true,
         resume_session: Some(thread.clone()),
         permission_mode,
-        interject: true,
+        agent: Some(runtime.to_owned()),
+        account: row.try_get("account_id")?,
+        interject: crate::run::running_in_thread(&st, WorkspaceId(workspace_id.parse()?), &thread)
+            .await
+            .is_some(),
         ..Default::default()
     };
     let queued = serde_json::json!({
@@ -323,6 +340,8 @@ pub async fn answer_ask(
         "resume": true,
         "resume_session": thread,
         "permission_mode": prompt.permission_mode,
+        "agent": prompt.agent,
+        "account": prompt.account,
     });
     let out = super::sessions::prompt_for_bot(st.clone(), workspace_id.clone(), prompt)
         .await
@@ -364,6 +383,13 @@ pub async fn answer_ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_uses_cli_spelling_for_codex_sandbox_modes() {
+        assert_eq!(answer_mode("codex", "workspaceWrite"), "workspace-write");
+        assert_eq!(answer_mode("codex", "readOnly"), "read-only");
+        assert_eq!(answer_mode("claude", "acceptEdits"), "acceptEdits");
+    }
 
     fn ok<T>(result: ApiResult<T>) -> T {
         result.unwrap_or_else(|error| panic!("{}", error.message()))
@@ -724,6 +750,50 @@ mod tests {
         assert_eq!(queued["text"], "推");
         assert_eq!(queued["resume_session"], sid.to_string());
         assert!(!crate::inbox::has_open_ask(&st, &sid.to_string()).await);
+
+        // Answering a verification-scope card is what turns the scope on.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::bots::jobs::SESSION_HEADER,
+            sid.to_string().parse().unwrap(),
+        );
+        let res = crate::scopes::request(
+            State(st.clone()),
+            headers,
+            Json(crate::scopes::ScopeRequest {
+                title: "构建产物与基准文件校验".into(),
+                steps: vec![crate::scopes::Step {
+                    command: "ls product".into(),
+                    why: String::new(),
+                }],
+                minutes: None,
+            }),
+        )
+        .await;
+        let res = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_slice(&res).unwrap();
+        let card = res["card"].as_str().unwrap().to_owned();
+        let ls = serde_json::json!({"tool_name": "Bash", "input": {"command": "ls product"}});
+        assert!(
+            crate::scopes::find(&st, &sid.to_string(), &ls)
+                .await
+                .is_none()
+        );
+        let _ = ok(answer_ask(
+            State(st.clone()),
+            Path(card),
+            Json(AnswerRequest {
+                text: crate::scopes::APPROVE.into(),
+            }),
+        )
+        .await);
+        assert!(
+            crate::scopes::find(&st, &sid.to_string(), &ls)
+                .await
+                .is_some()
+        );
         for (_, run) in st.running.write().await.drain() {
             run.task.abort();
         }

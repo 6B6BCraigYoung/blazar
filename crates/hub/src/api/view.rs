@@ -140,13 +140,13 @@ fn reconnecting_step(st: &AppState, activity: &str, session_id: &str) -> Option<
 }
 
 async fn latest_step(st: &AppState, session_id: &str) -> Option<WorkspaceStep> {
-    let filter = STEP_KINDS
+    let kinds = STEP_KINDS
         .iter()
-        .map(|k| format!("payload LIKE '{{\"type\":\"{k}\"%'"))
+        .map(|k| format!("'{k}'"))
         .collect::<Vec<_>>()
-        .join(" OR ");
+        .join(", ");
     let sql = format!(
-        "SELECT payload FROM events WHERE session_id = ?1 AND ({filter}) ORDER BY seq DESC LIMIT 1"
+        "SELECT payload FROM events WHERE session_id = ?1 AND type IN ({kinds}) ORDER BY seq DESC LIMIT 1"
     );
     let payload: Option<String> = sqlx::query_scalar(&sql)
         .bind(session_id)

@@ -109,6 +109,9 @@ fn ApprovalCard(chat: Chat, p: Pending) -> impl IntoView {
             None,
         )
     };
+    let id_dismiss = p.id.clone();
+    let dismiss =
+        move || chat.dismiss(id_dismiss.clone(), reject.get_untracked().trim().to_owned());
     let no2 = no.clone();
     let yes = {
         let id = id.clone();
@@ -119,7 +122,17 @@ fn ApprovalCard(chat: Chat, p: Pending) -> impl IntoView {
             chat.decide(id.clone(), true, String::new(), None);
         }
     };
-    let (labels, ph) = chat_model::approval_choices(plan);
+    let (mut labels, ph) = chat_model::approval_choices(plan);
+    let manual_only = r["manual_only"] == true;
+    let session = r["codex_mcp_session"] == true;
+    if manual_only {
+        labels[1] = "Allow this tool for this Codex session…";
+    }
+    let labels: Vec<_> = labels
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, label)| (i != 1 || !manual_only || session).then_some(label))
+        .collect();
     let n_opts = labels.len();
     let pick = {
         let yes = yes.clone();
@@ -129,7 +142,7 @@ fn ApprovalCard(chat: Chat, p: Pending) -> impl IntoView {
             (true, 0) => yes(Some("acceptEdits")),
             (true, 1) => yes(Some("default")),
             (false, 0) => yes(None),
-            (false, 1) => chat.allow_always(id.clone(), req.clone()),
+            (false, 1) if !manual_only || session => chat.allow_always(id.clone(), req.clone()),
             _ => no(),
         }
     };
@@ -170,7 +183,7 @@ fn ApprovalCard(chat: Chat, p: Pending) -> impl IntoView {
                 "Escape" => {
                     e.prevent_default();
                     e.stop_propagation();
-                    no2();
+                    dismiss();
                 }
                 "ArrowUp" | "ArrowDown" if !reject.get_untracked().contains('\n') => {
                     e.prevent_default();
@@ -191,7 +204,7 @@ fn ApprovalCard(chat: Chat, p: Pending) -> impl IntoView {
             Some(ApprovalKey::Reject) => {
                 e.prevent_default();
                 e.stop_propagation();
-                no2();
+                dismiss();
             }
             Some(ApprovalKey::Move(d)) => {
                 e.prevent_default();

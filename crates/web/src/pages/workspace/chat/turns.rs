@@ -18,9 +18,30 @@ pub fn group_turns(items: impl IntoIterator<Item = (String, bool)>) -> Vec<Turn>
     turns
 }
 
+// Removing an old page can lower scrollTop while the viewport stays pinned.
+// Match keepScroll in scroll.js, including one pixel of rounding tolerance.
+pub fn follow_bottom(previous: bool, last: i32, top: i32, gap: i32) -> bool {
+    if gap <= 1 {
+        true
+    } else if top + 1 < last {
+        false
+    } else {
+        gap < 80 || previous
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shrinking_the_page_keeps_the_tail_pinned_but_scrolling_up_releases_it() {
+        assert!(follow_bottom(true, 81916, 76482, 0));
+        assert!(follow_bottom(true, 81916, 76482, 1));
+        assert!(!follow_bottom(true, 81916, 81896, 20));
+        assert!(!follow_bottom(false, 150, 160, 120));
+        assert!(follow_bottom(false, 160, 220, 60));
+    }
 
     fn turns(items: &[(&str, bool)]) -> Vec<(String, Vec<String>)> {
         group_turns(items.iter().map(|(k, u)| ((*k).to_owned(), *u)))

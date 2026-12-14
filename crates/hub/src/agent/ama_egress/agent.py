@@ -160,8 +160,16 @@ def refresh_oauth(path, data):
         )
         resp = conn.getresponse()
         raw = resp.read(MAX_STORED)
+    except (OSError, http.client.HTTPException) as e:
+        die("login refresh is unreachable: %s" % type(e).__name__)
     finally:
         conn.close()
+    # Only a refusal means the login is gone. A rate limit or a server error
+    # says nothing about the credential and must not read as signed out.
+    if resp.status == 429:
+        die("login refresh is rate limited (429); try again later", 429)
+    if resp.status >= 500:
+        die("login refresh failed upstream (%d); try again later" % resp.status)
     if resp.status != 200:
         die("stored login refresh was refused; sign in again on this AMA", 401)
     try:

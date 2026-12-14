@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use leptos::html;
 use leptos::prelude::*;
@@ -17,17 +17,22 @@ use crate::md;
 
 use super::shell_block::Source;
 use super::state::{Chat, SubLoad};
-use super::turns::{Turn, group_turns};
+use super::turns::{Turn, follow_bottom, group_turns};
 
 #[derive(Clone, Copy)]
-pub struct Opened(RwSignal<HashSet<String>>);
+pub struct Opened {
+    details: RwSignal<HashSet<String>>,
+    // Keep in-progress retries outside the virtualized rows. A streamed step
+    // can evict a row before the reader clicks Retry or Cancel.
+    edits: StoredValue<HashMap<String, String>>,
+}
 
 impl Opened {
     fn is(self, k: &str) -> bool {
-        self.0.with_untracked(|s| s.contains(k))
+        self.details.with_untracked(|s| s.contains(k))
     }
     fn set(self, k: &str, on: bool) {
-        self.0.update(|s| {
+        self.details.update(|s| {
             if on {
                 s.insert(k.to_owned());
             } else {
@@ -233,21 +238,30 @@ pub fn Md(
             node_ref=el
             inner_html=html
             on:click=move |e: leptos::ev::MouseEvent| {
-                if let Some((chat, source, blocks, _)) = shell
-                    && e.is_trusted()
-                    && let Some(button) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                    && button.is_connected() && button.matches("button.cc-shell-review:not([hidden])").unwrap_or(false)
-                    && let Some(index) = button.get_attribute("data-shell-block").and_then(|i| i.parse::<usize>().ok())
-                    && let Some(display) = button.parent_element()
-                        .and_then(|p| p.query_selector("pre > code").ok().flatten()).and_then(|c| c.text_content())
+                if let Some((chat, source, blocks, _)) = shell && e.is_trusted()
+                    && let Some(button) = e
+                        .target()
+                        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    && button.is_connected()
+                    && button.matches("button.cc-shell-review:not([hidden])").unwrap_or(false)
+                    && let Some(index) = button
+                        .get_attribute("data-shell-block")
+                        .and_then(|i| i.parse::<usize>().ok())
+                    && let Some(display) = button
+                        .parent_element()
+                        .and_then(|p| p.query_selector("pre > code").ok().flatten())
+                        .and_then(|c| c.text_content())
                 {
-                    blocks.with_value(|blocks| {
-                        if let Some(Some(script)) = blocks.get(index) && script == &display {
-                            e.stop_propagation();
-                            source.with_value(|s| s.open(chat, script));
-                        }
-                    });
-                } else { copy_code(&e); }
+                    blocks
+                        .with_value(|blocks| {
+                            if let Some(Some(script)) = blocks.get(index) && script == &display {
+                                e.stop_propagation();
+                                source.with_value(|s| s.open(chat, script));
+                            }
+                        });
+                } else {
+                    copy_code(&e);
+                }
             }
         ></div>
     }
@@ -984,6 +998,7 @@ fn user_segments(text: &str) -> AnyView {
 #[component]
 fn UserMsg(
     chat: Chat,
+    opened: Opened,
     sid: String,
     seq: u64,
     text: String,
@@ -991,9 +1006,23 @@ fn UserMsg(
     long: bool,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
-    let editing = RwSignal::new(false);
-    let draft = RwSignal::new(String::new());
     let cp_key = format!("{sid}:{seq}");
+    let saved = opened.edits.with_value(|m| m.get(&cp_key).cloned());
+    let editing = RwSignal::new(saved.is_some());
+    let draft = RwSignal::new(saved.unwrap_or_default());
+    let edit_key = StoredValue::new(cp_key.clone());
+    let update_draft = move |value: String| {
+        opened.edits.update_value(|m| {
+            m.insert(edit_key.get_value(), value.clone());
+        });
+        draft.set(value);
+    };
+    let end_edit = move || {
+        opened.edits.update_value(|m| {
+            m.remove(&edit_key.get_value());
+        });
+        editing.set(false);
+    };
     let cp = Memo::new(move |_| chat.checkpoints.with(|c| c.get(&cp_key).cloned()));
     let sid2 = sid.clone();
     let t2 = text.clone();
@@ -1028,7 +1057,10 @@ fn UserMsg(
         if t.is_empty() {
             return;
         }
-        editing.set(false);
+        // retry() rejects a running thread. Keep the edit available in that case.
+        if !chat.running.get_untracked() {
+            end_edit();
+        }
         chat.retry(sid_edit.clone(), Some(t), later2());
     };
     let do_retry2 = do_retry.clone();
@@ -1047,7 +1079,7 @@ fn UserMsg(
         })
     });
     let edit = Callback::new(move |()| {
-        draft.set(t2.clone());
+        update_draft(t2.clone());
         editing.set(true);
     });
     let sid_r = sid.clone();
@@ -1110,12 +1142,12 @@ fn UserMsg(
                                 rows="3"
                                 aria-label="Edit message and retry"
                                 prop:value=move || draft.get()
-                                on:input=move |e| draft.set(event_target_value(&e))
+                                on:input=move |e| update_draft(event_target_value(&e))
                                 on:keydown=move |e| {
                                     if e.key() == "Escape" {
                                         e.prevent_default();
                                         e.stop_propagation();
-                                        editing.set(false);
+                                        end_edit();
                                     }
                                     if e.key() == "Enter" && (e.meta_key() || e.ctrl_key()) {
                                         e.prevent_default();
@@ -1129,7 +1161,7 @@ fn UserMsg(
                                     everything after it from context."
                                 </span>
                                 <span class="grow"></span>
-                                <button class="btn small" on:click=move |_| editing.set(false)>
+                                <button class="btn small" on:click=move |_| end_edit()>
                                     "Cancel"
                                 </button>
                                 <button class="btn small primary" on:click=move |_| go2()>
@@ -1647,7 +1679,7 @@ fn item_view(it: Item, chat: Chat, opened: Opened, ws: String, copyable: bool) -
             text,
             first,
             long,
-        } => view! { <UserMsg chat sid seq text first long /> }.into_any(),
+        } => view! { <UserMsg chat opened sid seq text first long /> }.into_any(),
         Body::Assistant { text } => {
             let done = RwSignal::new(false);
             let t = text.clone();
@@ -1718,7 +1750,13 @@ fn item_view(it: Item, chat: Chat, opened: Opened, ws: String, copyable: bool) -
     }
 }
 
-fn fold_slot(key: String, chat: Chat, opened: Opened, ws: String) -> AnyView {
+fn fold_slot(
+    key: String,
+    sig: Memo<Option<u64>>,
+    chat: Chat,
+    opened: Opened,
+    ws: String,
+) -> AnyView {
     let k = key.clone();
     let live = Memo::new(move |_| {
         chat.transcript.with(|t| match t.item(&k) {
@@ -1730,7 +1768,11 @@ fn fold_slot(key: String, chat: Chat, opened: Opened, ws: String) -> AnyView {
         })
     });
     let groups = move || {
-        chat.transcript.with(|t| match t.item(&key) {
+        // Unchanged folds need no regrouping or cloning on a streamed update.
+        if sig.get().is_none() {
+            return Vec::new();
+        }
+        chat.transcript.with_untracked(|t| match t.item(&key) {
             Some(Item {
                 body: Body::Fold(f),
                 ..
@@ -1776,9 +1818,11 @@ fn item_slot(
     let copyable = Memo::new(move |_| last_reply.with(|l| l.as_deref() == Some(k.as_str())));
     (move || {
         if fold.get() {
-            return fold_slot(key.clone(), chat, opened, ws.clone());
+            return fold_slot(key.clone(), sig, chat, opened, ws.clone());
         }
-        sig.track();
+        if sig.get().is_none() {
+            return ().into_any();
+        }
         match chat.transcript.with_untracked(|t| t.item(&key).cloned()) {
             Some(it) => item_view(it, chat, opened, ws.clone(), copyable.get()),
             None => ().into_any(),
@@ -1863,7 +1907,6 @@ extern "C" {
     fn hold_bottom(el: &web_sys::HtmlElement);
 }
 
-const WINDOW: usize = 120;
 const FOCUS_BEFORE: usize = 8;
 const FOCUS_MS: u32 = 2400;
 
@@ -1932,7 +1975,10 @@ pub fn Log(chat: Chat, tick: RwSignal<u32>, log_h: RwSignal<f64>) -> impl IntoVi
         }
         true
     });
-    let opened = Opened(RwSignal::new(HashSet::new()));
+    let opened = Opened {
+        details: RwSignal::new(HashSet::new()),
+        edits: StoredValue::new(HashMap::new()),
+    };
     let el = NodeRef::<html::Div>::new();
     let at_bottom = StoredValue::new(true);
     let last_top = StoredValue::new(0i32);
@@ -1948,7 +1994,11 @@ pub fn Log(chat: Chat, tick: RwSignal<u32>, log_h: RwSignal<f64>) -> impl IntoVi
         let measure = Closure::<dyn FnMut()>::new(move || {
             let target = target.clone();
             request_animation_frame(move || {
-                let _ = log_h.try_set(f64::from(target.client_height()));
+                // 高度没变就不通知：输入框底下的清单（Tray）读它，别让它白算一遍。
+                let h = f64::from(target.client_height());
+                if log_h.try_get_untracked().is_some_and(|old| old != h) {
+                    let _ = log_h.try_set(h);
+                }
             });
         });
         if let Ok(o) = web_sys::ResizeObserver::new(measure.as_ref().unchecked_ref()) {
@@ -1966,7 +2016,8 @@ pub fn Log(chat: Chat, tick: RwSignal<u32>, log_h: RwSignal<f64>) -> impl IntoVi
     });
     Effect::new(move |_| {
         chat.view.track();
-        opened.0.set(HashSet::new());
+        opened.details.set(HashSet::new());
+        opened.edits.set_value(HashMap::new());
         at_bottom.set_value(true);
         frozen.set(None);
     });
@@ -1976,16 +2027,19 @@ pub fn Log(chat: Chat, tick: RwSignal<u32>, log_h: RwSignal<f64>) -> impl IntoVi
         }
         el.get().map(|e| keep_scroll(&e)).is_some()
     });
-    let start = move |len: usize| {
-        frozen
-            .get()
-            .unwrap_or_else(|| len.saturating_sub(WINDOW))
-            .min(len)
-    };
+    let page = Memo::new(move |_| {
+        chat.transcript.with(|t| {
+            let len = t.items.len();
+            let start = frozen.get().unwrap_or_else(|| t.page_start(len)).min(len);
+            (start, t.page_start(start))
+        })
+    });
+    let earlier = move || page.get().0;
     let turns = Memo::new(move |_| {
+        let start = earlier();
         chat.transcript.with(|t| {
             group_turns(
-                t.items[start(t.items.len())..]
+                t.items[start..]
                     .iter()
                     .map(|it| (it.key.clone(), matches!(it.body, Body::User { .. }))),
             )
@@ -2001,12 +2055,12 @@ pub fn Log(chat: Chat, tick: RwSignal<u32>, log_h: RwSignal<f64>) -> impl IntoVi
             })
         }
     };
-    let earlier = move || chat.transcript.with(|t| start(t.items.len()));
     let show_earlier = move |_| {
+        at_bottom.set_value(false);
         if let Some(e) = el.get_untracked() {
             hold_tail(&e);
         }
-        frozen.set(Some(earlier().saturating_sub(WINDOW)));
+        frozen.set(Some(page.get().1));
     };
     let jumped = RwSignal::new(false);
     let query = leptos_router::hooks::use_query_map();
@@ -2025,18 +2079,12 @@ pub fn Log(chat: Chat, tick: RwSignal<u32>, log_h: RwSignal<f64>) -> impl IntoVi
             return;
         }
         let found = chat.transcript.with(|t| {
-            let i = crate::card_link::anchor_index(
-                t.items.iter().map(|it| it.key.as_str()),
-                &sid,
-                seq,
-            )?;
-            let len = t.items.len();
-            Some((i, len))
+            crate::card_link::anchor_index(t.items.iter().map(|it| it.key.as_str()), &sid, seq)
         });
-        let Some((i, len)) = found else { return };
+        let Some(i) = found else { return };
         handled.set_value(Some(mark));
         at_bottom.set_value(false);
-        let from = start(len).min(i.saturating_sub(FOCUS_BEFORE));
+        let from = earlier().min(i.saturating_sub(FOCUS_BEFORE));
         frozen.set(Some(from));
         jumped.set(true);
         let key = chat.transcript.with_untracked(|t| t.items[i].key.clone());
@@ -2158,14 +2206,15 @@ pub fn Log(chat: Chat, tick: RwSignal<u32>, log_h: RwSignal<f64>) -> impl IntoVi
                 if let Some(e) = el.try_get_untracked().flatten() {
                     mark_stuck(&e);
                     let top = e.scroll_top();
-                    let near = e.scroll_height() - top - e.client_height() < 80;
-                    if top + 1 < last_top.get_value() {
-                        at_bottom.set_value(false);
-                    } else if near {
-                        at_bottom.set_value(true);
-                    }
+                    let gap = e.scroll_height() - top - e.client_height();
+                    let bottom = follow_bottom(
+                        at_bottom.get_value(),
+                        last_top.get_value(),
+                        top,
+                        gap,
+                    );
+                    at_bottom.set_value(bottom);
                     last_top.set_value(top);
-                    let bottom = at_bottom.get_value();
                     if bottom && jumped.get_untracked() {
                         jumped.set(false);
                     }
@@ -2194,7 +2243,10 @@ pub fn Log(chat: Chat, tick: RwSignal<u32>, log_h: RwSignal<f64>) -> impl IntoVi
             <div class="cc-flow">
                 <Show when=move || { earlier() > 0 }>
                     <button type="button" class="cc-more cc-earlier" on:click=show_earlier>
-                        {move || format!("Show {} earlier", earlier().min(WINDOW))}
+                        {move || {
+                            let (start, prev) = page.get();
+                            format!("Show {} earlier", start - prev)
+                        }}
                     </button>
                 </Show>
                 <For

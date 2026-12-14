@@ -33,16 +33,6 @@ pub(super) fn icon(k: &str) -> String {
     })
 }
 
-const EFF_LABEL: [(&str, &str); 7] = [
-    ("minimal", "Minimal"),
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "Extra high"),
-    ("max", "Max"),
-    ("ultra", "Ultra"),
-];
-
 pub fn model_name(id: &str) -> String {
     if let Some(name) = crate::model_pick::custom_model_name(id) {
         return name;
@@ -82,10 +72,7 @@ pub fn model_name(id: &str) -> String {
 }
 
 pub(super) fn eff_label(e: &str) -> String {
-    EFF_LABEL
-        .iter()
-        .find(|x| x.0 == e)
-        .map_or_else(|| e.to_owned(), |x| x.1.to_owned())
+    blazar_core_types::effort::label_en(e).to_owned()
 }
 
 pub(super) fn editor_url(node: &str, path: &str, line: Option<u32>) -> (String, String) {

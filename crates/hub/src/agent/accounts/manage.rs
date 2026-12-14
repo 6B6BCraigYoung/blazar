@@ -4,7 +4,7 @@ use std::path::Path as FsPath;
 use std::path::PathBuf;
 
 use axum::extract::ConnectInfo;
-use axum::extract::{ Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -17,19 +17,28 @@ use std::net::SocketAddr;
 use crate::api::Shared;
 use crate::state::ServerEvent;
 
+#[cfg(test)]
+use super::TOKEN_FILE;
 use super::endpoint::{EndpointInput, PRESETS};
 use super::probe::{check, shell};
 use super::quota::{can_query_quota, refresh_quota};
 use super::selection::{model_blocks, running_of, score, windows_of};
-#[cfg(test)]
-use super::TOKEN_FILE;
 use super::{
-    Account, PROVIDERS, QUOTA_ONLY, all, default_home, fail, get,
-    mode_key, mode_of, prepare_dir, root,
+    Account, PROVIDERS, QUOTA_ONLY, all, default_home, fail, get, mode_key, mode_of, prepare_dir,
+    root,
 };
 
 const QUOTA_FRESH_MINUTES: i64 = 5;
 const LAST_OK_LOOKBACK_HOURS: i64 = 2;
+
+// SQLite keeps CROSS JOIN in this order. Filter the few recent sessions first,
+// then seek their events by session_id. A type-first plan visits the entire
+// event history on every account refresh, even when all sessions are old.
+const LAST_OK_SQL: &str = "SELECT s.account_id, MAX(e.ts)
+    FROM sessions s CROSS JOIN events e ON e.session_id = s.id
+    WHERE s.created_at > ?1 AND s.account_id IS NOT NULL
+      AND e.type IN ('progress', 'assistant_message', 'tool_use', 'thinking')
+    GROUP BY s.account_id";
 
 pub async fn list(State(st): State<Shared>) -> Response {
     let now = Utc::now();
@@ -46,21 +55,13 @@ pub async fn list(State(st): State<Shared>) -> Response {
     .collect();
     // Model output (text, thinking, tool calls) in a session is proof that a
     // request on that account went through. Only recent sessions matter here.
-    let last_ok: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
-        "SELECT s.account_id, MAX(e.ts) FROM sessions s JOIN events e ON e.session_id = s.id
-         WHERE s.created_at > ?1 AND s.account_id IS NOT NULL
-           AND (e.payload LIKE '{\"type\":\"progress\"%'
-             OR e.payload LIKE '{\"type\":\"assistant_message\"%'
-             OR e.payload LIKE '{\"type\":\"tool_use\"%'
-             OR e.payload LIKE '{\"type\":\"thinking\"%')
-         GROUP BY s.account_id",
-    )
-    .bind((now - Duration::hours(LAST_OK_LOOKBACK_HOURS)).to_rfc3339())
-    .fetch_all(st.db.pool())
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .collect();
+    let last_ok: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(LAST_OK_SQL)
+        .bind((now - Duration::hours(LAST_OK_LOOKBACK_HOURS)).to_rfc3339())
+        .fetch_all(st.db.pool())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let last_run: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
         "SELECT runtime_kind, MAX(created_at) FROM sessions GROUP BY runtime_kind",
     )
@@ -75,6 +76,7 @@ pub async fn list(State(st): State<Shared>) -> Response {
         let w = windows.get(&a.id).cloned().unwrap_or_default();
         let mut v = serde_json::to_value(&a).unwrap_or_default();
         v["stale"] = json!(!super::probe::fresh(a.checked_at.as_deref(), now));
+        v["egress_ama"] = json!(a.egress_node.as_deref().is_some_and(crate::link::is_ama));
         v["score"] = json!(score(&w, now));
         v["windows"] = json!(w.iter().filter(|x| x.live(now)).collect::<Vec<_>>());
         v["running"] = json!(running.get(&a.id).copied().unwrap_or(0));
@@ -88,7 +90,10 @@ pub async fn list(State(st): State<Shared>) -> Response {
         if a.kind == "endpoint" {
             v["balance"] = json!(super::endpoint::balance_of(&st, &a.id).await);
             v["route"] = json!(super::quota::route_of(&st, &a).await);
+            v["quota_synced_at"] = json!(super::quota::synced_at(&st, &a.id).await);
         }
+        v["can_verify"] = json!(super::verify::can_verify(&a));
+        v["verify"] = json!(super::verify::last_verdict(&st, &a.id).await);
         v["model_blocks"] = json!(
             blocks
                 .get(&a.id)
@@ -115,6 +120,7 @@ pub async fn list(State(st): State<Shared>) -> Response {
         "modes": modes,
         "root": root(&st).display().to_string(),
         "endpoint_presets": PRESETS,
+        "ama_nodes": blazar_transport::ama_nodes(),
     }))
     .into_response()
 }
@@ -213,19 +219,29 @@ pub async fn create(State(st): State<Shared>, peer: Peer, Json(req): Json<NewAcc
         if !local_peer(peer) || req.key.is_some() {
             return fail(StatusCode::FORBIDDEN, LOCAL_IMPORT_ONLY);
         }
-        let Some(node @ ("ama-0" | "ama-1")) = req.egress_node.as_deref() else {
+        let Some(node) = req
+            .egress_node
+            .as_deref()
+            .filter(|n| crate::link::is_ama(n))
+        else {
             return fail(StatusCode::BAD_REQUEST, "请选择账号所在的 AMA");
         };
-        let Some(dir) = req.native_config_dir.as_deref().filter(|v| valid_native_dir(v)) else {
+        let Some(dir) = req
+            .native_config_dir
+            .as_deref()
+            .filter(|v| valid_native_dir(v))
+        else {
             return fail(StatusCode::BAD_REQUEST, "请输入远端配置目录");
         };
         let email = req.native_login_email.as_deref().and_then(native_email);
         let id = uuid::Uuid::now_v7().to_string();
         let result = sqlx::query("INSERT INTO accounts (id,provider,display_name,auth_mode,status,created_at,egress_node,native_config_dir,native_login_email,workspace_grant_revision) VALUES (?,'claude',?,'token','unknown',?,?,?,?,1)")
             .bind(&id).bind(label).bind(Utc::now().to_rfc3339()).bind(node).bind(dir).bind(email).execute(st.db.pool()).await;
-        if let Err(e) = result { return fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()); }
+        if let Err(e) = result {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
         st.emit(ServerEvent::AccountsChanged);
-        return Json(get(&st,&id).await).into_response();
+        return Json(get(&st, &id).await).into_response();
     }
     if req.egress_node.is_some() {
         return fail(StatusCode::BAD_REQUEST, "账号出口无效");
@@ -251,7 +267,7 @@ pub async fn import_subscription(
     let (id, node) = match &request {
         LocalSubscriptionImport::Create { label, egress_node } => {
             let label = valid_label(label)?;
-            if !matches!(egress_node.as_str(), "ama-0" | "ama-1") {
+            if !crate::link::is_ama(egress_node) {
                 return Err("请选择账号所在的 AMA".into());
             }
             let id = uuid::Uuid::now_v7().to_string();
@@ -269,7 +285,7 @@ pub async fn import_subscription(
             .await
             .map_err(|e| e.to_string())?;
             match node.flatten().as_deref() {
-                Some(node @ ("ama-0" | "ama-1")) => (account_id.clone(), node.to_owned()),
+                Some(node) if crate::link::is_ama(node) => (account_id.clone(), node.to_owned()),
                 Some(_) => return Err("该账号没有绑定的 AMA".into()),
                 None => return Err("没有这个账号".into()),
             }
@@ -301,7 +317,9 @@ pub async fn import_subscription(
         .map_err(|e| e.to_string())?;
     }
     st.emit(ServerEvent::AccountsChanged);
-    get(st, &id).await.ok_or_else(|| "账号写入后读不回来".into())
+    get(st, &id)
+        .await
+        .ok_or_else(|| "账号写入后读不回来".into())
 }
 
 /// Never resolve a subscription file via an arbitrary path stored in an old account.
@@ -314,7 +332,9 @@ async fn create_managed_account(
     let dir = root(st).join(provider).join(&id);
     let shared = st.services.local(|| default_home(provider)).flatten();
     let (provider_owned, d) = (provider.to_owned(), dir.clone());
-    let write = tokio::task::spawn_blocking(move || prepare_dir(&provider_owned, &d, shared.as_deref())).await?;
+    let write =
+        tokio::task::spawn_blocking(move || prepare_dir(&provider_owned, &d, shared.as_deref()))
+            .await?;
     if let Err(error) = write {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         return Err(error.into());
@@ -371,12 +391,13 @@ pub async fn recover_native(
                 workspace_grant_revision = workspace_grant_revision + 1
          WHERE id = ?1 AND workspace_grant_revision = ?2 AND checked_at IS ?3
            AND disabled = 0 AND status = 'logged_out' AND provider = 'claude'
-           AND auth_mode = 'token' AND egress_node IN ('ama-0', 'ama-1')
+           AND auth_mode = 'token' AND egress_node IN (SELECT value FROM json_each(?4))
            AND native_config_dir IS NOT NULL",
     )
     .bind(&id)
     .bind(seen.workspace_grant_revision)
     .bind(seen.checked_at)
+    .bind(crate::link::ama_roster_json())
     .execute(st.db.pool())
     .await;
     match result {
@@ -499,7 +520,7 @@ pub async fn update(
     }
     if p.egress_node
         .as_deref()
-        .is_some_and(|n| !matches!(n, "ama-0" | "ama-1"))
+        .is_some_and(|n| !crate::link::is_ama(n))
     {
         return fail(StatusCode::BAD_REQUEST, "账号出口无效");
     }
@@ -672,6 +693,44 @@ pub async fn clear_model_block(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn last_ok_seeks_events_for_recent_sessions_only() -> sqlx::Result<()> {
+        use sqlx::Connection;
+
+        let mut db = sqlx::SqliteConnection::connect("sqlite::memory:").await?;
+        sqlx::raw_sql(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, account_id TEXT, created_at TEXT);
+             CREATE TABLE events (session_id TEXT, type TEXT, ts TEXT, seq INTEGER);
+             CREATE INDEX idx_events_type_ts ON events(type, ts);
+             CREATE INDEX idx_events_session_type ON events(session_id, type, seq);
+             INSERT INTO sessions VALUES
+               ('a', 'one', '11'), ('b', 'one', '12'), ('c', 'two', '10'), ('d', NULL, '12');
+             INSERT INTO events VALUES
+               ('a','thinking','12',1), ('b','tool_use','13',1), ('b','user_message','14',2),
+               ('c','assistant_message','15',1), ('d','progress','16',1);",
+        )
+        .execute(&mut db)
+        .await?;
+        let result: Vec<(String, String)> = sqlx::query_as(LAST_OK_SQL)
+            .bind("10")
+            .fetch_all(&mut db)
+            .await?;
+        assert_eq!(result, vec![("one".to_owned(), "13".to_owned())]);
+
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {LAST_OK_SQL}"))
+                .bind("10")
+                .fetch_all(&mut db)
+                .await?;
+        assert!(
+            plan.iter().any(|(_, _, _, detail)| {
+                detail.contains("SEARCH e ") && detail.contains("session_id=?")
+            }),
+            "expected an event lookup per session, got {plan:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn only_setup_tokens_are_accepted() {
         assert_eq!(
@@ -712,6 +771,59 @@ mod tests {
             std::fs::read_to_string(source.join(TOKEN_FILE)).unwrap(),
             "sk-ant-oat01-host\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ama_2_imports_into_the_isolated_egress_store() {
+        let staging = tempfile::tempdir().unwrap();
+        let st = crate::state::AppState::with_services(
+            blazar_db::Db::open_in_memory().await.unwrap(),
+            "local".into(),
+            None,
+            crate::mesh::MeshCtx::new(None, staging.path().to_path_buf()),
+            crate::services::Services::Isolated,
+        );
+        let created = import_subscription(
+            &st,
+            LocalSubscriptionImport::Create {
+                label: "claude-C".into(),
+                egress_node: "ama-2".into(),
+            },
+            "sk-ant-oat01-fixture".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.egress_node.as_deref(), Some("ama-2"));
+        let stored = staging
+            .path()
+            .join("egress")
+            .join(&created.id)
+            .join("token.json");
+        assert_eq!(std::fs::read(&stored).unwrap(), b"sk-ant-oat01-fixture");
+        let replaced = import_subscription(
+            &st,
+            LocalSubscriptionImport::Replace {
+                account_id: created.id.clone(),
+            },
+            "sk-ant-oat01-rotated".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replaced.id, created.id);
+        assert_eq!(std::fs::read(&stored).unwrap(), b"sk-ant-oat01-rotated");
+        for other in ["ama-3", "AMA-2", "ama-2 ", "local"] {
+            let refused = import_subscription(
+                &st,
+                LocalSubscriptionImport::Create {
+                    label: "x".into(),
+                    egress_node: other.into(),
+                },
+                "sk-ant-oat01-fixture".into(),
+            )
+            .await;
+            assert!(refused.is_err(), "{other:?}");
+        }
     }
 
     #[cfg(unix)]

@@ -64,9 +64,7 @@ pub(super) fn FleetBand(chat: Chat) -> impl IntoView {
                     <div class="cq-h">
                         <span class="cq-dot" data-held="true"></span>
                         <b>"Fleet tools unavailable"</b>
-                        <span class="muted">
-                            {super::super::queue_notes::FLEET_DOWN_NOTE}
-                        </span>
+                        <span class="muted">{super::super::queue_notes::FLEET_DOWN_NOTE}</span>
                     </div>
                 </div>
             }

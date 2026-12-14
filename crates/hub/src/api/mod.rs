@@ -56,6 +56,66 @@ impl std::fmt::Display for NodeOffline {
 
 impl std::error::Error for NodeOffline {}
 
+/// The workspace's folder is gone (merged and removed worktree, moved repo).
+/// Said plainly, with what can be done about it, instead of an exit code.
+#[derive(Debug)]
+pub(crate) struct WorkspaceMissing {
+    pub(crate) workspace: String,
+    pub(crate) node: String,
+    pub(crate) path: String,
+    pub(crate) options: serde_json::Value,
+}
+
+impl std::fmt::Display for WorkspaceMissing {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}",
+            workspace_missing_message(&self.node, &self.path)
+        )
+    }
+}
+
+impl std::error::Error for WorkspaceMissing {}
+
+pub(crate) fn workspace_missing_message(node: &str, path: &str) -> String {
+    let at = if node == "local" {
+        "这台电脑".to_owned()
+    } else {
+        node.to_owned()
+    };
+    format!(
+        "工作区目录不存在：{at} 上的 {path} 已经没了（可能是 worktree 合并后被删除，或目录被移走）。\
+         可以重新建一个空目录、把工作区改到新的路径，或者归档这个工作区"
+    )
+}
+
+/// What can be done about a missing folder. The session history stays
+/// readable whatever is chosen; nothing falls back to the main repository on
+/// its own.
+/// - `rebuild_worktree`: an isolated workspace whose branch is known is put
+///   back from that branch (`POST /api/workspaces/{id}/resume`);
+/// - `open_main_repo`: the workspace on the main repository, when there is one;
+/// - `recreate` / `move`: `POST /api/workspaces/{id}/relocate`;
+/// - `view_only`: just read the history; `archive`: archive the workspace.
+pub(crate) fn workspace_missing_options(
+    isolated: bool,
+    main_repo: Option<&str>,
+) -> serde_json::Value {
+    let mut out = Vec::new();
+    if isolated {
+        out.push(serde_json::json!({"action": "rebuild_worktree", "label": "从分支重建 worktree"}));
+    }
+    if let Some(main) = main_repo {
+        out.push(serde_json::json!({"action": "open_main_repo", "label": "打开主仓", "workspace_id": main}));
+    }
+    out.push(serde_json::json!({"action": "recreate", "label": "重新建空目录"}));
+    out.push(serde_json::json!({"action": "move", "label": "改到新路径"}));
+    out.push(serde_json::json!({"action": "view_only", "label": "只看记录"}));
+    out.push(serde_json::json!({"action": "archive", "label": "归档"}));
+    serde_json::Value::Array(out)
+}
+
 impl ApiError {
     pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self(anyhow::Error::new(InvalidRequest(message.into(), None)))
@@ -101,6 +161,20 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if let Some(gone) = self.0.downcast_ref::<WorkspaceMissing>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": gone.to_string(),
+                    "code": "workspace_missing",
+                    "workspace_id": gone.workspace,
+                    "node": gone.node,
+                    "path": gone.path,
+                    "options": gone.options,
+                })),
+            )
+                .into_response();
+        }
         if matches!(
             self.0.downcast_ref::<sqlx::Error>(),
             Some(sqlx::Error::RowNotFound)
@@ -138,7 +212,7 @@ impl IntoResponse for ApiError {
 
 pub(crate) type ApiResult<T> = std::result::Result<T, ApiError>;
 
-mod agent_config;
+pub(crate) mod agent_config;
 mod asks;
 pub(crate) mod assistant;
 mod board;
@@ -168,6 +242,7 @@ pub(crate) mod workspace_test_delivery;
 pub(crate) mod workspace_tests;
 mod workspaces;
 pub use agent_config::*;
+pub(crate) use asks::post as post_ask;
 pub use asks::{answer_ask, close_ask, create_ask, create_report};
 pub use assistant::{get_assistant, open_assistant};
 pub use board::project_board;

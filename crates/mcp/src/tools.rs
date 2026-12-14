@@ -148,7 +148,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "create_workspace",
-        description: "在某台机器的某个目录上建一个工作区。只有确实需要隔离改动（例如并行改同一个 git 仓库）时才建；能在当前工作区里做的就别建，优先复用已有的子工作区（先用 list_workspaces 看当前工作区下已有哪些）。目录落在已有工作区的目录树里，会自动建成那个工作区的子工作区并继承项目；这个目录已经是工作区就直接复用。从会话里调用时，其余情况建成这个会话所在工作区的子工作区，并标记为智能体创建。子工作区不出现在侧栏，只在父工作区里显示。不要用 standalone 建顶层工作区，除非用户明确要一个新的独立工作区；建顶层工作区（中控台调用，或 standalone）必须带 project。git 仓库要隔离改动可以加 worktree。",
+        description: "在某台机器的某个目录上建一个工作区。只有确实需要隔离改动（例如并行改同一个 git 仓库）时才建；能在当前工作区里做的就别建，优先复用已有的子工作区（先用 list_workspaces 看当前工作区下已有哪些）。目录落在已有工作区的目录树里，会自动建成那个工作区的子工作区并继承项目；这个目录已经是工作区就直接复用。从会话里调用时，其余情况建成这个会话所在工作区的子工作区，并标记为智能体创建。子工作区不出现在侧栏，只在父工作区里显示。不要用 standalone 建顶层工作区，除非用户明确要一个新的独立工作区；建顶层工作区（中控台调用，或 standalone）必须带 project。git 仓库要隔离改动可以加 worktree。path 必须是那台机器上已经存在的目录；还没建的话带 create=true，Blazar 会在那台机器上 mkdir -p。",
         schema: || {
             obj(
                 json!({
@@ -158,6 +158,7 @@ pub const TOOLS: &[Tool] = &[
                     "project": s("string", "项目名；同名项目下的多个工作区即多机副本"),
                     "standalone": { "type": "boolean", "description": "建成独立工作区，不挂在调用方名下（仍要带 project，没给就用调用方的项目）" },
                     "worktree": { "type": "boolean", "description": "在父工作区的 git 仓库里用 git worktree 建这个目录，作为隔离改动的并行副本" },
+                    "create": { "type": "boolean", "description": "目录还不存在时在那台机器上 mkdir -p 建出来。不带时 path 必须已经存在，否则直接报错（不会建出指向空目录的工作区）" },
                 }),
                 &["node", "path"],
             )
@@ -268,6 +269,7 @@ pub const TOOLS: &[Tool] = &[
                     "workspace_id": s("string", "工作区 id"),
                     "text": s("string", "给 agent 的指令"),
                     "agent": s("string", "claude / codex 等；默认 claude"),
+                    "account": s("string", "用哪个账号（账号 id，如 ep-ama-b、codex-default）；不填按续接的对话、目标工作区、全局默认挑。返回里的 account 是实际用的账号"),
                     "model": s("string", "用哪个模型；不填就按续接的对话上一轮、目标工作区默认、全局默认的顺序取"),
                     "effort": s("string", "思考强度 low / medium / high / xhigh / max；不填同上"),
                     "resume": { "type": "boolean", "description": "是否续接上一轮上下文" },
@@ -506,6 +508,23 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "facts_delete",
+        description: "删除一条事实（比如不再需要的服务监控 service/<机器>/<名字>）。只有负责人能删自己的；没有负责人、由用户登记的事实，中控（lead）可以删。",
+        schema: || {
+            obj(
+                json!({ "key": s("string", "如 service/ali/demo-ingest") }),
+                &["key"],
+            )
+        },
+        build: |v| {
+            Ok((
+                "DELETE",
+                format!("/api/facts/{}", enc(arg(v, "key")?)),
+                None,
+            ))
+        },
+    },
+    Tool {
         name: "claim",
         description: "认领一台机器上的资源：gpu:0,1 / dir:/data/queue / repo / port:8766 / device:can1。和别人独占的范围重叠会被拒，并告诉你找谁。",
         schema: || {
@@ -619,7 +638,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "job_register",
-        description: "把一台机器上已经在跑的进程登记成后台任务，hub 替你盯着它，结束时通知你。这种任务拿不到退出码，结束一律按 done 记。worker 必须给自己认领或家工作区的 workspace_id，机器从工作区推出来；登记来的任务 worker 不能结束，只有总控和用户能。",
+        description: "把一台机器上已经在跑的进程登记成后台任务，hub 替你盯着它，结束时通知你。这种任务拿不到退出码，结束一律按 done 记。会话里自己起的进程默认随这一轮结束被清掉（setsid、nohup 都一样）；要它活过这一轮，启动时加上 BLAZAR_DETACH=1（例如 `BLAZAR_DETACH=1 setsid nohup cmd > log 2>&1 &`，只在 Linux 机器上生效），再用这个工具登记。能用 job_spawn 的优先用 job_spawn。worker 必须给自己认领或家工作区的 workspace_id，机器从工作区推出来；登记来的任务 worker 不能结束，只有总控和用户能。",
         schema: || {
             obj(
                 json!({
@@ -919,6 +938,42 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "request_scope",
+        description: "同一项核验要反复跑几条命令（查目录、读日志、跑检测）时，先把这几条命令原样列出来，申请一次「核验范围」。用户在卡片上审阅完整清单后批准一次，有效期内这条对话里和清单逐字相同的 Bash 命令就不再逐条弹审批，可以重复执行；清单外的命令、改动过的命令、改文件和其他工具照常请求批准。命令要写成之后真正执行时的样子，逐字一致才算数。只能申请，不能自己批准；没批准前照常逐条审批。再次申请会替换这条对话里还没批的旧申请。",
+        schema: || {
+            obj(
+                json!({
+                    "title": s("string", "这项核验是什么，一句话，比如「构建产物与基准文件校验」"),
+                    "steps": {
+                        "type": "array",
+                        "description": "1～20 步，每步一条之后会原样执行的 Bash 命令和它的用途",
+                        "items": obj(
+                            json!({
+                                "command": s("string", "完整命令，和执行时逐字一致"),
+                                "why": s("string", "这一步做什么，一句话"),
+                            }),
+                            &["command"],
+                        ),
+                    },
+                    "minutes": s("integer", "批准后多少分钟内有效，默认 60，最多 240"),
+                }),
+                &["title", "steps"],
+            )
+        },
+        build: |v| {
+            let steps = v
+                .get("steps")
+                .and_then(Value::as_array)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Missing required parameter: steps"))?;
+            let mut body = json!({ "title": arg(v, "title")?, "steps": steps });
+            if let Some(m) = v.get("minutes").and_then(Value::as_i64) {
+                body["minutes"] = json!(m);
+            }
+            Ok(("POST", "/api/approval-scopes".into(), Some(body)))
+        },
+    },
+    Tool {
         name: "close_ask",
         description: "关掉自己发过的一张卡片（ask_user 返回的 id）。用户已经在对话里用文字回答了、或者这件事不用再问了，就把卡片关掉，免得还挂在「需要你处理」里。",
         schema: || obj(json!({ "id": s("string", "卡片 id") }), &["id"]),
@@ -1082,6 +1137,27 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(body.unwrap()["wait_secs"], WAIT_CAP_SECS);
+        // 中控 can say which account does the work.
+        let t = find("send_prompt").unwrap();
+        assert!((t.schema)()["properties"]["account"].is_object());
+        let (_, _, body) = (t.build)(&json!({
+            "workspace_id": "w1", "text": "hi", "account": "ep-ama-b"
+        }))
+        .unwrap();
+        assert_eq!(body.unwrap()["account"], "ep-ama-b");
+    }
+
+    #[test]
+    fn facts_delete_is_a_delete_of_the_key() {
+        let (m, url, body) = (find("facts_delete").unwrap().build)(&json!({
+            "key": "service/ali/demo-ingest"
+        }))
+        .unwrap();
+        assert_eq!(
+            (m, url.as_str()),
+            ("DELETE", "/api/facts/service%2Fali%2Fdemo-ingest")
+        );
+        assert!(body.is_none());
     }
 
     #[test]

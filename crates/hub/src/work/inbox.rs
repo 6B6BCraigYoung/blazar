@@ -96,6 +96,51 @@ async fn insert(st: &Shared, it: Item, ask: Option<String>) -> Option<String> {
     Some(id)
 }
 
+pub(crate) async fn remind_overdue(st: &Shared, minutes: i64) -> Result<(), sqlx::Error> {
+    let rows: Vec<(String,String,String,String)> = sqlx::query_as(
+        "UPDATE inbox SET approval_reminded_at=?1, read_at=NULL, title='审批超时提醒 · ' || title
+         WHERE kind IN ('question','approval') AND archived_at IS NULL AND resolved_at IS NULL
+           AND approval_reminded_at IS NULL AND EXISTS (
+             SELECT 1 FROM approvals a JOIN sessions s ON s.id=a.session_id WHERE a.id=inbox.ref_id
+               AND a.decision IS NULL AND s.status='running' AND julianday(a.created_at)<=julianday(?2))
+         RETURNING id,kind,title,body")
+        .bind(Utc::now().to_rfc3339())
+        .bind((Utc::now()-chrono::Duration::minutes(minutes)).to_rfc3339())
+        .fetch_all(st.db.pool()).await?;
+    if !rows.is_empty() {
+        changed(st);
+    }
+    for (id, kind, title, body) in rows {
+        let kind = if kind == "question" {
+            "question"
+        } else {
+            "approval"
+        };
+        tokio::spawn(crate::office::forward(
+            st.clone(),
+            format!("{id}-reminder"),
+            kind,
+            title,
+            body,
+        ));
+    }
+    Ok(())
+}
+
+pub async fn approval_reminders(st: Shared) {
+    loop {
+        let prefs = crate::office::kv_get(&st, "prefs").await;
+        let minutes = prefs["inbox"]["approval_reminder_minutes"]
+            .as_i64()
+            .unwrap_or(10)
+            .clamp(1, 10080);
+        if let Err(e) = remind_overdue(&st, minutes).await {
+            tracing::warn!("审批超时提醒失败: {e}");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
+
 pub async fn mark_resolved(st: &Shared, id: &str) {
     let r = sqlx::query("UPDATE inbox SET resolved_at = ?2 WHERE id = ?1 AND resolved_at IS NULL")
         .bind(id)
@@ -166,7 +211,7 @@ async fn thread_has_open_ask(st: &Shared, thread: &str) -> bool {
 /// can open the conversation right there. Text questions point at the reply that asked them.
 pub async fn locate_ask(st: &Shared, card: &str, sid: &str, question: &str) -> bool {
     let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT seq, payload FROM events WHERE session_id = ?1 AND payload LIKE '{\"type\":\"tool_use\"%'
+        "SELECT seq, payload FROM events WHERE session_id = ?1 AND type = 'tool_use'
          ORDER BY seq DESC LIMIT 200",
     )
     .bind(sid)
@@ -351,7 +396,7 @@ pub async fn on_run_finished(
 
     let reply: Option<String> = sqlx::query_scalar(
         "SELECT payload FROM events WHERE session_id = ?1
-           AND (payload LIKE '{\"type\":\"assistant_message\"%' OR payload LIKE '{\"type\":\"finished\"%')
+           AND type IN ('assistant_message', 'finished')
          ORDER BY seq DESC LIMIT 1",
     )
     .bind(sid.to_string())
@@ -368,6 +413,9 @@ pub async fn on_run_finished(
     });
     let ok = status == "done";
     let workspace_id: Option<String> = row.try_get("workspace_id").ok();
+    if ok && let Some(ws) = workspace_id.as_deref() {
+        let _ = crate::failures::recovered_by(&st, ws, &sid.to_string()).await;
+    }
     let title = if brief.summary.is_empty() {
         if ok { "跑完了" } else { "没跑成" }.to_owned()
     } else {
@@ -420,7 +468,7 @@ pub async fn on_run_finished(
 async fn anchor_at_reply(st: &Shared, card: &str, sid: &str) {
     let _ = sqlx::query(
         "UPDATE inbox SET anchor_seq = (SELECT MAX(seq) FROM events WHERE session_id = ?2
-             AND payload LIKE '{\"type\":\"assistant_message\"%')
+             AND type = 'assistant_message')
          WHERE id = ?1",
     )
     .bind(card)

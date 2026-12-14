@@ -417,6 +417,14 @@ fn Home() -> impl IntoView {
                     .collect();
                 (!members.is_empty()).then(|| {
                     let count = members.len();
+                    // 「运行中」 counts running workspaces, children included: one
+                    // card can stand for a parent with several running below it.
+                    let heading = if *g == Group::Running {
+                        let rows: Vec<Row> = members.iter().map(|(_, r)| r.clone()).collect();
+                        home_rows::running_count(&rows, &|w| app.shown_activity(w)).max(count)
+                    } else {
+                        count
+                    };
                     let folded = shown[gi] < count;
                     let more = ViewFn::from(move || {
                         folded.then(|| {
@@ -442,7 +450,7 @@ fn Home() -> impl IntoView {
                     view! {
                         <ListGroup
                             title=g.title()
-                            count
+                            count=heading
                             key=g.key()
                             class="home-group"
                             actions=more
@@ -606,7 +614,7 @@ fn key_hint(ask: bool) -> AnyView {
                 <kbd>{approval_key_hint(0)}</kbd>
                 "允许"
                 <kbd>{approval_key_hint(1)}</kbd>
-                "总是允许"
+                "授权选项…"
                 <kbd>{approval_key_hint(2)}</kbd>
                 "拒绝"
             </span>
@@ -647,7 +655,8 @@ fn card_view(
         None => (
             match Failure::of_workspace(&subject).filter(|_| row.state == "errored") {
                 Some(f) => StepText::plain(f.line_or(subject.summary.as_deref())),
-                None => home_rows::card_line(&subject, &row.state, &subject.path),
+                None => home_rows::below_line(&row, &|w| app.shown_activity(w))
+                    .unwrap_or_else(|| home_rows::card_line(&subject, &row.state, &subject.path)),
             },
             None,
         ),
@@ -658,9 +667,7 @@ fn card_view(
         step
     };
     let diff = subject.diff.filter(|d| d.files > 0);
-    let when = subject
-        .last_active_at
-        .as_deref()
+    let when = home_rows::latest_active(&row)
         .map(fmt::ago)
         .unwrap_or_default();
     let full = if step.code.is_empty() {
@@ -836,7 +843,7 @@ fn home_menu(ctx: Ctx, row: &Row, pending: Option<Value>) -> Vec<Vec<RowAction>>
                 vec![
                     RowAction::new("允许", move || pick_approval(ctx, "1", &a1, s1.clone()))
                         .hint(approval_key_hint(0)),
-                    RowAction::new("总是允许", move || {
+                    RowAction::new("授权选项…", move || {
                         pick_approval(ctx, "2", &a2, s2.clone())
                     })
                     .hint(approval_key_hint(1)),

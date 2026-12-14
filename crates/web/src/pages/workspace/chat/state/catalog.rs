@@ -2,6 +2,7 @@ use leptos::prelude::*;
 use serde_json::{Value, json};
 
 use crate::api::{self, Account, Accounts};
+use crate::refresh_gate::refresh;
 use crate::storage;
 
 use super::{
@@ -705,14 +706,14 @@ impl Chat {
     }
 
     pub fn load_accounts(self) {
-        self.spawn(async move {
+        self.spawn(refresh(self.accounts_fetch, move || async move {
             if let Ok(a) = api::get::<Accounts>("/api/accounts").await {
                 let _ = self.accounts.try_set(Some(a));
                 if self.installed.get_untracked().is_some() {
                     self.fix_agent();
                 }
             }
-        });
+        }));
     }
 
     pub fn load_catalog(self) {

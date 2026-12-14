@@ -340,19 +340,15 @@ async fn activity(st: &Shared, id: &str) -> Activity {
             .await
             .ok()
             .flatten();
-    let cost: f64 = sqlx::query_scalar::<_, String>(
-        "SELECT e.payload FROM events e JOIN sessions s ON s.id = e.session_id
-         WHERE s.agent_profile = ?1 AND s.created_at >= ?2 AND e.payload LIKE '%token_usage%'",
+    let cost: f64 = sqlx::query_scalar::<_, f64>(
+        "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM session_usage u JOIN sessions s ON s.id = u.session_id
+         WHERE s.agent_profile = ?1 AND s.created_at >= ?2",
     )
     .bind(id)
     .bind(&since)
-    .fetch_all(st.db.pool())
+    .fetch_one(st.db.pool())
     .await
-    .unwrap_or_default()
-    .iter()
-    .filter_map(|p| serde_json::from_str::<serde_json::Value>(p).ok())
-    .filter_map(|v| v.get("cost_usd").and_then(serde_json::Value::as_f64))
-    .fold(0.0, |total, cost| total + cost);
+    .unwrap_or(0.0);
     let get = |k: &str| {
         row.as_ref()
             .and_then(|r| r.try_get::<Option<i64>, _>(k).ok().flatten())

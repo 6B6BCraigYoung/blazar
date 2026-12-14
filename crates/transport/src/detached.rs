@@ -63,6 +63,7 @@ relay() {
   done
 }
 export BLAZAR_RUN=$RID
+unset BLAZAR_DETACH
 if [ "$MODE" = relay ]; then
   bash cmd.sh < <(relay) > out.jsonl 2> err.txt &
 else
@@ -71,12 +72,18 @@ fi
 A=$!
 trap 'kill -TERM $A 2>/dev/null' TERM INT
 while :; do wait $A; E=$?; kill -0 $A 2>/dev/null || break; done
-orphans() { grep -lz "^BLAZAR_RUN=$RID\$" /proc/[0-9]*/environ 2>/dev/null | sed 's#/proc/\([0-9]*\)/environ#\1#' | grep -vx "$$"; }
+kept() { tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -qx 'BLAZAR_DETACH=1'; }
+unkept() { while read -r p; do [ -n "$p" ] && [ "$p" != "$$" ] && ! kept "$p" && echo "$p"; done; }
+orphans() { grep -lz "^BLAZAR_RUN=$RID\$" /proc/[0-9]*/environ 2>/dev/null | sed 's#/proc/\([0-9]*\)/environ#\1#' | unkept; }
 L=$(orphans | tr '\n' ' ')
 if [ -n "$L" ]; then kill -TERM $L 2>/dev/null; sleep 2; L=$(orphans | tr '\n' ' '); [ -n "$L" ] && kill -KILL $L 2>/dev/null; fi
 printf '\n{"type":"blazar_exit","code":%d}\n' "$E" >> out.jsonl
 echo $E > exit.code.tmp && mv exit.code.tmp exit.code
-trap '' TERM; kill -TERM 0 2>/dev/null
+trap '' TERM
+G=$(ps -eo pid=,pgid= 2>/dev/null | awk -v g="$$" '$2 == g && $1 != g {print $1}')
+K=$(printf '%s\n' "$G" | unkept | tr '\n' ' ')
+if [ "$(printf '%s\n' "$G" | grep -c .)" = "$(printf '%s' "$K" | wc -w | tr -d ' ')" ]; then kill -TERM 0 2>/dev/null
+elif [ -n "$K" ]; then kill -TERM $K 2>/dev/null; fi
 exit 0
 "#;
 

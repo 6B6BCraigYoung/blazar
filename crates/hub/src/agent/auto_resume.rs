@@ -115,7 +115,8 @@ pub(crate) async fn bind_replay(
     match (provider.as_deref(), kind.as_deref(), tag) {
         (Some("claude"), Some("endpoint"), None) => Ok(()),
         (Some("claude"), Some("token"), Some(_))
-            if crate::run::session_target_matches(st, sid, Some("claude"), None).await => {
+            if crate::run::session_target_matches(st, sid, Some("claude"), None).await =>
+        {
             req.automatic_source_session = Some(sid);
             Ok(())
         }
@@ -377,7 +378,13 @@ pub async fn on_run_finished(st: Shared, sid: SessionId, status: &'static str) {
             &st,
             sid,
             &f.ws,
-            format!("Connection is back. Continuing automatically (attempt {attempt})"),
+            if message.contains("workspace routing discovery timed out") {
+                format!(
+                    "Retrying Codex service discovery after backoff (attempt {attempt}/{limit})"
+                )
+            } else {
+                format!("Connection is back. Continuing automatically (attempt {attempt})")
+            },
         )
         .await;
         match send_again(st.clone(), f.ws.clone(), parsed).await {
@@ -407,6 +414,11 @@ pub async fn on_run_finished(st: Shared, sid: SessionId, status: &'static str) {
 pub fn capped_limit(full: u64, message: &str) -> u64 {
     if blazar_core_types::failure::provider_denied(message) {
         0
+    } else if message
+        .to_ascii_lowercase()
+        .contains("workspace routing discovery timed out")
+    {
+        full.min(2)
     } else {
         full
     }
@@ -505,6 +517,10 @@ where
         return;
     }
     let (enabled, limit) = settings(st).await;
+    let limit = capped_limit(
+        limit,
+        &crate::failures::last_message(st, &sid.to_string()).await,
+    );
     if !enabled {
         offer_continue(st, sid, &f, node).await;
         return;
@@ -730,6 +746,12 @@ mod tests {
             "别超过用户设的上限"
         );
         assert_eq!(capped_limit(20, "API Error: 403 Forbidden"), 0);
+        for (configured, expected) in [(1, 1), (20, 2)] {
+            assert_eq!(
+                capped_limit(configured, "workspace routing discovery timed out"),
+                expected
+            );
+        }
     }
 
     #[test]

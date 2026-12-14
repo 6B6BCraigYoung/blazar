@@ -231,7 +231,12 @@ mod tests {
         })
     }
 
-    async fn running_as(st: &Shared, ws: WorkspaceId, sid: SessionId, l: std::sync::Arc<crate::run::Live>) {
+    async fn running_as(
+        st: &Shared,
+        ws: WorkspaceId,
+        sid: SessionId,
+        l: std::sync::Arc<crate::run::Live>,
+    ) {
         if let Some(old) = st.running.write().await.remove(&sid) {
             old.task.abort();
         }
@@ -253,32 +258,51 @@ mod tests {
         running_as(&st, ws, sid, live(|_| {})).await;
         let busy = call(&st, sid, "t1", true).await;
         assert_eq!(busy["recorded"], false, "{busy}");
-        assert_eq!(busy["reason_en"], "This turn hasn't finished yet; decide once it stops");
+        assert_eq!(
+            busy["reason_en"],
+            "This turn hasn't finished yet; decide once it stops"
+        );
         // The turn finished; a background monitor keeps the process alive.
-        running_as(&st, ws, sid, live(|s| {
-            s.finished_at = Some(std::time::Instant::now());
-            s.idle = true;
-            s.bg.insert("monitor".into());
-        }))
+        running_as(
+            &st,
+            ws,
+            sid,
+            live(|s| {
+                s.finished_at = Some(std::time::Instant::now());
+                s.idle = true;
+                s.bg.insert("monitor".into());
+            }),
+        )
         .await;
         let r = call(&st, sid, "t1", true).await;
         assert_eq!(r["recorded"], true, "{r}");
-        assert!(r["text"].as_str().unwrap().contains("retry it once"), "the retry goes out like a message");
+        assert!(
+            r["text"].as_str().unwrap().contains("retry it once"),
+            "the retry goes out like a message"
+        );
         st.running.write().await.remove(&sid).unwrap().task.abort();
     }
 
     #[tokio::test]
     async fn closed_input_with_background_tasks_is_not_mid_turn() {
         let (_dir, st, ws, sid) = fixture().await;
-        running_as(&st, ws, sid, live(|s| {
-            s.eof_sent = true;
-            s.bg.insert("find".into());
-        }))
+        running_as(
+            &st,
+            ws,
+            sid,
+            live(|s| {
+                s.eof_sent = true;
+                s.bg.insert("find".into());
+            }),
+        )
         .await;
         assert!(!crate::run::turn_in_progress(&st, sid).await);
         assert_eq!(call(&st, sid, "t1", false).await["recorded"], true);
         st.running.write().await.remove(&sid).unwrap().task.abort();
-        assert!(!crate::run::turn_in_progress(&st, sid).await, "not running at all");
+        assert!(
+            !crate::run::turn_in_progress(&st, sid).await,
+            "not running at all"
+        );
     }
 
     #[tokio::test]

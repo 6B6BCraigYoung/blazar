@@ -24,6 +24,10 @@ async fn distributed_native_helper_requires_an_account_and_owner() {
     let out = Command::new(binary)
         .arg("__claude-native-session")
         .env_clear()
+        .env(
+            "BLAZAR_AMA_NODES",
+            std::env::var("BLAZAR_AMA_NODES").unwrap_or_default(),
+        )
         .env("HOME", home.path())
         .env("PATH", home.path())
         .current_dir(home.path())
@@ -156,6 +160,10 @@ impl Fixture {
             .arg("--db")
             .arg(&self.db_path)
             .env_clear()
+            .env(
+                "BLAZAR_AMA_NODES",
+                std::env::var("BLAZAR_AMA_NODES").unwrap_or_default(),
+            )
             .env("PATH", &self.bin)
             .env("HOME", &self.bin)
             .env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-local-credential")
@@ -327,7 +335,11 @@ async fn losing_the_account_master_during_identity_check_ends_chat_and_descripti
             std::fs::write(&hold, "").unwrap();
             let (mut child, mut input) = f.spawn(&f.tag);
             let owner = f.accept(json!({"description_only":description_only})).await;
-            send(&mut input, "synthetic input waiting for account verification").await;
+            send(
+                &mut input,
+                "synthetic input waiting for account verification",
+            )
+            .await;
             while !f.config.join("auth-started").exists() {
                 assert!(child.try_wait().unwrap().is_none());
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -375,7 +387,12 @@ async fn losing_the_account_master_after_a_verified_chat_turn_closes_its_input()
         assert!(!exited.status.success());
         assert!(String::from_utf8_lossy(&exited.stderr).contains("原 AMA 的 SSH 连接已结束"));
         assert_eq!(reader.read_line(&mut String::new()).await.unwrap(), 0);
-        assert!(input.write_all(b"additional fixture input\n").await.is_err());
+        assert!(
+            input
+                .write_all(b"additional fixture input\n")
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(master).unwrap(), original);
         assert_eq!(std::fs::read(model).unwrap(), process);
         assert!(!f.bin.join("ama-0.master").exists());

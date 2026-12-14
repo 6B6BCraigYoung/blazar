@@ -30,6 +30,38 @@ pub(super) fn AutoResumeSettings() -> impl IntoView {
             view! {
                 <PrefGroup title="运行">
                     <PrefRow
+                        label="审批等待提醒（分钟）"
+                        detail="超过此时间仍待批准时，收件箱会再次提醒一次。"
+                        for_id="approval-reminder-minutes"
+                    >
+                        <input
+                            id="approval-reminder-minutes"
+                            type="number"
+                            min="1"
+                            max="10080"
+                            prop:value=p["inbox"]["approval_reminder_minutes"]
+                                .as_u64()
+                                .unwrap_or(10)
+                                .to_string()
+                            on:change=move |e| {
+                                if let Ok(n @ 1..=10080) = event_target_value(&e).parse::<u64>() {
+                                    leptos::task::spawn_local(async move {
+                                        save(
+                                                "PUT",
+                                                "/api/settings",
+                                                json!({"inbox":{"approval_reminder_minutes":n}}),
+                                            )
+                                            .await;
+                                        data.refetch();
+                                    });
+                                } else {
+                                    toast("请输入 1 到 10080 之间的分钟数");
+                                    data.refetch();
+                                }
+                            }
+                        />
+                    </PrefRow>
+                    <PrefRow
                         label="断网自动续跑"
                         detail="断网、证书被拦或服务繁忙导致停下时，网络恢复后自动「继续」。"
                         for_id="settings-auto-resume"

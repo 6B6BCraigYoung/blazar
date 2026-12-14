@@ -10,8 +10,14 @@ const SLOW_MS: u32 = 2000;
 /// What a workspace machine's link reads: it never talks to Anthropic itself.
 pub const AMA_ROUTE: &str = "使用账号绑定的 AMA 出口";
 
-fn is_ama(node: &str) -> bool {
-    matches!(node, "ama-0" | "ama-1")
+pub(crate) fn is_ama(node: &str) -> bool {
+    blazar_transport::is_ama_node(node)
+}
+
+/// The AMA roster as a JSON array, bound into SQL as
+/// `egress_node IN (SELECT value FROM json_each(?))`.
+pub(crate) fn ama_roster_json() -> String {
+    serde_json::to_string(&blazar_transport::ama_nodes()).unwrap_or_else(|_| "[]".into())
 }
 
 const PROBE: &str = r#"PX="${https_proxy:-${HTTPS_PROXY:-${ALL_PROXY:-${all_proxy:-}}}}"
@@ -261,14 +267,22 @@ mod tests {
 
     #[test]
     fn workspace_machines_drop_links_measured_by_older_versions() {
-        let caps = |route: &str| serde_json::json!({"claude_link": {
-            "state": "degraded", "route": route, "loss": 0.6, "latency_ms": 5992,
-        }});
+        let caps = |route: &str| {
+            serde_json::json!({"claude_link": {
+                "state": "degraded", "route": route, "loss": 0.6, "latency_ms": 5992,
+            }})
+        };
         let legacy = caps("经代理 10.126.126.198:7897");
         assert!(stored_for("5090x2", &legacy).is_none());
         assert!(stored_for("moer", &caps("直连")).is_none());
-        assert!(stored_for("ama-0", &legacy).is_some(), "AMAs still show their own probe");
-        assert_eq!(stored_for("local", &caps(AMA_ROUTE)).unwrap().route, AMA_ROUTE);
+        assert!(
+            stored_for("ama-0", &legacy).is_some(),
+            "AMAs still show their own probe"
+        );
+        assert_eq!(
+            stored_for("local", &caps(AMA_ROUTE)).unwrap().route,
+            AMA_ROUTE
+        );
         assert!(stored_for("5090x2", &serde_json::json!({})).is_none());
     }
 

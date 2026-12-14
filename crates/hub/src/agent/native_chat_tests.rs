@@ -81,7 +81,16 @@ async fn notebook_helper_preserves_stream_input_and_reattaches_to_the_same_local
         plan.spec.program,
         std::env::current_exe().unwrap().to_str().unwrap()
     );
-    assert!(plan.spec.cwd.is_none() && plan.spec.env.is_empty() && plan.spec.env_files.is_empty());
+    assert!(plan.spec.cwd.is_none() && plan.spec.env_files.is_empty());
+    // Only the Hub's AMA roster is handed over, nothing else from its env.
+    assert_eq!(
+        plan.spec.env.keys().collect::<Vec<_>>(),
+        [blazar_core_types::ama::AMA_NODES_ENV]
+    );
+    assert_eq!(
+        plan.spec.env[blazar_core_types::ama::AMA_NODES_ENV],
+        blazar_transport::ama_nodes().join(",")
+    );
     assert_eq!(
         plan.spec.args,
         [

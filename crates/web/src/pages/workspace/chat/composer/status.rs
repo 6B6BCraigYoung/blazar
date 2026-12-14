@@ -259,18 +259,30 @@ pub(super) fn NoAgent(chat: Chat) -> impl IntoView {
                         format!("Couldn't install {}. Check the network and try again.", name(id))
                     }
                     (None, None) if !pending().is_empty() => {
-                        "Claude 的 setup-token 已导入。请先登记要使用的账号。".to_owned()
+                        "Claude 的 setup-token 已导入。请先登记要使用的账号。"
+                            .to_owned()
                     }
                     (None, None) => {
                         "Claude Code and Codex aren't installed on this machine yet.".to_owned()
                     }
                 }}
             </div>
-            {move || pending().into_iter().map(|a| view! {
-                <a class="btn small" href=a.registration_url() title=a.registration_needed()>
-                    {format!("登记「{}」", a.label)}
-                </a>
-            }).collect_view()}
+            {move || {
+                pending()
+                    .into_iter()
+                    .map(|a| {
+                        view! {
+                            <a
+                                class="btn small"
+                                href=a.registration_url()
+                                title=a.registration_needed()
+                            >
+                                {format!("登记「{}」", a.label)}
+                            </a>
+                        }
+                    })
+                    .collect_view()
+            }}
             {move || {
                 failed
                     .get()

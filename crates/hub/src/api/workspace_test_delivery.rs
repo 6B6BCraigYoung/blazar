@@ -61,9 +61,10 @@ async fn scope(db: &mut SqliteConnection, sid: SessionId, grant: &str) -> Result
          JOIN workspaces w ON w.id=s.workspace_id JOIN nodes n ON n.id=w.node_id
          WHERE s.id=? AND t.task_grant=? AND length(CAST(t.profile AS BLOB))<=65536
            AND s.runtime_kind IN ('claude','claude_cli')
+           AND a.egress_node IN (SELECT value FROM json_each(?))
            AND ((n.name='local' AND n.transport='local') OR (n.name!='local' AND n.transport='ssh'))",
     )
-    .bind(sid.to_string()).bind(grant).fetch_optional(&mut *db).await?.context(CHANGED)?;
+    .bind(sid.to_string()).bind(grant).bind(crate::link::ama_roster_json()).fetch_optional(&mut *db).await?.context(CHANGED)?;
     let account = crate::accounts::from_row(&row);
     let tag: String = row.try_get("session_tag")?;
     ensure!(

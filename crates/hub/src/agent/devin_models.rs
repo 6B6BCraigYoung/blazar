@@ -100,6 +100,31 @@ pub fn rows(list: &Listing) -> Vec<Value> {
     out
 }
 
+pub fn validate(listing: &Value, model: &str) -> Result<(), String> {
+    let ids = listing["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_str())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    if ids.is_empty() || listing["stale"] == true {
+        return Err(format!(
+            "Cannot verify Devin model {model}: {}",
+            listing["error"]
+                .as_str()
+                .unwrap_or("ACP returned no model options")
+        ));
+    }
+    if !ids.contains(&model) {
+        return Err(format!(
+            "Invalid Devin model {model}. Available ACP model values: {}",
+            ids.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 fn request(id: &str, method: &str, params: &Value) -> String {
     format!(
         "{}\n",

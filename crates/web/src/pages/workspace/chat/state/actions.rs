@@ -114,11 +114,34 @@ impl Chat {
     }
 
     pub fn decide(self, id: String, allow: bool, message: String, answers: Option<Value>) {
+        self.decide_with_scope(id, allow, message, answers, false, false);
+    }
+
+    /// The card was dismissed (Escape) rather than declined: Codex hears
+    /// `cancel` for an MCP confirmation; every other agent hears a denial.
+    pub fn dismiss(self, id: String, message: String) {
+        self.decide_with_scope(id, false, message, None, false, true);
+    }
+
+    fn decide_with_scope(
+        self,
+        id: String,
+        allow: bool,
+        message: String,
+        answers: Option<Value>,
+        remember_session: bool,
+        cancel: bool,
+    ) {
         if !self.decided.write().begin(&id) {
             return;
         }
         self.spawn(async move {
-            let mut body = json!({ "allow": allow, "message": message });
+            let mut body = json!({
+                "allow": allow,
+                "message": message,
+                "remember_session": remember_session,
+                "cancel": cancel,
+            });
             if let Some(a) = answers {
                 body["answers"] = a;
             }
@@ -180,20 +203,44 @@ impl Chat {
     pub fn allow_always(self, id: String, request: Value) {
         let ws = self.ws_id();
         self.spawn(async move {
+            use crate::pages::work_shared::{McpScope, mcp_scope};
+            let scope = mcp_scope(&request, false).await;
+            if scope == McpScope::Session {
+                self.decide_with_scope(id, true, String::new(), None, true, false);
+                return;
+            }
+            if scope == McpScope::Cancel {
+                return;
+            }
+            if chat_model::always_unmatchable(&request) {
+                dialog::ask(
+                    "This command can't be always-allowed",
+                    chat_model::ALWAYS_UNMATCHABLE_EN,
+                    vec![Choice::plain("OK")],
+                )
+                .await;
+                return;
+            }
             let (tool, pattern) = chat_model::always_rule(&request);
             let what = if pattern.is_empty() {
                 tool.clone()
             } else {
                 format!("{tool} {pattern}…")
             };
-            let ok = dialog::ask(
+            // A Codex MCP tool already picked "always" in the scope dialog.
+            let ok = if scope == McpScope::Always {
+                Some(1)
+            } else {
+                dialog::ask(
                 "Don't ask again",
                 &format!(
-                    "Always allow \"{what}\" in this workspace?\n\nThe same action won't ask again here. The rule is listed in Settings → 自动批准, where you can turn it off or delete it."
+                    "Always allow \"{what}\" in this workspace?\n\n{}\n\nTo allow only this one, choose Yes: it covers this request alone.",
+                    chat_model::always_scope_en(&tool, &pattern)
                 ),
                 vec![Choice::plain("Cancel"), Choice::plain("Always allow")],
             )
-            .await;
+            .await
+            };
             if ok != Some(1) {
                 return;
             }

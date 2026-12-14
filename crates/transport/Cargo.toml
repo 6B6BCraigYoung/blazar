@@ -11,6 +11,7 @@ futures.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
 serde.workspace = true
+blazar-core-types.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

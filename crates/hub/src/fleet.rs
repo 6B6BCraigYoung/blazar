@@ -906,6 +906,7 @@ pub async fn mcp_spec(
         http: true,
         url,
         headers: BTreeMap::from([("Authorization".to_owned(), format!("Bearer {token}"))]),
+        own: true,
         ..Default::default()
     }))
 }
@@ -1210,7 +1211,7 @@ struct Origin {
 
 async fn origin(st: &Shared, session: SessionId) -> Option<Origin> {
     let row = sqlx::query(
-        "SELECT w.id, w.kind FROM sessions s
+        "SELECT w.id, w.kind, json_extract(s.request, '$.permission_mode') AS requested FROM sessions s
          JOIN workspaces w ON w.id = s.workspace_id
          WHERE s.id = ?1",
     )
@@ -1224,7 +1225,7 @@ async fn origin(st: &Shared, session: SessionId) -> Option<Origin> {
             .fetch_all(st.db.pool())
             .await
             .unwrap_or_default();
-    let mode = payloads.iter().find_map(|p| {
+    let started = payloads.iter().find_map(|p| {
         match serde_json::from_str::<blazar_core_types::EntryKind>(p).ok()? {
             blazar_core_types::EntryKind::SessionStarted {
                 permission_mode, ..
@@ -1232,11 +1233,40 @@ async fn origin(st: &Shared, session: SessionId) -> Option<Origin> {
             _ => None,
         }
     });
+    let requested: Option<String> = row.try_get("requested").ok().flatten();
+    let mode = inherited_mode(started.as_deref(), requested.as_deref());
     Some(Origin {
         workspace: row.try_get("id").ok()?,
         assistant: row.try_get::<String, _>("kind").ok()? == "assistant",
         mode,
     })
+}
+
+/// The mode a dispatched send_prompt inherits, in the caller vocabulary.
+/// A Codex session reports its sandbox (`readOnly` / `workspaceWrite`), not a
+/// permission mode; with remote hands that sandbox is always `readOnly` and
+/// says nothing about what the session may do. So a Codex report only counts
+/// when the session was started without a mode of its own.
+fn inherited_mode(started: Option<&str>, requested: Option<&str>) -> Option<String> {
+    let codex_report = started.is_some_and(|m| {
+        matches!(
+            m,
+            "readOnly"
+                | "workspaceWrite"
+                | "dangerFullAccess"
+                | "read-only"
+                | "workspace-write"
+                | "danger-full-access"
+        )
+    });
+    let requested = requested.and_then(blazar_runtime::permission::neutral);
+    if codex_report {
+        return requested.map(str::to_owned);
+    }
+    started
+        .and_then(blazar_runtime::permission::neutral)
+        .or(requested)
+        .map(str::to_owned)
 }
 
 /// 会话派出去的活默认跟着派活的会话走：权限模式照搬，新工作区挂在它名下。
@@ -1335,6 +1365,30 @@ async fn internal_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_mode_never_passes_on_a_codex_sandbox() {
+        // A Codex dispatcher reports its sandbox; with remote hands always readOnly.
+        assert_eq!(
+            inherited_mode(Some("readOnly"), Some("auto")).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(inherited_mode(Some("workspaceWrite"), None), None);
+        assert_eq!(
+            inherited_mode(Some("readOnly"), Some("workspaceWrite")).as_deref(),
+            Some("acceptEdits")
+        );
+        // Claude reports its permission mode, which wins over the request.
+        assert_eq!(
+            inherited_mode(Some("acceptEdits"), Some("plan")).as_deref(),
+            Some("acceptEdits")
+        );
+        assert_eq!(
+            inherited_mode(None, Some("bypassPermissions")).as_deref(),
+            Some("bypassPermissions")
+        );
+        assert_eq!(inherited_mode(Some("yolo"), None), None);
+    }
 
     #[test]
     fn briefing_lists_every_child_with_its_id() {

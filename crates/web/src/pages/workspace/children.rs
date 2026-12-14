@@ -295,7 +295,11 @@ pub fn ChildrenPanel(id: String) -> impl IntoView {
                         view! {
                             <div class="fl-cards">
                                 <div class="fl-track">
-                                    <For each=move || ordered.get() key=|(w, hot)| (w.id.clone(), *hot) let:item>
+                                    <For
+                                        each=move || ordered.get()
+                                        key=|(w, hot)| (w.id.clone(), *hot)
+                                        let:item
+                                    >
                                         <div class="fl-slot" data-hot=item.1.to_string()>
                                             {card(app, item.0.id)}
                                         </div>
@@ -336,7 +340,11 @@ pub fn ActiveBelow(id: String) -> impl IntoView {
                         let (label, tone) = crate::vocab::state(&state);
                         let name = fmt::ws_title(&w.name, &w.node);
                         view! {
-                            <a class="fl-active-item" href=format!("/w/{}", w.id) data-tone=tone.key()>
+                            <a
+                                class="fl-active-item"
+                                href=format!("/w/{}", w.id)
+                                data-tone=tone.key()
+                            >
                                 <span class="dot" data-tone=tone.key() aria-hidden="true"></span>
                                 <span class="nm">{name}</span>
                                 <span class="muted small">{label}</span>

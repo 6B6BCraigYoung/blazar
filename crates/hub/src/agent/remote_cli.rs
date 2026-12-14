@@ -574,7 +574,9 @@ pub fn installable(runtime: &str) -> bool {
 }
 
 pub async fn install(st: &Shared, node: &str, runtime: &str) -> Result<(String, String), String> {
-    if !installable(runtime) { return Err("仅支持在 AMA 上独立维护 Claude Code".into()); }
+    if !installable(runtime) {
+        return Err("仅支持在 AMA 上独立维护 Claude Code".into());
+    }
     let want = match local_version(runtime).await {
         Some(v) => v,
         None if runtime == "claude" => claude_latest().await?,
@@ -593,7 +595,9 @@ pub async fn install(st: &Shared, node: &str, runtime: &str) -> Result<(String, 
 }
 
 pub async fn target_version(runtime: &str) -> Option<String> {
-    if !installable(runtime) { return None; }
+    if !installable(runtime) {
+        return None;
+    }
     match local_version(runtime).await {
         Some(v) => Some(fmt_version(v)),
         None if runtime == "claude" => claude_latest().await.ok().map(fmt_version),
@@ -782,7 +786,10 @@ mod tests {
     #[tokio::test]
     async fn the_hub_never_downloads_claude_code_from_anthropic() {
         assert_eq!(claude_latest().await, Err(NO_CLAUDE_DOWNLOAD.to_owned()));
-        assert_eq!(claude_checksum("2.1.323", "linux-x64").await, Err(NO_CLAUDE_DOWNLOAD.to_owned()));
+        assert_eq!(
+            claude_checksum("2.1.323", "linux-x64").await,
+            Err(NO_CLAUDE_DOWNLOAD.to_owned())
+        );
         assert!(!installable("claude"));
     }
 

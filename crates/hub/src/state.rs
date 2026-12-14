@@ -245,4 +245,3 @@ fn on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
         p.is_file()
     })
 }
-

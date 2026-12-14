@@ -95,6 +95,10 @@ os.execv(root / "fixture-hub", ["fixture-hub", *args])
             .arg(&self.file)
             .args(writable.then_some("--writable"))
             .env_clear()
+            .env(
+                "BLAZAR_AMA_NODES",
+                std::env::var("BLAZAR_AMA_NODES").unwrap_or_default(),
+            )
             .env("PATH", &self.bin)
             .env("HOME", &self.bin)
             .env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-never-forwarded")

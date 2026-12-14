@@ -121,6 +121,10 @@ async fn exercise_bridge() {
             .arg(&path)
             .args(native.then_some("--require-native"))
             .env_clear()
+            .env(
+                "BLAZAR_AMA_NODES",
+                std::env::var("BLAZAR_AMA_NODES").unwrap_or_default(),
+            )
             .env("HOME", &bin)
             .env("PATH", &bin)
             .env("CLAUDE_CODE_OAUTH_TOKEN", "test-sentinel")

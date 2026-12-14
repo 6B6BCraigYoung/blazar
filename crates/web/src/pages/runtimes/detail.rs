@@ -249,7 +249,13 @@ pub(super) fn RuntimeDetail(id: String) -> impl IntoView {
                                     aria-haspopup="dialog"
                                     on:click=sign_in
                                 >
-                                    {move || if id_s.get_value() == "claude" { "管理凭据…" } else { "登录…" }}
+                                    {move || {
+                                        if id_s.get_value() == "claude" {
+                                            "管理凭据…"
+                                        } else {
+                                            "登录…"
+                                        }
+                                    }}
                                 </button>
                             </Show>
                             <button

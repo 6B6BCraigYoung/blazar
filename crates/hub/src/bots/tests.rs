@@ -342,6 +342,39 @@ async fn facts_belong_to_their_owner_and_go_stale() {
     .await
     .unwrap();
     assert_eq!(facts::history(&st, "run/q01", 10).await.len(), 2);
+    // Only the owner deletes its fact; another bot, even the lead, may not.
+    let lead = make(&st, root.path(), "boss", "agent-a", "lead").await;
+    for other in [&b, &lead] {
+        let err = facts::remove(&st, "run/q01", Some(&caller(other)))
+            .await
+            .unwrap_err();
+        assert!(err.contains("only its owner"), "{err}");
+    }
+    // A user-registered fact (no owner): the lead may delete it, a worker not.
+    facts::put(
+        &st,
+        "service/station/demo-panel",
+        facts::Put {
+            value: json!({"node": "station", "label": "demo", "port": 8080}),
+            ..facts::Put::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        facts::remove(&st, "service/station/demo-panel", Some(&caller(&b)))
+            .await
+            .is_err()
+    );
+    facts::remove(&st, "service/station/demo-panel", Some(&caller(&lead)))
+        .await
+        .unwrap();
+    assert!(
+        facts::get(&st, "service/station/demo-panel")
+            .await
+            .is_none()
+    );
     assert_eq!(facts::list(&st, "run/", 10).await.len(), 1);
     assert!(
         facts::list(&st, "run_", 10).await.is_empty(),

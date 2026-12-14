@@ -34,17 +34,7 @@ pub(super) fn ChatSettings() -> impl IntoView {
 }
 
 fn effort_name(e: &str) -> &str {
-    match e {
-        "" => "默认强度",
-        "minimal" => "最低",
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        "xhigh" => "很高",
-        "max" => "最高",
-        "ultra" => "极限",
-        other => other,
-    }
+    blazar_core_types::effort::label_zh(e)
 }
 
 const RUNTIMES: [(&str, &str); 2] = [("claude", "Claude Code"), ("codex", "Codex")];

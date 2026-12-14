@@ -431,7 +431,11 @@ fn a_pending_bash_approval_always_gets_a_card() {
     let (choices, hint) = approval_choices(false);
     assert_eq!(
         choices,
-        ["Yes", "Yes, and don't ask again for this workspace", "No"]
+        [
+            "Yes, just this once",
+            "Yes, and don't ask again in this workspace (until removed)",
+            "No",
+        ]
     );
     assert_eq!(hint, "Tell Claude what to do differently");
     assert_eq!(approval_choices(true).0.len(), 3);
@@ -788,4 +792,75 @@ fn tokens_add_up_across_runs_like_the_cost() {
     );
     assert!(t.cost.abs() < f64::EPSILON, "没有估价就不显示钱");
     assert_eq!(t.context, None);
+}
+
+#[test]
+fn plain_history_keeps_the_message_window_and_partial_first_page() {
+    use crate::chat_model::WINDOW_STEPS;
+    let rows: Vec<_> = (1..=WINDOW_STEPS as u64 + 3)
+        .map(|i| {
+            row(
+                "s",
+                i,
+                0,
+                json!({"type":"user_message","text":i.to_string()}),
+            )
+        })
+        .collect();
+    let t = build(&rows, "/w", false);
+    assert_eq!(t.page_start(t.items.len()), 3);
+    assert_eq!(t.page_start(3), 0);
+    assert_eq!(t.page_start(0), 0);
+}
+
+#[test]
+fn a_long_tool_run_pages_without_losing_keys_or_late_results() {
+    use crate::chat_model::{FOLD_STEPS, WINDOW_STEPS};
+    let n = (WINDOW_STEPS * 3 + 1) as u64;
+    let mut rows: Vec<_> = (1..=n)
+        .map(|i| {
+            row(
+                "s", i, 0,
+                json!({"type":"tool_use","id":i.to_string(),"name":"Bash","input":{"command":"pwd"}}),
+            )
+        })
+        .collect();
+    let mut model = Model::new("/w");
+    let before = model.update(&rows, 0, true);
+    rows.push(row(
+        "s",
+        n + 1,
+        1000,
+        json!({"type":"tool_result","id":"1","ok":true,"content":"late"}),
+    ));
+    let t = model.update(&rows, 0, true);
+    assert_eq!(t.items, build(&rows, "/w", true).items);
+    assert_eq!(before.items.len(), t.items.len());
+    let mut end = t.items.len();
+    let mut total = 0;
+    while end > 0 {
+        let start = t.page_start(end);
+        assert!(start < end);
+        let mut count = 0;
+        for (i, it) in t.items.iter().enumerate().take(end).skip(start) {
+            assert_eq!(it.key, before.items[i].key);
+            assert_eq!(t.item(&it.key), Some(it.as_ref()));
+            let Body::Fold(f) = &it.body else { panic!() };
+            assert!(f.steps.len() <= FOLD_STEPS);
+            assert_eq!(f.live, i + 1 == t.items.len());
+            count += f.steps.len();
+        }
+        assert!(count <= WINDOW_STEPS);
+        total += count;
+        end = start;
+    }
+    assert_eq!(total, n as usize);
+    let Body::Fold(first) = &t.items[0].body else {
+        panic!()
+    };
+    let Step::Tool(tool) = &first.steps[0] else {
+        panic!()
+    };
+    assert_eq!(tool.state, St::Ok);
+    assert!(tool.result.as_ref().unwrap().full.contains("late"));
 }

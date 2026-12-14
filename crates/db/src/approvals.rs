@@ -6,6 +6,11 @@ const RESPONSE_KEY: &str = "_blazar_response";
 pub struct ApprovalResponse {
     pub message: String,
     pub answers: Option<serde_json::Value>,
+    #[serde(default)]
+    pub remember_session: bool,
+    /// The card was dismissed rather than declined (Codex answers `cancel`).
+    #[serde(default)]
+    pub cancel: bool,
     pub auto_rule: Option<String>,
 }
 
@@ -173,6 +178,8 @@ mod tests {
         let response = ApprovalResponse {
             message: "private-response-reason".into(),
             answers: Some(serde_json::json!({"选择":"选项甲-private-answer"})),
+            remember_session: true,
+            cancel: false,
             auto_rule: None,
         };
         db.decide_approval_with_response(aid, "allow", None, &response)

@@ -120,6 +120,10 @@ async fn native_account_edits_only_the_writable_notebook_workspace() {
             }
             let mut child = command
                 .env_clear()
+                .env(
+                    "BLAZAR_AMA_NODES",
+                    std::env::var("BLAZAR_AMA_NODES").unwrap_or_default(),
+                )
                 .env("HOME", &home)
                 .env("PATH", &bin)
                 .env("ANTHROPIC_BASE_URL", "http://notebook.invalid")

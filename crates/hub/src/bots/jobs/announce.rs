@@ -154,7 +154,14 @@ pub(super) async fn recipient(
          JOIN sessions_at_current_location s ON s.id=(
              SELECT id FROM sessions WHERE workspace_id=w.id AND COALESCE(thread_id,id)=?1
              ORDER BY created_at DESC,rowid DESC LIMIT 1)
+         JOIN sessions original ON original.id=origin.id
          WHERE origin.id=?2 AND COALESCE(origin.thread_id,origin.id)=?1
+           AND NOT EXISTS (
+               SELECT 1 FROM sessions hop WHERE hop.workspace_id=w.id AND COALESCE(hop.thread_id,hop.id)=?1
+                 AND (hop.created_at,hop.rowid)>(original.created_at,original.rowid)
+                 AND (hop.agent_profile IS NOT origin.agent_profile OR hop.account_id IS NOT origin.account_id
+                      OR (hop.runtime_kind != origin.runtime_kind AND NOT (
+                          hop.runtime_kind IN ('claude','claude_cli') AND origin.runtime_kind IN ('claude','claude_cli')))))
            AND origin.rewound_at IS NULL AND s.rewound_at IS NULL
            AND (s.runtime_kind=origin.runtime_kind OR
                 (s.runtime_kind IN ('claude','claude_cli') AND origin.runtime_kind IN ('claude','claude_cli')))

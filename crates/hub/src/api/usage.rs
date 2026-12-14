@@ -2,12 +2,12 @@ use super::*;
 
 pub async fn usage(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let rows = sqlx::query(
-        "SELECT e.payload, s.runtime_kind, n.name AS node, w.name AS workspace, w.id AS ws_id
-         FROM events e
-         JOIN sessions s ON s.id = e.session_id
+        "SELECT u.calls, u.input, u.output, u.cache_read, u.cost_usd,
+                s.runtime_kind, n.name AS node, w.name AS workspace, w.id AS ws_id
+         FROM session_usage u
+         JOIN sessions s ON s.id = u.session_id
          JOIN workspaces w ON w.id = s.workspace_id
-         JOIN nodes n ON n.id = w.node_id
-         WHERE e.payload LIKE '%token_usage%'",
+         JOIN nodes n ON n.id = w.node_id",
     )
     .fetch_all(st.db.pool())
     .await?;
@@ -26,25 +26,15 @@ pub async fn usage(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value
     let mut by_ws: std::collections::BTreeMap<String, (String, Agg)> = Default::default();
 
     for r in &rows {
-        let payload: String = r.try_get("payload").unwrap_or_default();
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) else {
-            continue;
-        };
-        if v.get("type").and_then(serde_json::Value::as_str) != Some("token_usage") {
-            continue;
-        }
-        let n = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
-        let cost = v
-            .get("cost_usd")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0);
+        let n = |k: &str| u64::try_from(r.try_get::<i64, _>(k).unwrap_or(0)).unwrap_or(0);
+        let cost: f64 = r.try_get("cost_usd").unwrap_or(0.0);
 
         let add = |a: &mut Agg| {
             a.input += n("input");
             a.output += n("output");
             a.cache_read += n("cache_read");
             a.cost += cost;
-            a.calls += 1;
+            a.calls += n("calls");
         };
         add(&mut total);
         add(by_agent
@@ -174,7 +164,7 @@ pub async fn workspace_sessions(
                 (SELECT COUNT(*) FROM events e JOIN sessions x ON x.id = e.session_id
                    WHERE COALESCE(x.thread_id, x.id) = t.thread) AS events,
                 (SELECT e.payload FROM events e WHERE e.session_id = t.thread
-                   AND e.payload LIKE '%user_message%' ORDER BY e.seq LIMIT 1) AS first_msg,
+                   AND e.type = 'user_message' ORDER BY e.seq LIMIT 1) AS first_msg,
                 (SELECT MAX(e.ts) FROM events e JOIN sessions x ON x.id = e.session_id
                    WHERE COALESCE(x.thread_id, x.id) = t.thread) AS last_at,
                 (SELECT MAX(x.created_at) FROM sessions x WHERE COALESCE(x.thread_id, x.id) = t.thread) AS touched
@@ -338,3 +328,7 @@ pub async fn delete_thread(
     st.emit(ServerEvent::InboxChanged);
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+#[path = "usage_tests.rs"]
+mod tests;

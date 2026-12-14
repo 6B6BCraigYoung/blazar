@@ -157,34 +157,32 @@ pub fn NodeHubs(name: String, online: Signal<bool>) -> impl IntoView {
             {rescan()}
         }
         .into_any(),
-        Some(Ok(l)) => {
-            view! {
-                {l
-                    .hubs
-                    .into_iter()
-                    .map(|h| {
-                        let rows = WITH_ACCOUNTS
-                            .iter()
-                            .map(|(provider, plabel)| {
-                                let detail = mode_line(&h, provider);
-                                let who = chosen(&h, provider);
-                                view! {
-                                    <PrefRow label=(*plabel).to_owned() detail=detail>
-                                        <span class="pref-text">{who}</span>
-                                    </PrefRow>
-                                }
-                            })
-                            .collect_view();
-                        view! {
-                            <PrefRow label=h.label.clone() detail=h.url.clone() />
-                            {rows}
-                        }
-                    })
-                    .collect_view()}
-                {rescan()}
-            }
-            .into_any()
+        Some(Ok(l)) => view! {
+            {l
+                .hubs
+                .into_iter()
+                .map(|h| {
+                    let rows = WITH_ACCOUNTS
+                        .iter()
+                        .map(|(provider, plabel)| {
+                            let detail = mode_line(&h, provider);
+                            let who = chosen(&h, provider);
+                            view! {
+                                <PrefRow label=(*plabel).to_owned() detail=detail>
+                                    <span class="pref-text">{who}</span>
+                                </PrefRow>
+                            }
+                        })
+                        .collect_view();
+                    view! {
+                        <PrefRow label=h.label.clone() detail=h.url.clone() />
+                        {rows}
+                    }
+                })
+                .collect_view()}
+            {rescan()}
         }
+        .into_any(),
     };
     view! {
         {move || {

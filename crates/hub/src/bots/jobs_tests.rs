@@ -704,6 +704,22 @@ async fn job_origin_cannot_deliver_to_a_different_account_on_the_same_ama() {
 }
 
 #[tokio::test]
+async fn job_notice_stays_in_inbox_after_a_handoff_and_return() {
+    let h = hub().await;
+    let a = job_account(&h, "job-a").await;
+    let original = job_turn(&h, "work", &a).await;
+    let handoff = job_turn(&h, "work", &a).await;
+    sqlx::query("UPDATE sessions SET runtime_kind='devin' WHERE id=?")
+        .bind(handoff)
+        .execute(h.st.db.pool())
+        .await
+        .unwrap();
+    job_turn(&h, "work", &a).await;
+    let job = session_job(&h, "work", Some(&original)).await;
+    assert_job_stays_in_inbox(&h, &job).await;
+}
+
+#[tokio::test]
 async fn job_origin_cannot_cross_a_replacement_credential_for_the_same_account() {
     let h = hub().await;
     let a = job_account(&h, "job-a").await;

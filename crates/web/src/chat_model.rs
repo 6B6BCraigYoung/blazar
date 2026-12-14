@@ -12,8 +12,9 @@ mod groups;
 mod tools;
 
 pub use approvals::{
-    ApprovalKey, always_rule, approval_choices, approval_key, approval_title, approval_what,
-    first_open, fleet_ask,
+    ALWAYS_UNMATCHABLE_EN, ALWAYS_UNMATCHABLE_ZH, ApprovalKey, always_rule, always_scope_en,
+    always_scope_zh, always_unmatchable, approval_choices, approval_key, approval_title,
+    approval_what, first_open, fleet_ask,
 };
 pub use builder::Model;
 #[cfg(test)]
@@ -354,7 +355,32 @@ pub struct Transcript {
     pub turn_tokens: u64,
 }
 
+// A fold can contain thousands of consecutive tool calls. Keep each chunk
+// small enough that adding a new chunk still leaves some preceding context.
+const WINDOW_STEPS: usize = 120;
+const FOLD_STEPS: usize = WINDOW_STEPS / 2;
+
 impl Transcript {
+    /// First item of the page directly before `end`. Charge each visible step,
+    /// keeping folds intact so history expansion and deep links use stable keys.
+    pub fn page_start(&self, end: usize) -> usize {
+        let end = end.min(self.items.len());
+        let mut start = end;
+        let mut left = WINDOW_STEPS;
+        while start > 0 {
+            let cost = match &self.items[start - 1].body {
+                Body::Fold(f) => f.steps.len().max(1),
+                _ => 1,
+            };
+            if cost > left && start < end {
+                break;
+            }
+            left = left.saturating_sub(cost);
+            start -= 1;
+        }
+        start
+    }
+
     pub fn item(&self, key: &str) -> Option<&Item> {
         self.index
             .get(key)

@@ -157,6 +157,94 @@ fn peer_source(a: &Account) -> Option<&super::endpoint::QuotaSource> {
         .flatten()
 }
 
+/// A direct endpoint account (e.g. ep-ama-*, 127.0.0.1:7890 → ali) hands its
+/// key to the workspace and talks to the peer hub on its own, so this hub
+/// never sees which AMA the traffic leaves through. Before such a session
+/// starts, ask the peer: its account must exist, be usable and be bound to an
+/// AMA on the peer's enabled roster. Anything else — including not being able
+/// to ask — refuses the start. A good answer is remembered for 2 minutes.
+static DIRECT_OK: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+/// Tests have no peer hub to ask: record that it vouched for `account`.
+#[cfg(test)]
+pub fn vouch_direct_egress_for_test(account: &str) {
+    if let Ok(mut m) = DIRECT_OK.get_or_init(Default::default).lock() {
+        m.insert(account.to_owned(), std::time::Instant::now());
+    }
+}
+
+pub async fn verify_direct_egress(st: &Shared, a: &Account) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    const FRESH: Duration = Duration::from_secs(120);
+    let Some(e) = a.endpoint.as_ref().filter(|e| e.direct) else {
+        return Ok(());
+    };
+    if a.provider != "claude" {
+        return Ok(());
+    }
+    let src = e.quota.as_ref().ok_or_else(|| {
+        format!(
+            "直连端点账号 {} 没有登记对端 hub（quota.node / quota.account），无法核对它从哪台 AMA 出去，已拒绝启动",
+            a.id
+        )
+    })?;
+    let cache = DIRECT_OK.get_or_init(Default::default);
+    if cache
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&a.id).copied())
+        .is_some_and(|at| at.elapsed() < FRESH)
+    {
+        return Ok(());
+    }
+    let hubs = crate::api::node_hubs::discover(st, &src.node)
+        .await
+        .map_err(|e| {
+            format!(
+                "读不到 {} 上的 hub，无法核对出口，已拒绝启动：{}",
+                src.node,
+                e.message()
+            )
+        })?;
+    let remote = hubs
+        .iter()
+        .filter_map(|h| h.accounts.as_array())
+        .flatten()
+        .find(|v| v["id"].as_str() == Some(src.account.as_str()))
+        .ok_or_else(|| {
+            format!(
+                "{} 上的 hub 里没有账号 {}，已拒绝启动",
+                src.node, src.account
+            )
+        })?;
+    peer_egress_verdict(&src.node, remote)?;
+    if let Ok(mut m) = cache.lock() {
+        m.insert(a.id.clone(), Instant::now());
+    }
+    Ok(())
+}
+
+/// The peer's own word on its account: enabled, not signed out, and bound to
+/// an AMA its roster enables (`egress_ama`, from /api/accounts).
+fn peer_egress_verdict(node: &str, remote: &Value) -> Result<(), String> {
+    let ama = remote["egress_node"].as_str().unwrap_or("?");
+    if remote["disabled"] == true {
+        return Err(format!("{node} 上的对端账号已停用，已拒绝启动"));
+    }
+    if remote["status"] == "logged_out" {
+        return Err(format!(
+            "{node} 上的对端账号已失效（logged_out），已拒绝启动"
+        ));
+    }
+    if remote["egress_ama"] != true {
+        return Err(format!(
+            "{node} 上的对端账号绑定的 AMA「{ama}」不在那台 hub 的启用名单里（或那台 hub 版本太旧、没有给出出口判断），已拒绝启动，不会改走别的出口"
+        ));
+    }
+    Ok(())
+}
+
 /// Copy the windows another Blazar hub has recorded for the subscription
 /// behind this endpoint. Only that hub's account listing is read over SSH;
 /// no credential is involved on either side.
@@ -178,7 +266,10 @@ async fn refresh_from_peer(
     let route = peer_route(&src.node, remote);
     let _ = crate::office::kv_put(st, &route_key(&a.id), &json!(route)).await;
     // The peer's CLI-reported model list rides along; no other request is made.
-    if remote["cli_models"]["models"].as_array().is_some_and(|m| !m.is_empty()) {
+    if remote["cli_models"]["models"]
+        .as_array()
+        .is_some_and(|m| !m.is_empty())
+    {
         let _ = crate::office::kv_put(st, &cli_models_key(&a.id), &remote["cli_models"]).await;
     }
     let mut tx = st.db.pool().begin().await.map_err(|e| e.to_string())?;
@@ -201,9 +292,37 @@ async fn refresh_from_peer(
         .await
         .map_err(|e| e.to_string())?;
     }
+    // The peer is the hub that actually talks to the AMA, so its verdict on
+    // the account is newer evidence than ours: carry it over, or a mirrored
+    // account stays 「密钥无效」 after the peer has recovered.
+    if let Some((status, checked_at)) = peer_status(remote, a.checked_at.as_deref()) {
+        sqlx::query("UPDATE accounts SET status = ?2, checked_at = ?3 WHERE id = ?1")
+            .bind(&a.id)
+            .bind(status)
+            .bind(checked_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     tx.commit().await.map_err(|e| e.to_string())?;
+    // When this hub last copied the windows. Each window keeps its own
+    // observed_at: when the peer saw that usage, which can be much older.
+    let _ = crate::office::kv_put(st, &synced_key(&a.id), &json!(Utc::now().to_rfc3339())).await;
     st.emit(ServerEvent::AccountsChanged);
     Ok(())
+}
+
+fn synced_key(account: &str) -> String {
+    format!("accounts.quota_synced.{account}")
+}
+
+/// When this hub last copied a mirrored account's quota from its peer.
+pub(super) async fn synced_at(st: &Shared, account: &str) -> Option<String> {
+    crate::office::kv_get(st, &synced_key(account))
+        .await
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
 }
 
 /// Refresh a subscription endpoint's copied quota in the background, at most
@@ -244,7 +363,10 @@ fn cli_models_key(account: &str) -> String {
 /// from the supervisor's first frame; elsewhere it is copied from that hub.
 pub async fn cli_models(st: &Shared, account: &str) -> Option<Value> {
     let v = crate::office::kv_get(st, &cli_models_key(account)).await;
-    v["models"].as_array().is_some_and(|m| !m.is_empty()).then_some(v)
+    v["models"]
+        .as_array()
+        .is_some_and(|m| !m.is_empty())
+        .then_some(v)
 }
 
 /// Keep the list a native session's CLI reported at startup. Only a session on
@@ -268,7 +390,10 @@ pub async fn note_cli_models(st: &Shared, sid: blazar_core_types::SessionId, mod
         return;
     };
     let value = json!({ "models": list, "observed_at": Utc::now().to_rfc3339() });
-    if crate::office::kv_put(st, &cli_models_key(&account), &value).await.is_ok() {
+    if crate::office::kv_put(st, &cli_models_key(&account), &value)
+        .await
+        .is_ok()
+    {
         st.emit(ServerEvent::AccountsChanged);
     }
 }
@@ -279,7 +404,10 @@ fn route_key(account: &str) -> String {
 
 /// "经 ali → ama-1": the hop to the peer hub, then the AMA its account egresses from.
 fn peer_route(node: &str, peer_account: &Value) -> String {
-    match peer_account["egress_node"].as_str().filter(|n| !n.is_empty()) {
+    match peer_account["egress_node"]
+        .as_str()
+        .filter(|n| !n.is_empty())
+    {
         Some(ama) => format!("经 {node} → {ama}"),
         None => format!("经 {node}"),
     }
@@ -304,6 +432,26 @@ pub(super) async fn route_of(st: &Shared, a: &Account) -> Option<String> {
     } else {
         Some(host)
     }
+}
+
+/// The peer's checked status, when it is a definite one and newer than ours.
+/// A peer that has not checked (`unknown`) says nothing either way.
+fn peer_status<'a>(remote: &'a Value, ours: Option<&str>) -> Option<(&'a str, &'a str)> {
+    let status = remote["status"]
+        .as_str()
+        .filter(|s| matches!(*s, "ok" | "logged_out"))?;
+    let at = remote["checked_at"].as_str().filter(|t| !t.is_empty())?;
+    let newer = ours.is_none_or(|ours| {
+        match (
+            chrono::DateTime::parse_from_rfc3339(at),
+            chrono::DateTime::parse_from_rfc3339(ours),
+        ) {
+            (Ok(theirs), Ok(ours)) => theirs > ours,
+            (Ok(_), Err(_)) => true,
+            _ => false,
+        }
+    });
+    newer.then_some((status, at))
 }
 
 /// `(name, utilization, resets_at, observed_at)` from a peer's account JSON.
@@ -514,7 +662,12 @@ mod tests {
         (tmp, st)
     }
 
-    async fn session_on(st: &Shared, account: &str, auth: &str, execution_node: Option<&str>) -> blazar_core_types::SessionId {
+    async fn session_on(
+        st: &Shared,
+        account: &str,
+        auth: &str,
+        execution_node: Option<&str>,
+    ) -> blazar_core_types::SessionId {
         let db = st.db.pool();
         sqlx::query("INSERT OR IGNORE INTO nodes (id, name, transport, created_at) VALUES ('n','local','local','0')")
             .execute(db).await.unwrap();
@@ -535,13 +688,19 @@ mod tests {
         let models = json!([{"value": "opus", "displayName": "Opus", "description": "Opus 5.5"}]);
         let foreign = session_on(&st, "ep", "endpoint", None).await;
         note_cli_models(&st, foreign, &models).await;
-        assert!(cli_models(&st, "ep").await.is_none(), "an endpoint session has no supervisor");
+        assert!(
+            cli_models(&st, "ep").await.is_none(),
+            "an endpoint session has no supervisor"
+        );
         let unbound = session_on(&st, "sub", "token", None).await;
         note_cli_models(&st, unbound, &models).await;
         assert!(cli_models(&st, "sub").await.is_none());
         let native = session_on(&st, "sub", "token", Some("ama-1")).await;
         note_cli_models(&st, native, &json!([])).await;
-        assert!(cli_models(&st, "sub").await.is_none(), "an empty list is not kept");
+        assert!(
+            cli_models(&st, "sub").await.is_none(),
+            "an empty list is not kept"
+        );
         note_cli_models(&st, native, &models).await;
         let kept = cli_models(&st, "sub").await.unwrap();
         assert_eq!(kept["models"], models, "kept as the CLI said it");
@@ -550,8 +709,58 @@ mod tests {
 
     #[test]
     fn peer_routes_name_the_hop_and_the_ama() {
-        assert_eq!(peer_route("ali", &json!({"egress_node": "ama-1"})), "经 ali → ama-1");
+        assert_eq!(
+            peer_route("ali", &json!({"egress_node": "ama-1"})),
+            "经 ali → ama-1"
+        );
         assert_eq!(peer_route("ali", &json!({"egress_node": null})), "经 ali");
+    }
+
+    #[test]
+    fn a_newer_peer_verdict_replaces_a_stale_signed_out_status() {
+        let peer = |status: &str, at: &str| json!({"status": status, "checked_at": at});
+        let old = Some("2026-12-09T04:53:13Z");
+        assert_eq!(
+            peer_status(&peer("ok", "2026-12-12T01:00:00Z"), old),
+            Some(("ok", "2026-12-12T01:00:00Z"))
+        );
+        assert_eq!(
+            peer_status(&peer("logged_out", "2026-12-12T01:00:00Z"), None),
+            Some(("logged_out", "2026-12-12T01:00:00Z"))
+        );
+        assert_eq!(
+            peer_status(&peer("ok", "2026-12-01T00:00:00Z"), old),
+            None,
+            "older"
+        );
+        assert_eq!(
+            peer_status(&peer("unknown", "2026-12-12T01:00:00Z"), old),
+            None
+        );
+        assert_eq!(
+            peer_status(&json!({"status": "ok"}), old),
+            None,
+            "never checked"
+        );
+    }
+
+    #[test]
+    fn a_direct_endpoint_starts_only_when_the_peer_vouches_for_its_ama() {
+        let ok =
+            json!({"id": "x", "status": "unknown", "egress_node": "ama-2", "egress_ama": true});
+        assert!(peer_egress_verdict("ali", &ok).is_ok());
+        for (bad, why) in [
+            (
+                json!({"egress_node": "ama-2", "egress_ama": false}),
+                "启用名单",
+            ),
+            (json!({"egress_node": "ama-2"}), "版本太旧"),
+            (json!({"egress_ama": true, "disabled": true}), "停用"),
+            (json!({"egress_ama": true, "status": "logged_out"}), "失效"),
+        ] {
+            let e = peer_egress_verdict("ali", &bad).unwrap_err();
+            assert!(e.contains(why) && e.contains("拒绝"), "{e}");
+        }
     }
 
     #[test]

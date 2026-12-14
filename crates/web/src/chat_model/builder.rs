@@ -443,9 +443,9 @@ impl<'a> Builder<'a> {
             && matches!(
                 self.container().last(),
                 Some(BItem {
-                    body: BBody::Fold(_),
+                    body: BBody::Fold(steps),
                     ..
-                })
+                }) if steps.len() < super::FOLD_STEPS
             );
         if !open {
             self.container().push(BItem {

@@ -79,7 +79,7 @@ fn pop_view(x: Pop) -> impl IntoView {
         .into_any();
     }
     let items = Signal::derive(move || vec![x.item.clone()]);
-    let rev = RwSignal::new(0u32);
+    let rev = crate::pages::work_shared::work_revision("inbox");
     view! {
         <article class="pop card" data-kind=items.with_untracked(|l| l[0].kind.clone())>
             <InboxCards items rev label="新消息" />
