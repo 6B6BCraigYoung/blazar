@@ -355,6 +355,7 @@ pub(super) fn mode_pop(chat: Chat, pop: RwSignal<Option<Pop>>) -> impl IntoView 
                 " to switch"
             </span>
         </div>
+        <div class="cp-none">{chat.mode_scope_hint()}</div>
         {super::super::state::modes_for(&chat.runtime())
             .iter()
             .map(|&(v, t, d, ic)| {

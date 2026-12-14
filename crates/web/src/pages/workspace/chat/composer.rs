@@ -1538,14 +1538,16 @@ pub fn Composer(
                         {move || {
                             chat.effective_mode()
                                 .map(|m| {
-                                    let from = if !chat.perm.get().is_empty() {
-                                        ""
+                                    let from = if chat.explicit_mode().is_some() {
+                                        " (this conversation)"
                                     } else if chat
                                         .profile()
                                         .and_then(|p| p.permission_mode)
-                                        .is_some()
+                                        .as_deref() == Some(m.0)
                                     {
                                         " (from agent)"
+                                    } else if chat.configured_mode().as_deref() == Some(m.0) {
+                                        " (runtime default)"
                                     } else {
                                         " (default)"
                                     };
@@ -1556,9 +1558,10 @@ pub fn Composer(
                                             data-mode=m.0
                                             aria-label="Permission mode"
                                             title=format!(
-                                                "Permission mode: {}{from}\n{}\nShift+Tab to switch",
+                                                "Permission mode · {}{from}\n{}\n{}\nShift+Tab to switch",
                                                 m.1,
                                                 m.2,
+                                                chat.mode_scope_hint(),
                                             )
                                             on:click=move |_| {
                                                 pop.update(|p| {

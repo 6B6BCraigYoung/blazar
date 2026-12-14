@@ -220,13 +220,11 @@ impl Chat {
     pub fn activate(self, id: Option<String>) {
         if let Some(agent) = untrack(|| self.pinned_agent(id.as_deref())) {
             self.agent.set(agent);
-            self.perm.set(String::new());
         } else if id.is_none()
             && self.routing.get_untracked() == Some(true)
             && self.agent.get_untracked() != AUTO_AGENT
         {
             self.agent.set(AUTO_AGENT.to_owned());
-            self.perm.set(String::new());
         }
         self.view_revision.update_value(|r| *r = r.wrapping_add(1));
         clear_view_pending(&mut self.pending.write(), &mut self.orphans.write_value());
@@ -243,6 +241,7 @@ impl Chat {
     }
 
     pub fn new_chat(self) {
+        self.clear_draft_modes();
         self.activate(None);
     }
 
@@ -625,7 +624,6 @@ impl Chat {
                 synced.set_value(Some(id));
                 if agent != self.agent.get_untracked() {
                     self.agent.set(agent);
-                    self.perm.set(String::new());
                 }
             }
         });

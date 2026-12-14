@@ -25,7 +25,7 @@ impl Source {
 
     pub fn visible(&self, chat: Chat) -> bool {
         if chat.view.get().as_deref() != Some(&self.thread)
-            || !matches!(chat.perm.get().as_str(), "" | "default")
+            || !matches!(chat.explicit_mode().as_deref(), None | Some("default"))
         {
             return false;
         }

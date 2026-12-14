@@ -154,6 +154,7 @@ pub fn ChatPane(
             <super::children::ActiveBelow id=chat.ws_id() />
             <super::children::ChildrenPanel id=chat.ws_id() />
             <Log chat tick log_h />
+            <crate::pages::inbox::ThreadDecisions thread=chat.view.into() />
             <Composer chat tree_files log_h />
             <Starters chat blank />
         </div>

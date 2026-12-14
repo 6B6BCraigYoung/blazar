@@ -273,7 +273,7 @@ pub const TOOLS: &[Tool] = &[
                     "model": s("string", "用哪个模型；不填就按续接的对话上一轮、目标工作区默认、全局默认的顺序取"),
                     "effort": s("string", "思考强度 low / medium / high / xhigh / max；不填同上"),
                     "resume": { "type": "boolean", "description": "是否续接上一轮上下文" },
-                    "permission_mode": s("string", "auto / acceptEdits / default / bypassPermissions / plan；不填就沿用派活的会话自己的模式"),
+                    "permission_mode": s("string", "通常留空以沿用派活会话的权限。继承完整权限时优先采用目标配置。指定 auto / acceptEdits / default / bypassPermissions / plan 会覆盖默认值。acceptEdits 仍可能逐条询问命令。"),
                     "wait_secs": { "type": "integer",
                         "description": "等 agent 真的开始干活的秒数，最多 50。送达不等于开工 —— 建议填 15，否则 agent 起不来时你会以为成功了" },
                     "interject": { "type": "boolean",

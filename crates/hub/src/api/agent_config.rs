@@ -73,6 +73,37 @@ pub async fn list_agent_configs(State(st): State<Shared>) -> ApiResult<Json<Vec<
     Ok(Json(rows.iter().map(row_to_agent_config).collect()))
 }
 
+/// The composer only needs the configured mode. Never send environment variables or flags.
+#[derive(Serialize)]
+pub struct PermissionDefault {
+    agent_id: String,
+    node: Option<String>,
+    permission_mode: String,
+}
+
+pub async fn permission_defaults(
+    State(st): State<Shared>,
+) -> ApiResult<Json<Vec<PermissionDefault>>> {
+    let rows = sqlx::query_as::<_, (String, Option<String>, String)>(
+        "SELECT c.agent_id, n.name, c.permission_mode FROM agent_configs c
+         LEFT JOIN nodes n ON n.id = c.node_id
+         WHERE c.enabled = 1 AND c.permission_mode IS NOT NULL
+           AND (c.node_id IS NULL OR n.name IS NOT NULL)
+         ORDER BY c.node_id IS NOT NULL, c.updated_at",
+    )
+    .fetch_all(st.db.pool())
+    .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(agent_id, node, permission_mode)| PermissionDefault {
+                agent_id,
+                node,
+                permission_mode,
+            })
+            .collect(),
+    ))
+}
+
 pub async fn upsert_agent_config(
     State(st): State<Shared>,
     Json(c): Json<AgentConfigInput>,
@@ -227,11 +258,20 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
         let valid = serde_json::from_value(serde_json::json!({
-            "agent_id": "claude", "custom_env": {"VALID_NAME_1": "test-value"}
+            "agent_id": "claude", "custom_env": {"VALID_NAME_1": "test-value"}, "permission_mode": "auto"
         }))
         .unwrap();
         let response = upsert_agent_config(State(st.clone()), Json(valid)).await;
         assert_eq!(response.status(), StatusCode::OK);
+        let Ok(Json(modes)) = permission_defaults(State(st.clone())).await else {
+            panic!("unable to read permission defaults");
+        };
+        assert_eq!(
+            serde_json::to_value(&modes).unwrap(),
+            serde_json::json!([
+                {"node": null, "agent_id": "claude", "permission_mode": "auto"}
+            ])
+        );
         let saved: String = sqlx::query_scalar("SELECT custom_env FROM agent_configs")
             .fetch_one(st.db.pool())
             .await

@@ -10,6 +10,111 @@ const SLOW_FETCH_MS = 1000;
 const state = { installed: false, queue: [], trail: [], seen: new Map(), window: 0, count: 0, dropped: 0, timer: 0 };
 const live = { last: 0, seq: 0, inflight: new Map(), recent: [], doing: null, finished: null, input: null };
 
+// Optional dev counters for the current page. Set blazar.dev.ux to "1" in
+// localStorage and reload. Never use note() here: it attaches a path and trail.
+let pauseUx = null;
+
+function uxEnabled() {
+  try {
+    return window.localStorage.getItem('blazar.dev.ux') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function watchUx(root) {
+  const totals = {
+    clicks: 0, inputs: 0, scrollBatches: 0, repeatClickCandidates: 0,
+    samples: 0, totalMs: 0, maxMs: 0, slowSamples: 0, timeouts: 0, hiddenBatches: 0,
+  };
+  const kinds = ['click', 'input', 'scroll'];
+  let lastClick = -Infinity, lastScroll = -Infinity;
+  let frame = null, deadline = null, write = null, start = 0;
+
+  function cancelSample() {
+    if (frame !== null) window.cancelAnimationFrame(frame);
+    clearTimeout(deadline);
+    frame = deadline = null;
+  }
+
+  function stop() {
+    cancelSample();
+    clearTimeout(write);
+    write = null;
+    pauseUx = null;
+    for (const kind of kinds) root.removeEventListener(kind, observe, true);
+  }
+
+  function save() {
+    clearTimeout(write);
+    write = null;
+    if (!uxEnabled()) return stop();
+    try {
+      window.sessionStorage.setItem('blazar.dev.ux.summary', JSON.stringify(totals));
+    } catch {
+      stop();
+    }
+  }
+
+  function pause() {
+    lastClick = lastScroll = -Infinity;
+    if (frame !== null) {
+      totals.hiddenBatches++;
+      cancelSample();
+      save();
+    } else if (write !== null) save();
+  }
+
+  function finish() {
+    if (frame === null) return;
+    if (document.visibilityState !== 'visible') return pause();
+    cancelSample();
+    const elapsed = performance.now() - start;
+    if (elapsed >= STALL_MS) {
+      totals.timeouts++;
+    } else {
+      const ms = Math.round(elapsed);
+      totals.samples++;
+      totals.totalMs += ms;
+      totals.maxMs = Math.max(totals.maxMs, ms);
+      if (elapsed >= 200) totals.slowSamples++;
+    }
+    // Keep synchronous storage writes off the interaction path.
+    if (write === null) write = setTimeout(save, 1000);
+  }
+
+  function observe(event) {
+    if (!event.isTrusted || document.visibilityState !== 'visible') return;
+    if (!uxEnabled()) return stop();
+    const now = performance.now();
+    if (event.type === 'scroll') {
+      const gap = now - lastScroll;
+      lastScroll = now;
+      if (gap < 150) return;
+      totals.scrollBatches++;
+    } else if (event.type === 'click') {
+      totals.clicks++;
+      // Use only the browser's click count, never retain a target or position.
+      if (event.detail > 1 && now - lastClick <= 350) totals.repeatClickCandidates++;
+      lastClick = now;
+    } else {
+      totals.inputs++;
+    }
+    // Coalesce overlapping interactions. Two frames approximate the next
+    // opportunity to paint after dispatch, not an exact presentation time.
+    if (frame !== null) return;
+    start = now;
+    frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(finish);
+    });
+    deadline = setTimeout(finish, STALL_MS);
+  }
+
+  for (const kind of kinds) root.addEventListener(kind, observe, { capture: true, passive: true });
+  pauseUx = pause;
+  save();
+}
+
 function here() {
   return location.pathname;
 }
@@ -161,6 +266,7 @@ function watchPage() {
   window.addEventListener('keydown', onInput(e => `key ${e.key.length === 1 ? 'typing' : e.key}`), { capture: true, passive: true });
   document.addEventListener('visibilitychange', () => {
     live.last = 0;
+    if (pauseUx && document.visibilityState !== 'visible') pauseUx();
   });
   setInterval(beat, BEAT_MS);
   if (typeof PerformanceObserver !== 'undefined' && PerformanceObserver.supportedEntryTypes?.includes('longtask')) {
@@ -202,7 +308,15 @@ export function install() {
     };
   }
   window.addEventListener('popstate', () => step(here()));
-  window.addEventListener('pagehide', () => flush(true));
+  window.addEventListener('pagehide', () => {
+    pauseUx?.();
+    flush(true);
+  });
   step(here());
   watchPage();
+  // install() runs immediately before Leptos mounts the app shell.
+  if (uxEnabled()) window.requestAnimationFrame(() => {
+    const shell = document.querySelector('.shell');
+    if (shell && uxEnabled()) watchUx(shell);
+  });
 }

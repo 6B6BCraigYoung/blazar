@@ -1,5 +1,62 @@
 use super::*;
 
+#[test]
+fn permission_control_preserves_explicit_modes_and_destination_defaults() {
+    for (inherited, mode, native, target, expected) in [
+        (true, "bypassPermissions", false, Some("auto"), Some("auto")),
+        (
+            true,
+            "bypassPermissions",
+            false,
+            Some("danger-full-access"),
+            Some("danger-full-access"),
+        ),
+        (
+            true,
+            "bypassPermissions",
+            false,
+            None,
+            Some("bypassPermissions"),
+        ),
+        (
+            true,
+            "bypassPermissions",
+            true,
+            Some("bypassPermissions"),
+            None,
+        ),
+        (
+            false,
+            "bypassPermissions",
+            false,
+            Some("auto"),
+            Some("bypassPermissions"),
+        ),
+        (
+            false,
+            "read-only",
+            false,
+            Some("danger-full-access"),
+            Some("read-only"),
+        ),
+        (
+            true,
+            "plan",
+            false,
+            Some("danger-full-access"),
+            Some("plan"),
+        ),
+    ] {
+        let mut req = PromptRequest {
+            inherited_full_access: inherited,
+            permission_mode: Some(mode.into()),
+            ..Default::default()
+        };
+        req.resolve_inherited_access(native, target);
+        assert_eq!(req.permission_mode.as_deref(), expected);
+    }
+}
+
 #[tokio::test]
 async fn claude_session_selectors_are_rejected_on_save_and_when_loaded_from_old_configs() {
     let root = tempfile::tempdir().unwrap();

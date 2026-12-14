@@ -204,12 +204,6 @@ fn classify(
 ) -> Row {
     let state = shown(&w);
     let active = active_descendants(&w, all, shown);
-    let kids: Vec<&WorkspaceView> = all
-        .iter()
-        .filter(|c| c.parent.as_deref() == Some(w.id.as_str()))
-        .collect();
-    // What waits on you no longer has a group of its own (the console's rail lists it): the
-    // card stays where its work is, and only its dot and second line say it waits.
     if needs(&state).is_some() {
         return Row {
             ws: w,
@@ -221,18 +215,12 @@ fn classify(
         };
     }
     let busy = running(&state) || active.iter().any(|c| running(&c.activity));
-    let mut attention: Vec<(u8, &WorkspaceView, String)> = kids
-        .iter()
-        .filter_map(|c| {
-            let s = shown(c);
-            needs(&s).map(|u| (u + 1, *c, s))
-        })
-        .collect();
-    attention.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| last_active(b.1).cmp(last_active(a.1)))
-    });
-    if let Some((_, c, s)) = attention.into_iter().next() {
+    // active_descendants already puts approvals, questions and failures first,
+    // including those more than one level down.
+    if let Some(c) = active.first()
+        && let s = shown(c)
+        && needs_you(&s)
+    {
         return Row {
             ws: w,
             group: if busy { Group::Running } else { Group::Recent },
@@ -376,9 +364,58 @@ pub struct Band {
     pub key: String,
     pub title: String,
     pub count: usize,
+    pub total: usize,
     pub running: usize,
     pub needs: usize,
     pub progress: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Filter {
+    All,
+    Needs,
+    Running,
+}
+
+impl Filter {
+    pub const OPTIONS: [(Self, &'static str); 3] = [
+        (Self::All, "全部"),
+        (Self::Needs, "待处理"),
+        (Self::Running, "运行中"),
+    ];
+
+    #[must_use]
+    pub fn matches(self, row: &Row) -> bool {
+        match self {
+            Self::All => true,
+            Self::Needs => needs_you(&row.state),
+            Self::Running => {
+                row.group == Group::Running
+                    || running(&row.ws.activity)
+                    || row.active.iter().any(|c| running(&c.activity))
+            }
+        }
+    }
+}
+
+/// Search the visible workspace and the active children linked from it.
+#[must_use]
+pub fn matching_rows(rows: &[Row], query: &str) -> Vec<Row> {
+    let query = query.trim().to_lowercase();
+    let matches = |w: &WorkspaceView| {
+        [
+            w.name.as_str(),
+            w.project.as_deref().unwrap_or(UNASSIGNED),
+            &w.node,
+            blazar_core_types::api::machine_label(&w.node),
+        ]
+        .iter()
+        .any(|v| v.to_lowercase().contains(&query))
+    };
+    rows.iter()
+        .filter(|r| query.is_empty() || matches(&r.ws) || r.active.iter().any(matches))
+        .cloned()
+        .collect()
 }
 
 #[must_use]
@@ -387,55 +424,88 @@ pub fn by_project(
     all: &[WorkspaceView],
     shown: impl Fn(&WorkspaceView) -> String,
 ) -> (Vec<Row>, Vec<Band>) {
-    let key = |r: &Row| r.ws.project.clone().unwrap_or_default();
-    let mut keys: Vec<String> = rows.iter().map(key).collect();
-    keys.sort_by(|a, b| a.is_empty().cmp(&b.is_empty()).then_with(|| a.cmp(b)));
-    keys.dedup();
-    let mut sorted = rows;
-    sorted.sort_by_key(|r| {
-        let k = key(r);
-        keys.iter().position(|x| *x == k).unwrap_or(usize::MAX)
-    });
-    let bands = keys
-        .into_iter()
-        .map(|k| {
-            let members: Vec<&Row> = sorted.iter().filter(|r| key(r) == k).collect();
-            let family: Vec<&WorkspaceView> = all
-                .iter()
-                .filter(|w| !k.is_empty() && w.project.as_deref() == Some(k.as_str()))
-                .collect();
-            let states: Vec<String> = if k.is_empty() {
-                members.iter().map(|r| r.state.clone()).collect()
+    let mut projects = std::collections::BTreeMap::<String, Vec<Row>>::new();
+    for r in rows {
+        projects
+            .entry(r.ws.project.clone().unwrap_or_default())
+            .or_default()
+            .push(r);
+    }
+    let mut groups = Vec::new();
+    for (key, mut members) in projects {
+        // Preserve recency within a priority level. Progress covers the whole
+        // project, even when a filter hides some of its workspaces.
+        members.sort_by_key(|r| !needs_you(&r.state));
+        let (done, total) = all
+            .iter()
+            .filter(|w| !key.is_empty() && !w.archived && w.project.as_ref() == Some(&key))
+            .filter_map(|w| w.progress.as_ref())
+            .fold((0u64, 0u64), |(d, t), p| {
+                (d + u64::from(p.done.min(p.total)), t + u64::from(p.total))
+            });
+        let band = Band {
+            title: if key.is_empty() {
+                UNASSIGNED.to_owned()
             } else {
-                family.iter().map(|w| shown(w)).collect()
-            };
-            let (done, total) = family
-                .iter()
-                .filter_map(|w| w.progress.as_ref())
-                .fold((0u64, 0u64), |(d, t), p| {
-                    (d + u64::from(p.done.min(p.total)), t + u64::from(p.total))
-                });
-            Band {
-                title: if k.is_empty() {
-                    UNASSIGNED.to_owned()
-                } else {
-                    k.clone()
-                },
-                count: members.len(),
-                running: states
-                    .iter()
-                    .filter(|s| vocab::state(s).1 == Tone::Run)
-                    .count(),
-                needs: states.iter().filter(|s| needs_you(s)).count(),
-                progress: (total > 0).then_some((done, total)),
-                key: k,
-            }
-        })
-        .collect();
-    (sorted, bands)
+                key.clone()
+            },
+            count: members.len(),
+            total: members.len(),
+            running: running_count(&members, &shown),
+            needs: members.iter().filter(|r| needs_you(&r.state)).count(),
+            progress: (total > 0).then_some((done, total)),
+            key,
+        };
+        groups.push((band, members));
+    }
+    groups.sort_by_key(|(b, _)| (b.needs == 0, b.key.is_empty()));
+    let mut ordered = Vec::new();
+    let mut bands = Vec::new();
+    for (band, members) in groups {
+        ordered.extend(members);
+        bands.push(band);
+    }
+    (ordered, bands)
 }
 
-pub const RECENT_ROWS: usize = 2;
+/// Trim before assigning indices so arrows, shortcuts and menus all address
+/// the same rows as the DOM. Pending items are never hidden behind "more".
+#[must_use]
+pub fn by_status(rows: Vec<Row>, expanded: bool) -> (Vec<Row>, Vec<Band>) {
+    let (needs, other): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| needs_you(&r.state));
+    let (running, recent): (Vec<_>, Vec<_>) =
+        other.into_iter().partition(|r| r.group == Group::Running);
+    let mut ordered = Vec::new();
+    let mut bands = Vec::new();
+    for (key, title, members) in [
+        ("needs", "待处理", needs),
+        (Group::Running.key(), Group::Running.title(), running),
+        (Group::Recent.key(), Group::Recent.title(), recent),
+    ] {
+        let total = members.len();
+        if total == 0 {
+            continue;
+        }
+        let count = if key == Group::Recent.key() && !expanded {
+            total.min(RECENT_ROWS)
+        } else {
+            total
+        };
+        bands.push(Band {
+            title: title.into(),
+            key: key.into(),
+            count,
+            total,
+            running: 0,
+            needs: 0,
+            progress: None,
+        });
+        ordered.extend(members.into_iter().take(count));
+    }
+    (ordered, bands)
+}
+
+pub const RECENT_ROWS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Move {
@@ -456,18 +526,6 @@ impl Move {
             _ => None,
         }
     }
-}
-
-#[must_use]
-pub fn shown_counts(counts: [usize; 2], cols: usize, all_recent: bool) -> [usize; 2] {
-    let [running, recent] = counts;
-    let cap = RECENT_ROWS * cols.max(1);
-    let recent = if all_recent || recent <= cap {
-        recent
-    } else {
-        cap
-    };
-    [running, recent]
 }
 
 /// After a card is dealt with, the next one (wrapping around) that still needs you.
@@ -537,6 +595,36 @@ impl StepText {
             label: label.into(),
             code: String::new(),
         }
+    }
+}
+
+/// Extract readable inline text without destinations, raw HTML or formatting.
+/// Keep this bounded even when a tool returns an unusually large message.
+#[must_use]
+pub fn summary_text(input: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, TagEnd};
+    let end = input
+        .char_indices()
+        .nth(512)
+        .map_or(input.len(), |(i, _)| i);
+    let mut out = String::new();
+    for e in Parser::new_ext(&input[..end], Options::ENABLE_STRIKETHROUGH) {
+        match e {
+            Event::Text(t) | Event::Code(t) => out.push_str(&t),
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::Rule
+            | Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
+            ) => out.push(' '),
+            _ => {}
+        }
+    }
+    let line = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((cut, _)) = line.char_indices().nth(128) {
+        format!("{}…", line[..cut].trim_end())
+    } else {
+        line
     }
 }
 
@@ -649,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn project_bands_list_named_projects_first_and_sum_their_progress() {
+    fn project_bands_prioritize_pending_and_sum_progress() {
         let mut all = vec![
             ws("cad", "running", Some("3"), None),
             ws("render", "idle", Some("2"), None),
@@ -673,7 +761,7 @@ mod tests {
         let top: Vec<WorkspaceView> = all.iter().filter(|w| w.parent.is_none()).cloned().collect();
         let (rows, bands) = by_project(group_rows(top, &all, shown), &all, shown);
         let order: Vec<&str> = rows.iter().map(|r| r.ws.id.as_str()).collect();
-        assert_eq!(order, ["render", "cad", "misc"]);
+        assert_eq!(order, ["misc", "render", "cad"]);
         let heads: Vec<String> = bands
             .iter()
             .map(|b| {
@@ -686,9 +774,9 @@ mod tests {
         assert_eq!(
             heads,
             [
+                &format!("{UNASSIGNED} 1 0 1 None"),
                 "art 1 0 0 Some((2, 4))",
                 "byte 1 2 0 Some((6, 6))",
-                &format!("{UNASSIGNED} 1 0 1 None"),
             ]
         );
     }
@@ -981,11 +1069,60 @@ mod tests {
     }
 
     #[test]
-    fn recent_is_capped_at_two_rows_until_expanded() {
-        assert_eq!(shown_counts([2, 9], 4, false), [2, 8]);
-        assert_eq!(shown_counts([2, 9], 4, true), [2, 9]);
-        assert_eq!(shown_counts([0, 5], 3, false), [0, 5]);
-        assert_eq!(shown_counts([0, 5], 0, false), [0, 2]);
+    fn list_indices_follow_filters_and_recent_cap() {
+        let mut all: Vec<_> = (0..12)
+            .map(|i| ws(&format!("item{i:02}"), "idle", None, None))
+            .collect();
+        all[0].activity = "running".into();
+        all[1].activity = "asking".into();
+        all[3].project = Some("Design".into());
+        all[5].node = "Mac-lab".into();
+        let rows = group_rows(all.clone(), &all, shown);
+        assert_eq!(matching_rows(&rows, " DESIGN ")[0].ws.id, "item03");
+        assert_eq!(matching_rows(&rows, "mac-LAB")[0].ws.id, "item05");
+        assert_eq!(matching_rows(&rows, "本机").len(), 11);
+        assert!(matching_rows(&rows, "missing").is_empty());
+        let (shown, bands) = by_status(rows.clone(), false);
+        assert_eq!(
+            bands.iter().map(|b| (b.count, b.total)).collect::<Vec<_>>(),
+            [(1, 1), (1, 1), (8, 10)]
+        );
+        assert_eq!(shown[0].ws.id, "item01");
+        assert_eq!(shown[1].ws.id, "item00");
+        assert_eq!(shown.len(), 10);
+        assert_eq!(by_status(rows.clone(), true).0.len(), 12);
+        let filtered = matching_rows(&rows, "ITEM1");
+        let (shown, _) = by_status(filtered, true);
+        assert_eq!(
+            shown[grid_move(&[2], 1, Some(0), Move::Down).unwrap()]
+                .ws
+                .id,
+            "item11"
+        );
+    }
+
+    #[test]
+    fn a_nested_question_remains_reachable_with_a_running_sibling() {
+        let all = vec![
+            ws("a", "idle", None, None),
+            ws("middle", "idle", None, Some("a")),
+            ws("grandchild", "asking", None, Some("middle")),
+            ws("busy", "running", None, Some("a")),
+        ];
+        let rows = group_rows(vec![all[0].clone()], &all, shown);
+        let r = &matching_rows(&rows, "Grandchild")[0];
+        assert!(Filter::Needs.matches(r) && Filter::Running.matches(r));
+        assert_eq!(r.subject().id, "grandchild");
+    }
+
+    #[test]
+    fn summaries_preserve_code_and_visible_link_text() {
+        assert_eq!(
+            summary_text("## **进展**\n\n- [说明](https://example.org) 已更新 `src/x_y.rs`"),
+            "进展 说明 已更新 src/x_y.rs"
+        );
+        assert_eq!(summary_text("**完成**  5/7\n下一步"), "完成 5/7 下一步");
+        assert!(summary_text(&"字".repeat(600)).ends_with('…'));
     }
 
     #[test]

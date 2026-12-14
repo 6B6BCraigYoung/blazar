@@ -32,6 +32,13 @@ pub struct PromptRequest {
     #[serde(default)]
     pub permission_mode: Option<String>,
 
+    /// Bind an explicit composer choice to the runtime for which it was selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_runtime: Option<String>,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited_full_access: bool,
+
     #[serde(default)]
     pub agent: Option<String>,
 
@@ -106,6 +113,20 @@ pub struct PromptRequest {
 }
 
 impl PromptRequest {
+    /// A dispatcher's broad default must not replace an explicit destination
+    /// policy. Leave native subscription modes to their stricter launch path.
+    fn resolve_inherited_access(&mut self, native: bool, destination: Option<&str>) {
+        if self.inherited_full_access
+            && self.permission_mode.as_deref() == Some("bypassPermissions")
+        {
+            if native {
+                self.permission_mode = None;
+            } else if let Some(mode) = destination.filter(|m| !m.is_empty()) {
+                self.permission_mode = Some(mode.to_owned());
+            }
+        }
+    }
+
     fn requested_account<'a>(
         &'a self,
         profile: Option<&'a crate::agents::Agent>,
@@ -908,6 +929,16 @@ async fn prompt_inner(
         .or_else(|| req.agent.clone())
         .unwrap_or_else(|| "claude".into());
     let agent_id = agent_id.as_str();
+    if req.permission_mode.is_some()
+        && req
+            .permission_runtime
+            .as_deref()
+            .is_some_and(|rt| rt != agent_id)
+    {
+        return Err(ApiError::bad_request(
+            "自动路由已切换运行时。请选定要使用的 Agent 并确认该对话的权限。",
+        ));
+    }
     if agent_id == "claude" && is_claude_auth_command(&req.text) {
         return Err(ApiError::bad_request(CLAUDE_AUTH_COMMAND_DENIED));
     }
@@ -1111,6 +1142,13 @@ async fn prompt_inner(
         .as_ref()
         .filter(|_| req.resume_at_last && resume_id.is_some())
         .and_then(|p| p.last_uuid.clone());
+    req.resolve_inherited_access(
+        native.is_some(),
+        profile
+            .as_ref()
+            .and_then(|p| p.permission_mode.as_deref())
+            .or_else(|| cfg.as_ref().and_then(|c| c.permission_mode.as_deref())),
+    );
     let stored_request = serde_json::to_string(&req)
         .ok()
         .filter(|s| s.len() <= MAX_STORED_REQUEST);

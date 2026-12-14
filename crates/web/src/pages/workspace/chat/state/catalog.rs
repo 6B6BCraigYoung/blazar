@@ -164,16 +164,28 @@ impl Chat {
             .collect()
     }
 
+    pub fn configured_mode(self) -> Option<String> {
+        let rt = self.runtime();
+        let node = self.node.get_value();
+        self.mode_defaults.with(|rows| {
+            rows.iter()
+                .rev()
+                .find(|row| row.agent_id == rt && row.node.as_ref().is_none_or(|n| n == &node))
+                .map(|row| row.permission_mode.clone())
+        })
+    }
+
     pub fn effective_mode(self) -> Option<Mode> {
         let list = self.modes();
         let pick = |v: &str| list.iter().find(|m| m.0 == v).copied();
-        let p = self.perm.get();
-        pick(&p)
+        self.explicit_mode()
+            .and_then(|p| pick(&p))
             .or_else(|| {
                 self.profile()
                     .and_then(|x| x.permission_mode)
                     .and_then(|m| pick(&m))
             })
+            .or_else(|| self.configured_mode().and_then(|m| pick(&m)))
             .or_else(|| pick(default_mode(&self.runtime())))
             .or_else(|| list.first().copied())
     }
@@ -476,6 +488,7 @@ impl Chat {
     }
 
     pub(super) fn save_account_pick(self, thread: Option<&str>, value: String) {
+        self.invalidate_mode_request();
         let key = self.acc_key(thread);
         if value.is_empty() {
             storage::remove(&key);
@@ -672,6 +685,13 @@ impl Chat {
 
     pub fn load_catalogs(self) {
         self.spawn(async move {
+            if let Ok(modes) =
+                api::get::<Vec<super::PermissionDefault>>("/api/agent-configs/permissions").await
+            {
+                let _ = self.mode_defaults.try_set(modes);
+            }
+        });
+        self.spawn(async move {
             if let Ok(a) = api::get::<Vec<AgentInfo>>("/api/agents").await {
                 let _ = self.agents.try_set(a);
             }
@@ -826,6 +846,5 @@ impl Chat {
         }
         storage::save_raw(&format!("blazar.agent.{}", self.ws_id()), &v);
         self.agent.set(v);
-        self.perm.set(String::new());
     }
 }

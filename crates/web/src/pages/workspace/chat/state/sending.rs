@@ -172,7 +172,18 @@ impl Chat {
             "effort".into(),
             if auto { Value::Null } else { json!(sel.effort) },
         );
-        let perm = untrack(move || self.effective_mode()).map(|m| m.0);
+        // In auto routing the previous runtime is only a hint. The Hub resolves
+        // defaults for the actual destination. Bind an explicit pick to its runtime.
+        let perm = untrack(|| {
+            if auto {
+                self.explicit_mode()
+            } else {
+                self.effective_mode().map(|m| m.0.to_owned())
+            }
+        });
+        if auto && perm.is_some() {
+            o.insert("permission_runtime".into(), json!(rt));
+        }
         o.insert("permission_mode".into(), json!(perm));
         o.insert("agent".into(), json!(agent.strip_prefix("r:")));
         o.insert("profile".into(), json!(agent.strip_prefix("p:")));
@@ -450,6 +461,7 @@ impl Chat {
         self.show_aux.run(());
         self.busy.update(|n| *n += 1);
         let context = self.send_context(body["resume_session"].as_str().map(str::to_owned));
+        let draft_mode = untrack(|| self.draft_mode(&body));
         let draft_pick = (context.thread.is_none()
             && body["account"]
                 .as_str()
@@ -531,6 +543,12 @@ impl Chat {
                     let sid = r["session_id"].as_str().map(str::to_owned);
                     let tid = r["thread_id"].as_str().map(str::to_owned);
                     if sid.is_some() {
+                        if started != Some(false)
+                            && self.context_is_current(&context)
+                            && let (Some((scope, mode)), Some(thread)) = (draft_mode, tid.as_deref())
+                        {
+                            self.note_draft_mode_sent(scope, mode, thread, r["account"].as_str());
+                        }
                         if let (Some(pick), Some(thread)) = (draft_pick, tid.as_deref()) {
                             let same_draft = self.raw_account_pick(None).as_ref() == Some(&pick);
                             self.save_account_pick(Some(thread), pick);

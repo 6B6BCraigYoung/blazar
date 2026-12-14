@@ -22,6 +22,8 @@ pub struct AppData {
     pub state_error: RwSignal<Option<String>>,
     pub inbox_unread: RwSignal<u64>,
     pub inbox: RwSignal<Vec<Value>>,
+    /// One lock per decision across the rail, popover and open conversation.
+    pub ask_gate: RwSignal<crate::action_gate::ActionGate>,
     inbox_seen: StoredValue<Option<std::collections::HashSet<String>>>,
     pub rail_shown: RwSignal<bool>,
     pub tasks_review: RwSignal<usize>,
@@ -224,7 +226,7 @@ impl AppData {
         })
     }
 
-    fn load_inbox(self) {
+    pub(crate) fn load_inbox(self) {
         spawn_local(refresh(self.inbox_fetch, move || async move {
             let Ok(v) = api::get::<Value>("/api/inbox?filter=all").await else {
                 return;
@@ -545,6 +547,7 @@ pub fn provide(bus: Bus) -> AppData {
         state_error: RwSignal::new(None),
         inbox_unread: RwSignal::new(0),
         inbox: RwSignal::new(Vec::new()),
+        ask_gate: RwSignal::new(Default::default()),
         inbox_seen: StoredValue::new(None),
         rail_shown: RwSignal::new(false),
         tasks_review: RwSignal::new(0),

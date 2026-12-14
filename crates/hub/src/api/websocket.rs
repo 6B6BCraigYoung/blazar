@@ -435,19 +435,14 @@ pub(crate) fn control_requests(
         };
         out.push(("model", json!({ "subtype": "set_model", "model": model })));
     }
+    let mut codex_only = false;
     if let Some(mode) = req.permission_mode.filter(|m| !m.is_empty()) {
-        if ![
-            "acceptEdits",
-            "default",
-            "auto",
-            "plan",
-            "bypassPermissions",
-            "ask",
-        ]
-        .contains(&mode.as_str())
-        {
+        // Preserve the spelling. Translating here could turn a Codex-only
+        // request into bypassPermissions on a different live runtime.
+        if !crate::run::valid_control_mode(&mode) {
             return Err("Unknown permission mode".into());
         }
+        codex_only = blazar_runtime::codex_app::SANDBOXES.contains(&mode.as_str());
         out.push((
             "permission_mode",
             json!({ "subtype": "set_permission_mode", "mode": mode }),
@@ -498,6 +493,10 @@ pub(crate) fn control_requests(
             json!({ "subtype": "mcp_toggle", "serverName": t.name, "enabled": t.enabled }),
         ));
     }
+    // Reject mixed Codex requests before any other control could take effect.
+    if codex_only && out.len() > 1 {
+        return Err("Send the Codex permission mode separately".into());
+    }
     Ok(out)
 }
 
@@ -512,15 +511,20 @@ pub async fn session_control(
         Err(r) => return Ok(Json(serde_json::json!({ "accepted": false, "reason": r }))),
     };
     let mut done = Vec::new();
+    let mut permission_effect = None;
     for (what, req) in reqs {
-        if let Err(r) = crate::run::control(&st, sid, req).await {
-            return Ok(Json(serde_json::json!({ "accepted": false, "reason": r })));
+        match crate::run::control_with_effect(&st, sid, req).await {
+            Ok(effect) if what == "permission_mode" => permission_effect = Some(effect),
+            Ok(_) => {}
+            Err(r) => return Ok(Json(serde_json::json!({ "accepted": false, "reason": r }))),
         }
         done.push(what);
     }
-    Ok(Json(
-        serde_json::json!({ "accepted": true, "applied": done }),
-    ))
+    let mut response = serde_json::json!({ "accepted": true, "applied": done });
+    if let Some(effect) = permission_effect {
+        response["permission_effect"] = serde_json::json!(effect);
+    }
+    Ok(Json(response))
 }
 
 pub async fn session_input(

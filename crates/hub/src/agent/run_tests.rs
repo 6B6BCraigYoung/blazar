@@ -2921,6 +2921,134 @@ fn sent(fake: &FakeTransport, id: &str) -> serde_json::Value {
     serde_json::from_str(json).unwrap()
 }
 
+async fn permission_control(ctx: &Ctx, mode: &str) -> serde_json::Value {
+    crate::api::session_control(
+        axum::extract::State(ctx.st.clone()),
+        axum::extract::Path(ctx.sid.to_string()),
+        axum::Json(crate::api::ControlRequest {
+            permission_mode: Some(mode.into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}", e.message()))
+    .0
+}
+
+async fn refused_mode(ctx: &Ctx, mode: &str) {
+    let response = permission_control(ctx, mode).await;
+    assert_eq!(response["accepted"], false, "{response}");
+    assert!(response["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    assert!(response.get("permission_effect").is_none());
+}
+
+#[tokio::test]
+async fn permission_control_stages_only_the_next_codex_turn() {
+    let (dir, base, fake) = fixture(String::new()).await;
+    let ctx = codex_ctx(&dir, &base, &fake).await;
+    // A change made while opening must not alter the already submitted prompt.
+    refused_mode(&ctx, "danger-full-access").await;
+    drive_app(
+        &ctx,
+        r#"{"id":"blazar-thread","result":{"thread":{"id":"main"}}}"#,
+    )
+    .await;
+    drive_app(
+        &ctx,
+        r#"{"method":"turn/started","params":{"threadId":"main","turn":{"id":"t1"}}}"#,
+    )
+    .await;
+    assert_eq!(
+        sent(&fake, "u-1")["params"]["sandboxPolicy"]["type"],
+        "workspaceWrite"
+    );
+    for (mode, sandbox, policy) in [
+        ("read-only", "readOnly", "on-request"),
+        ("danger-full-access", "dangerFullAccess", "never"),
+        ("workspace-write", "workspaceWrite", "on-request"),
+    ] {
+        let response = permission_control(&ctx, mode).await;
+        assert_eq!(response["accepted"], true, "{response}");
+        assert_eq!(response["permission_effect"], "next_turn");
+        assert_eq!(response["applied"], serde_json::json!(["permission_mode"]));
+        let state = ctx.live.state.lock().await;
+        assert_eq!(state.app.turn.as_deref(), Some("t1"));
+        assert_eq!(state.app.turn_policy()["sandboxPolicy"]["type"], sandbox);
+        assert_eq!(state.app.turn_policy()["approvalPolicy"], policy);
+    }
+    for mode in ["dangerFullAccess", "dontAsk", "yolo"] {
+        refused_mode(&ctx, mode).await;
+    }
+    assert_eq!(fake.inputs.lock().unwrap().len(), 1);
+    assert_eq!(
+        ctx.live.state.lock().await.app.mode.as_deref(),
+        Some("workspace-write")
+    );
+}
+
+#[tokio::test]
+async fn permission_control_refuses_inactive_or_mismatched_codex_sessions() {
+    let (dir, base, fake) = fixture(String::new()).await;
+    let ctx = codex_ctx(&dir, &base, &fake).await;
+    let refuse = || refused_mode(&ctx, "danger-full-access");
+    for state in ["idle", "finished", "interrupt", "closed"] {
+        {
+            let mut s = ctx.live.state.lock().await;
+            s.app.thread = Some("main".into());
+            s.app.turn = Some("t1".into());
+            s.idle = state == "idle";
+            s.finished_at = (state == "finished").then(std::time::Instant::now);
+            s.interrupt_requested = state == "interrupt";
+            s.eof_sent = state == "closed";
+        }
+        refuse().await;
+    }
+    ctx.live.state.lock().await.eof_sent = false;
+    for change in [
+        "runtime_kind='claude'",
+        "runtime_kind='codex',status='finished'",
+    ] {
+        sqlx::query(&format!("UPDATE sessions SET {change} WHERE id=?"))
+            .bind(ctx.sid.to_string())
+            .execute(ctx.st.db.pool())
+            .await
+            .unwrap();
+        refuse().await;
+    }
+    ctx.st.running.write().await.remove(&ctx.sid);
+    refuse().await;
+    assert_eq!(
+        ctx.live.state.lock().await.app.mode.as_deref(),
+        Some("acceptEdits")
+    );
+    assert!(fake.inputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn permission_control_keeps_codex_aliases_out_of_claude_ama_and_devin() {
+    let (_dir, native, native_transport) = running_subscription().await;
+    let (dir, base, fake) = fixture(String::new()).await;
+    let devin = devin_ctx(&dir, &base, &fake).await;
+    devin.live.state.lock().await.app.thread = Some("devin-thread".into());
+    running(&devin).await;
+    for mode in ["read-only", "workspace-write", "danger-full-access"] {
+        refused_mode(&native, mode).await;
+        refused_mode(&devin, mode).await;
+    }
+    for mode in ["auto", "bypassPermissions", "ask"] {
+        refused_mode(&native, mode).await;
+    }
+    assert!(native_transport.inputs.lock().unwrap().is_empty());
+    assert!(fake.inputs.lock().unwrap().is_empty());
+    for ctx in [&native, &devin] {
+        let response = permission_control(ctx, "plan").await;
+        assert_eq!(response["accepted"], true, "{response}");
+        assert_eq!(response["permission_effect"], "requested");
+    }
+    assert_eq!(native_transport.inputs.lock().unwrap().len(), 1);
+    assert_eq!(fake.inputs.lock().unwrap().len(), 1);
+}
+
 /// A Codex sub-agent's own turn must neither end the session's turn nor become
 /// the turn a steer or an interrupt is aimed at; its work nests under a Task.
 #[tokio::test]

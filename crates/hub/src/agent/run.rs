@@ -2275,29 +2275,91 @@ pub async fn control(
     sid: SessionId,
     request: serde_json::Value,
 ) -> Result<(), String> {
-    let live = {
+    control_with_effect(st, sid, request).await.map(|_| ())
+}
+
+pub(crate) fn valid_control_mode(mode: &str) -> bool {
+    mode == "ask"
+        || blazar_runtime::permission::NEUTRAL.contains(&mode)
+        || blazar_runtime::codex_app::SANDBOXES.contains(&mode)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ControlEffect {
+    Requested,
+    NextTurn,
+}
+
+pub(crate) async fn control_with_effect(
+    st: &Shared,
+    sid: SessionId,
+    request: serde_json::Value,
+) -> Result<ControlEffect, String> {
+    let (live, ws) = {
         let r = st.running.read().await;
         let run = r.get(&sid).ok_or("Session is not running")?;
-        run.live.clone().ok_or("This session is not persistent")?
+        (
+            run.live.clone().ok_or("This session is not persistent")?,
+            run.workspace_id,
+        )
     };
-    if !live.interactive {
+    if !live.interactive || !live.run.accepts_input() {
         return Err("This agent doesn't support switching mid-turn".into());
     }
     let mut s = live.state.lock().await;
     if s.eof_sent {
         return Err("This turn has already finished".into());
     }
-    if s.app.enabled && request["subtype"] == "set_permission_mode" {
-        // Codex has no mid-turn switch; every turn/start carries the mode,
-        // so it holds from the next turn of this thread.
-        let mode = request["mode"]
-            .as_str()
-            .filter(|m| blazar_runtime::permission::codex_sandbox(m).is_some())
-            .ok_or("Codex doesn't know this permission mode")?;
+    if request["subtype"] == "set_permission_mode" {
+        if s.interrupt_requested {
+            return Err("This turn is being interrupted".into());
+        }
+        let mode = request["mode"].as_str().ok_or("Missing permission mode")?;
+        if !valid_control_mode(mode) {
+            return Err("Unknown permission mode".into());
+        }
+        if !s.app.enabled && blazar_runtime::codex_app::SANDBOXES.contains(&mode) {
+            return Err("This permission mode is only available in a Codex session".into());
+        }
+        let (runtime, native) = sqlx::query_as::<_, (String, bool)>(
+            "SELECT runtime_kind, claude_execution_node IS NOT NULL OR claude_credential_tag IS NOT NULL
+             FROM sessions_at_current_location WHERE id=? AND workspace_id=? AND status='running'",
+        )
+        .bind(sid.to_string())
+        .bind(ws.to_string())
+        .fetch_optional(st.db.pool())
+        .await
+        .map_err(|_| "Unable to verify the session's runtime")?
+        .ok_or("This session is no longer running in the original workspace")?;
+        if s.app.enabled != (runtime == "codex") || (s.app.enabled && s.app.acp) {
+            return Err("The live runtime does not match this session".into());
+        }
+        if native && (s.app.enabled || !matches!(mode, "default" | "plan" | "acceptEdits")) {
+            return Err("Native AMA sessions only support default, plan and acceptEdits".into());
+        }
         check_input_account(st, sid).await?;
-        revoke_workspace_tests(st, sid).await?;
-        s.app.mode = Some(mode.to_owned());
-        return Ok(());
+        if !st.running.read().await.get(&sid).is_some_and(|r| {
+            !r.task.is_finished()
+                && r.workspace_id == ws
+                && r.live.as_ref().is_some_and(|l| Arc::ptr_eq(l, &live))
+        }) {
+            return Err("The live session has ended or changed".into());
+        }
+        if s.app.enabled {
+            // A steer never changes the current turn. Only another turn/start
+            // on this process can consume the staged mode. After completion,
+            // the next prompt normally launches a new process with its own mode.
+            if s.idle || s.finished_at.is_some() || s.app.turn.is_none() || s.app.thread.is_none() {
+                return Err("No active Codex turn. Send the mode with the next prompt".into());
+            }
+            if blazar_runtime::permission::codex_sandbox(mode).is_none() {
+                return Err("Codex doesn't know this permission mode".into());
+            }
+            revoke_workspace_tests(st, sid).await?;
+            s.app.mode = Some(mode.to_owned());
+            return Ok(ControlEffect::NextTurn);
+        }
     }
     let id = format!("c-{}", uuid::Uuid::now_v7());
     if s.app.acp {
@@ -2323,7 +2385,7 @@ pub async fn control(
             .run
             .append(&id, &line)
             .await
-            .map(|_| ())
+            .map(|_| ControlEffect::Requested)
             .map_err(|e| format!("Write failed: {e}"));
     }
     if s.app.enabled {
@@ -2332,7 +2394,7 @@ pub async fn control(
         );
     }
     let changes_access = match request["subtype"].as_str() {
-        Some("set_permission_mode" | "mcp_reconnect") => true,
+        Some("mcp_reconnect") => true,
         Some("mcp_toggle") => request["enabled"] != serde_json::Value::Bool(false),
         _ => false,
     };
@@ -2346,7 +2408,7 @@ pub async fn control(
     live.run
         .append(&id, &control_json(&id, request))
         .await
-        .map(|_| ())
+        .map(|_| ControlEffect::Requested)
         .map_err(|e| format!("Write failed: {e}"))
 }
 

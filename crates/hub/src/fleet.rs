@@ -1286,6 +1286,9 @@ async fn inherit(
     match (name, body.as_mut()) {
         ("send_prompt", Some(b)) if b.get("permission_mode").is_none_or(Value::is_null) => {
             if let Some(mode) = o.mode {
+                if mode == "bypassPermissions" {
+                    b["inherited_full_access"] = json!(true);
+                }
                 b["permission_mode"] = json!(mode);
             }
         }

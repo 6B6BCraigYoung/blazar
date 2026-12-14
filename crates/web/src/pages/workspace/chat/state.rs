@@ -30,6 +30,7 @@ use approval_delivery::ApprovalDeliveries;
 mod actions;
 mod catalog;
 mod conversations;
+mod permissions;
 mod sending;
 mod types;
 
@@ -84,7 +85,8 @@ pub struct Chat {
     pub shell_busy: RwSignal<bool>,
     pub fresh: RwSignal<bool>,
     pub agent: RwSignal<String>,
-    pub perm: RwSignal<String>,
+    mode_picks: RwSignal<HashMap<send_context::ModeScope, String>>,
+    mode_request: StoredValue<u64>,
     pub ctx_on: RwSignal<Option<String>>,
     pub prefs: RwSignal<Prefs>,
     pub model_rev: RwSignal<u32>,
@@ -97,6 +99,7 @@ pub struct Chat {
     pub busy: RwSignal<u32>,
 
     pub agents: RwSignal<Vec<AgentInfo>>,
+    mode_defaults: RwSignal<Vec<PermissionDefault>>,
     pub installed: RwSignal<Option<Vec<String>>>,
     pub routing: RwSignal<Option<bool>>,
     /// 本机一个智能体都没装：输入框换成一行说明和「Install」。
@@ -195,7 +198,8 @@ impl Chat {
             agent: RwSignal::new(
                 storage::load_raw(&format!("blazar.agent.{ws}")).unwrap_or_default(),
             ),
-            perm: RwSignal::new(String::new()),
+            mode_picks: RwSignal::new(HashMap::new()),
+            mode_request: StoredValue::new(0),
             ctx_on: RwSignal::new(None),
             prefs: RwSignal::new(storage::load("blazar.prefs.claude").unwrap_or_default()),
             model_rev: RwSignal::new(0),
@@ -206,6 +210,7 @@ impl Chat {
             acc_rev: RwSignal::new(0),
             busy: RwSignal::new(0),
             agents: RwSignal::new(Vec::new()),
+            mode_defaults: RwSignal::new(Vec::new()),
             installed: RwSignal::new(None),
             routing: RwSignal::new(None),
             no_local_agent: RwSignal::new(false),

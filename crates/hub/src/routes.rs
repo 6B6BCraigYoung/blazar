@@ -78,6 +78,10 @@ pub fn build_router(st: Arc<AppState>) -> Router {
             "/api/agent-configs",
             get(api::list_agent_configs).post(api::upsert_agent_config),
         )
+        .route(
+            "/api/agent-configs/permissions",
+            get(api::permission_defaults),
+        )
         .route("/api/agent-configs/{id}", delete(api::delete_agent_config))
         .route("/api/hooks", get(api::list_hooks).post(api::create_hook))
         .route("/api/hooks/{id}", delete(api::delete_hook))

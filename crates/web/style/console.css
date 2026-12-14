@@ -68,6 +68,13 @@
 :is(.console-rail[data-mode="summary"], .needs-sheet) .inbox-raw, .pop.card .inbox-raw { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--fg-3); }
 :is(.console-rail[data-mode="summary"], .needs-sheet) .inbox-cmd, .pop.card .inbox-cmd { flex: 1 1 100%; max-height: 72px; padding: var(--space-sm) var(--space-md); border-radius: var(--r-sm); background: var(--inline-code-bg); white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; text-overflow: clip; font-size: var(--font-size-label); line-height: var(--line-height-code); color: var(--fg); }
 :is(.console-rail[data-mode="summary"], .needs-sheet) .inbox-act, .pop.card .inbox-act { margin-top: var(--space-xs); }
+.inbox-row .inbox-act.approval-actions { container: approval / inline-size; column-gap: var(--space-xs); }
+.approval-actions > .inbox-lead { text-wrap: balance; }
+.inbox-row .inbox-act.approval-actions > .btn.small:not(.primary) { padding-inline: var(--space-xs); justify-content: center; }
+@container approval (max-width: 299px) {
+    .approval-actions > .btn.small { flex: 1 0 auto; }
+    .approval-actions > .btn.small kbd { display: none; }
+}
 .console-rail .inbox-act > .btn.opt, .pop.card .inbox-act > .btn.opt { width: 100%; }
 
 /* The rail is a list: one quiet line per item, and only the open one is the full card. */
@@ -146,3 +153,113 @@
 .side .nav.needs-nav:hover { background: var(--bg-hover); color: var(--fg); }
 .side .nav.needs-nav[aria-expanded="true"] { background: color-mix(in srgb, var(--fg) 10%, transparent); color: var(--fg); }
 .side .nav.needs-nav:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset-inset); }
+
+/* Decisions are read in the sidebar, the needs sheet and the conversation.
+   The outer scroller owns long content. No line clamp inside an open card. */
+.needs-sheet:has(.inbox-row[data-decision="true"]) { width: 460px; }
+.inbox-row[data-decision="true"][data-open="true"] {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: "meta" "col";
+  align-items: stretch; gap: var(--space-md); min-width: 0;
+}
+.inbox-row[data-decision="true"][data-open="true"] .inbox-dot { display: none; }
+.inbox-row[data-decision="true"] .inbox-col { grid-area: col; min-width: 0; }
+.inbox-row[data-decision="true"] .inbox-meta {
+  grid-area: meta; min-width: 0; padding: 0; flex-wrap: wrap; white-space: normal;
+  overflow-wrap: anywhere; font-size: var(--font-size-caption-readable); color: var(--fg-3);
+}
+.inbox-row[data-decision="true"] .meta-kind { display: none; }
+.inbox-row[data-decision="true"][data-open="true"] .inbox-main strong {
+  display: block; overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-line-clamp: unset;
+  color: var(--fg); font-size: var(--font-size-card-title); font-weight: var(--font-weight-semibold); line-height: var(--line-height-compact);
+}
+.inbox-row[data-decision="true"] .inbox-main:focus-visible { outline: var(--focus-ring); border-radius: var(--r-sm); }
+.decision-kind, .decision-tag {
+  display: inline-flex; align-items: center; flex-shrink: 0; border-radius: var(--r-sm); padding: 2px 6px;
+  font-size: var(--font-size-caption); line-height: 1.45; font-weight: var(--font-weight-semibold); white-space: nowrap;
+}
+.decision-kind { color: color-mix(in srgb, var(--status-attention) 64%, var(--fg)); background: color-mix(in srgb, var(--status-attention) 12%, transparent); }
+.decision-tag { color: color-mix(in srgb, var(--accent) 54%, var(--fg)); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.decision-panel {
+  display: flex; flex-direction: column; gap: var(--space-md); min-width: 0;
+  color: var(--fg); font: var(--font-size-label-readable)/var(--line-height-compact) var(--font-sans);
+  overflow-wrap: anywhere; text-align: start;
+}
+.decision-points, .decision-options { margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); list-style: none; }
+.decision-points { gap: var(--space-xs); color: var(--fg-2); }
+.decision-points li { position: relative; padding-inline-start: 14px; white-space: pre-wrap; }
+.decision-points li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 4px; height: 4px; border-radius: 50%; background: var(--fg-3); }
+.decision-more { margin-block-start: var(--space-xs); }
+.decision-more > summary { cursor: pointer; color: var(--fg-2); font-size: var(--font-size-label); }
+.decision-caption {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-xs);
+  padding-block-start: var(--space-md); margin-block-start: var(--space-xs); border-top: 1px solid var(--border);
+  color: var(--fg-3); font-size: var(--font-size-label);
+}
+.decision-caption > :first-child { color: var(--fg-2); font-weight: var(--font-weight-semibold); }
+.decision-options { gap: 6px; }
+.decision-choice {
+  display: flex; align-items: flex-start; gap: var(--space-sm); width: 100%; min-width: 0; height: auto;
+  padding: var(--space-md) 10px; border-radius: var(--r-md); border: 1px solid var(--border);
+  background: var(--bg-nested); text-align: start; cursor: pointer; color: inherit; font: inherit;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.decision-choice[data-recommended="true"] { background: color-mix(in srgb, var(--accent) 8%, transparent); border-color: color-mix(in srgb, var(--accent) 36%, transparent); }
+.decision-index {
+  flex: 0 0 19px; height: 19px; display: inline-grid; place-items: center; border-radius: 5px;
+  color: var(--fg-2); background: var(--bg-hover); font-size: var(--font-size-caption-readable); font-variant-numeric: tabular-nums;
+}
+.decision-copy { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.decision-answer { font-weight: var(--font-weight-semibold); }
+.decision-answer .decision-tag { margin-inline-start: var(--space-md); vertical-align: 1px; padding-block: 1px; }
+.decision-note { font-size: var(--font-size-caption-readable); color: var(--fg-2); }
+.decision-reply { display: flex; align-items: stretch; gap: var(--space-sm); }
+.decision-reply .inbox-reply { flex: 1 1 0; height: 34px; min-width: 0; width: 0; }
+.decision-reply button, .decision-resolve {
+  color: var(--fg-2); border-radius: var(--r-md); background: transparent; font: inherit; cursor: pointer;
+}
+.decision-reply button { border: 1px solid var(--border); padding: 0 var(--space-control); }
+.decision-reply button:not(:disabled) { background: var(--primary); color: var(--on-accent); }
+.decision-resolve { align-self: flex-end; padding: 2px 0; border: 0; font-size: var(--font-size-label); color: var(--fg-3); }
+.decision-resolve:hover { color: var(--fg); text-decoration: underline; }
+.decision-choice:hover:not(:disabled) { border-color: var(--accent); background: var(--option-selected-bg); }
+.decision-panel button:disabled { opacity: var(--disabled-opacity); cursor: default; }
+.decision-panel :is(button, input, summary):focus-visible, .thread-decisions > summary:focus-visible { outline: var(--focus-ring); outline-offset: 0; }
+.pop.card:has(.decision-panel) { max-height: calc(100vh - 100px); overflow-y: auto; overscroll-behavior: contain; }
+
+/* The compact question stays discoverable without covering the input or transcript. */
+.thread-asks {
+  flex: 0 1 auto; min-height: 0; max-height: min(65vh, 580px); overflow-y: auto; overscroll-behavior: contain;
+  padding: var(--space-xs) max(var(--space-xl), calc((100% - var(--chat-measure)) / 2));
+}
+.thread-decisions { border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--bg-panel); }
+.thread-decisions + .thread-decisions { margin-block-start: var(--space-sm); }
+.thread-decisions > summary {
+  display: flex; align-items: center; gap: var(--space-sm); cursor: pointer; list-style: none;
+  padding: 10px var(--space-control); border-radius: var(--r-lg); color: var(--fg);
+  font-size: var(--font-size-label-readable); line-height: var(--line-height-compact);
+}
+.thread-decisions > summary::before { content: none; }
+.thread-decisions > summary::-webkit-details-marker { display: none; }
+.thread-asks + .composer::before { display: none; }
+.thread-decisions > summary:hover { background: var(--bg-hover); }
+.thread-question { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: var(--font-weight-semibold); }
+.thread-expand, .thread-close { flex-shrink: 0; color: var(--fg-2); font-size: var(--font-size-label); }
+.thread-decisions[open] .thread-expand, .thread-decisions:not([open]) .thread-close { display: none; }
+.thread-decisions > summary::after {
+  content: ""; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  color: var(--fg-3); transform: translateY(-2px) rotate(45deg); margin-inline-end: 3px;
+}
+.thread-decisions[open] > summary::after { transform: translateY(2px) rotate(225deg); }
+.thread-decisions .decision-panel { padding: 0 var(--space-control) var(--space-sm); }
+.thread-asks { container: thread-asks / inline-size; }
+@container thread-asks (min-width: 380px) {
+  .thread-decisions .decision-panel { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .thread-decisions :is(.decision-context, .decision-caption, .decision-options) { grid-column: 1 / -1; }
+  .thread-decisions .decision-resolve { align-self: center; padding-inline: var(--space-md); }
+}
+/* Only if both lists hold the same single decision. Never hide a reply draft,
+   another request, or the standalone needs sheet. Closing restores the rail. */
+.console-body:has(.thread-decisions:only-child[open]) .rail-needs
+  .inbox-row[data-decision="true"]:only-child:not(:has(.inbox-reply:not(:placeholder-shown))) .decision-panel {
+  display: none;
+}

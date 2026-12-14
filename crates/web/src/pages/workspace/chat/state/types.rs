@@ -6,6 +6,13 @@ pub const CONTINUE_TEXT: &str = crate::failure::SWITCHED;
 pub const ACC_RUNTIMES: [&str; 2] = ["claude", "codex"];
 pub const AUTO_AGENT: &str = "r:auto";
 
+#[derive(Clone, Deserialize)]
+pub(super) struct PermissionDefault {
+    pub agent_id: String,
+    pub node: Option<String>,
+    pub permission_mode: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Thread {
     pub id: String,

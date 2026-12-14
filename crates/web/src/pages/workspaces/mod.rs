@@ -9,7 +9,6 @@ use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
 use serde_json::Value;
 use wasm_bindgen::JsCast;
-use wasm_bindgen::prelude::Closure;
 
 use crate::action_gate::ActionGate;
 use crate::api;
@@ -23,7 +22,7 @@ use crate::components::status::{InlineError, LoadingState};
 use crate::components::undo;
 use crate::failure::{self, Failure};
 use crate::fmt;
-use crate::home_rows::{self, Group, Move, Row, StepText};
+use crate::home_rows::{self, Filter, Move, Row, StepText};
 
 use super::work_shared::{
     allow_always, approval_key_hint, approval_line, approval_summary, decide_approval,
@@ -76,7 +75,7 @@ pub fn ProjectPage() -> impl IntoView {
 
 #[derive(Clone, Copy)]
 struct Ctx {
-    sel: RwSignal<Option<usize>>,
+    sel: RwSignal<Option<String>>,
     menu: RwSignal<Option<MenuAt>>,
     gate: RwSignal<ActionGate>,
     appr_rev: RwSignal<u32>,
@@ -125,24 +124,24 @@ const HOME_BY: &str = "blazar.home.by";
 
 fn band_stats(b: home_rows::Band) -> ViewFn {
     ViewFn::from(move || {
-        let mut parts = Vec::new();
-        if b.running > 0 {
-            parts.push(format!("{} 个在跑", b.running));
-        }
-        if b.needs > 0 {
-            parts.push(format!("{} 个等你", b.needs));
-        }
+        let needs = (b.needs > 0).then(|| {
+            view! { <span class="home-band-needs">{format!("待处理 {}", b.needs)}</span> }
+        });
+        let running = (b.running > 0).then(|| {
+            view! { <span class="band-stats">{format!("运行中 {}", b.running)}</span> }
+        });
         let bar = b.progress.map(|(done, total)| {
             let pct = (done.min(total) * 100).checked_div(total).unwrap_or(0);
             view! {
-                <span class="band-progress" title=format!("{done}/{total}")>
+                <span class="band-progress" aria-hidden="true">
                     <i style=format!("width:{pct}%")></i>
                 </span>
-                <span class="band-pct">{format!("{pct}%")}</span>
+                <span class="band-pct">{format!("进度 {done}/{total} · {pct}%")}</span>
             }
         });
         view! {
-            <span class="band-stats">{parts.join(" · ")}</span>
+            {needs}
+            {running}
             {bar}
         }
     })
@@ -158,10 +157,25 @@ fn Home() -> impl IntoView {
         appr_rev: RwSignal::new(0),
     };
     let list_el = NodeRef::<html::Div>::new();
-    let cols = RwSignal::new(4usize);
     let all_recent = RwSignal::new(false);
     let by_project = RwSignal::new(crate::storage::load_raw(HOME_BY).as_deref() == Some("project"));
-    let arranged = Memo::new(move |_| {
+    let filter = RwSignal::new(Filter::All);
+    let query = RwSignal::new(String::new());
+    let search = NodeRef::<html::Input>::new();
+    let landing = RwSignal::new(None::<String>);
+    let clear_selection = move || {
+        ctx.sel.set(None);
+        landing.set(None);
+        ctx.menu.set(None);
+        all_recent.set(false);
+    };
+    let reset = move || {
+        clear_selection();
+        filter.set(Filter::All);
+        query.set(String::new());
+    };
+    // Keep tree traversal and approvals independent of each search keystroke.
+    let source = Memo::new(move |_| {
         let all = app.workspaces();
         let top = app
             .top_workspaces()
@@ -169,59 +183,41 @@ fn Home() -> impl IntoView {
             .filter(|w| undo::shows(&w.id))
             .collect();
         let rows = home_rows::group_rows(top, &all, |w| app.shown_activity(w));
+        (rows, all)
+    });
+    let matches =
+        Memo::new(move |_| source.with(|(r, _)| query.with(|q| home_rows::matching_rows(r, q))));
+    let arranged = Memo::new(move |_| {
+        let selected = filter.get();
+        let rows = matches.with(|r| {
+            r.iter()
+                .filter(|row| selected.matches(row))
+                .cloned()
+                .collect()
+        });
         if by_project.get() {
-            home_rows::by_project(rows, &all, |w| app.shown_activity(w))
+            source.with(|(_, all)| home_rows::by_project(rows, all, |w| app.shown_activity(w)))
         } else {
-            (rows, Vec::new())
+            home_rows::by_status(
+                rows,
+                all_recent.get() || query.with(|q| !q.trim().is_empty()),
+            )
         }
     });
     let rows = Memo::new(move |_| arranged.with(|a| a.0.clone()));
     let bands = Memo::new(move |_| arranged.with(|a| a.1.clone()));
-    let shown = Memo::new(move |_| {
-        if by_project.get() {
-            return bands.with(|b| b.iter().map(|b| b.count).collect::<Vec<_>>());
-        }
-        let mut counts = [0usize; 2];
-        rows.with(|r| {
-            for row in r {
-                let g = Group::ALL.iter().position(|g| *g == row.group).unwrap_or(1);
-                counts[g] += 1;
-            }
-        });
-        home_rows::shown_counts(counts, cols.get(), all_recent.get()).to_vec()
-    });
-    let measure = move || {
-        if let Some(list) = list_el.try_get_untracked().flatten()
-            && let Some(n) = grid_cols(&list)
-            && cols.try_get_untracked() != Some(n)
-        {
-            let _ = cols.try_set(n);
-        }
-    };
-    Effect::new(move |_| {
-        rows.track();
-        request_animation_frame(measure);
-    });
-    let on_resize = Closure::<dyn Fn()>::new(move || request_animation_frame(measure));
-    let observer = web_sys::ResizeObserver::new(on_resize.as_ref().unchecked_ref()).ok();
-    let held = StoredValue::new_local(observer.map(|ro| (ro, on_resize)));
-    Effect::new(move |_| {
-        if let Some(list) = list_el.get() {
-            held.with_value(|h| {
-                if let Some((ro, _)) = h {
-                    ro.observe(&list);
-                }
-            });
-        }
-    });
-    on_cleanup(move || {
-        if let Some(Some((ro, _))) = held.try_update_value(Option::take) {
-            ro.disconnect();
-        }
+    let shown = Memo::new(move |_| bands.with(|b| b.iter().map(|b| b.count).collect::<Vec<_>>()));
+    let approval_ids = Memo::new(move |_| {
+        source.with(|(r, _)| {
+            r.iter()
+                .filter(|row| row.state == "awaiting_approval")
+                .map(|r| r.subject().id.clone())
+                .collect::<Vec<_>>()
+        })
     });
     let approvals = LocalResource::new(move || {
         ctx.appr_rev.track();
-        let need = rows.with(|r| r.iter().any(|row| row.state == "awaiting_approval"));
+        let need = approval_ids.with(|ids| !ids.is_empty());
         async move {
             if !need {
                 return Vec::<Value>::new();
@@ -243,7 +239,7 @@ fn Home() -> impl IntoView {
         let id = ctx
             .sel
             .get()
-            .and_then(|i| rows.with(|r| r.get(i).map(|row| row.ws.id.clone())));
+            .filter(|id| rows.with(|r| r.iter().any(|row| row.ws.id == *id)));
         app.selected_ws.set(id);
     });
     on_cleanup(move || app.selected_ws.set(None));
@@ -264,8 +260,7 @@ fn Home() -> impl IntoView {
             let _ = a.focus();
         }
     };
-    // The workspace to select once the list reloads after a decision.
-    let landing = RwSignal::new(None::<String>);
+    // Keep selection by ID when live status changes reorder the list.
     Effect::new(move |_| {
         let Some(id) = landing.get() else {
             return;
@@ -273,7 +268,7 @@ fn Home() -> impl IntoView {
         let Some(i) = rows.with(|r| r.iter().position(|row| row.ws.id == id)) else {
             return;
         };
-        ctx.sel.set(Some(i));
+        ctx.sel.set(Some(id));
         let idle = document().active_element().is_none_or(|a| {
             a.tag_name() == "BODY" || a.closest(".home-card").ok().flatten().is_some()
         });
@@ -291,17 +286,20 @@ fn Home() -> impl IntoView {
         }
         let meta = e.meta_key() || e.ctrl_key();
         let key = e.key();
-        let current = ctx.sel.try_get_untracked().flatten();
+        let current = ctx.sel.try_get_untracked().flatten().and_then(|id| {
+            rows.try_with_untracked(|r| r.iter().position(|row| row.ws.id == id))
+                .flatten()
+        });
         let selected =
             move || current.and_then(|i| rows.try_with_untracked(|r| r.get(i).cloned()).flatten());
         if let Some(dir) = Move::from_key(&key)
             && !meta
         {
-            let per_row = cols.try_get_untracked().unwrap_or(1);
-            if let Some(next) = home_rows::grid_move(&groups, per_row, current, dir) {
+            if let Some(next) = home_rows::grid_move(&groups, 1, current, dir) {
                 e.prevent_default();
                 landing.set(None);
-                ctx.sel.set(Some(next));
+                ctx.sel
+                    .set(rows.with_untracked(|r| r.get(next).map(|row| row.ws.id.clone())));
                 focus_card(next);
             }
             return;
@@ -367,66 +365,40 @@ fn Home() -> impl IntoView {
         if r.is_empty() {
             return view! {
                 <Blank
-                    icon=icon::FOLDER
-                    title=empty::never("工作区")
-                    detail="新建一个工作区，智能体就能开始干活。"
+                    icon=icon::SEARCH
+                    title=empty::unmatched("工作区")
+                    action=empty::Action::clear(reset)
+                    inset=true
                 />
             }
             .into_any();
         }
-        let shown = shown.get();
         let pulsed = std::cell::Cell::new(false);
-        let pulsed = &pulsed;
-        if by_project.get() {
-            let mut start = 0;
-            return bands
-                .get()
-                .into_iter()
-                .map(|b| {
-                    let cards = r
-                        .iter()
-                        .enumerate()
-                        .skip(start)
-                        .take(b.count)
-                        .map(|(i, row)| {
-                            let pending = pending_of(row);
-                            card_view(ctx, i, row.clone(), pending, pulsed)
-                        })
-                        .collect_view();
-                    start += b.count;
-                    let key = format!("project-{}", b.key);
-                    let stats = band_stats(b.clone());
-                    view! {
-                        <ListGroup title=b.title count=b.count key class="home-group" actions=stats>
-                            {cards}
-                        </ListGroup>
-                    }
-                })
-                .collect_view()
-                .into_any();
-        }
-        Group::ALL
-            .iter()
-            .enumerate()
-            .filter_map(|(gi, g)| {
-                let members: Vec<(usize, Row)> = r
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, row)| row.group == *g)
-                    .map(|(i, row)| (i, row.clone()))
-                    .collect();
-                (!members.is_empty()).then(|| {
-                    let count = members.len();
-                    // 「运行中」 counts running workspaces, children included: one
-                    // card can stand for a parent with several running below it.
-                    let heading = if *g == Group::Running {
-                        let rows: Vec<Row> = members.iter().map(|(_, r)| r.clone()).collect();
-                        home_rows::running_count(&rows, &|w| app.shown_activity(w)).max(count)
-                    } else {
-                        count
-                    };
-                    let folded = shown[gi] < count;
-                    let more = ViewFn::from(move || {
+        let mut listed = r.into_iter().enumerate();
+        let project = by_project.get();
+        bands
+            .get()
+            .into_iter()
+            .map(|b| {
+                let cards = listed
+                    .by_ref()
+                    .take(b.count)
+                    .map(|(i, row)| {
+                        let pending = pending_of(&row);
+                        card_view(ctx, i, row, pending, &pulsed, project)
+                    })
+                    .collect_view();
+                let count = b.total;
+                let key = if project {
+                    format!("project-{}", b.key)
+                } else {
+                    b.key.clone()
+                };
+                let actions = if project {
+                    band_stats(b.clone())
+                } else {
+                    let folded = b.count < count;
+                    ViewFn::from(move || {
                         folded.then(|| {
                             view! {
                                 <button
@@ -434,31 +406,17 @@ fn Home() -> impl IntoView {
                                     class="linkbtn home-more"
                                     on:click=move |_| all_recent.set(true)
                                 >
-                                    {format!("显示全部（{count}）")}
+                                    {format!("显示全部 {count} 个")}
                                 </button>
                             }
                         })
-                    });
-                    let cards = members
-                        .into_iter()
-                        .take(shown[gi])
-                        .map(|(i, row)| {
-                            let pending = pending_of(&row);
-                            card_view(ctx, i, row, pending, pulsed)
-                        })
-                        .collect_view();
-                    view! {
-                        <ListGroup
-                            title=g.title()
-                            count=heading
-                            key=g.key()
-                            class="home-group"
-                            actions=more
-                        >
-                            {cards}
-                        </ListGroup>
-                    }
-                })
+                    })
+                };
+                view! {
+                    <ListGroup title=b.title count=count key class="home-group" actions=actions>
+                        {cards}
+                    </ListGroup>
+                }
             })
             .collect_view()
             .into_any()
@@ -482,7 +440,7 @@ fn Home() -> impl IntoView {
                                                 HOME_BY,
                                                 if p { "project" } else { "status" },
                                             );
-                                            ctx.sel.set(None);
+                                            clear_selection();
                                             by_project.set(p);
                                         }
                                     >
@@ -512,6 +470,70 @@ fn Home() -> impl IntoView {
                         }
                     })
             }}
+            <Show when=move || mode.get() == "list">
+                <div class="home-tools">
+                    <div class="home-filters" role="group" aria-label="筛选工作区">
+                        {Filter::OPTIONS
+                            .into_iter()
+                            .map(|(f, label)| {
+                                let count = move || {
+                                    matches.with(|r| r.iter().filter(|row| f.matches(row)).count())
+                                };
+                                view! {
+                                    <button
+                                        type="button"
+                                        aria-pressed=move || (filter.get() == f).to_string()
+                                        on:click=move |_| {
+                                            clear_selection();
+                                            filter.set(f);
+                                        }
+                                    >
+                                        {label}
+                                        <span>{count}</span>
+                                    </button>
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+                    <div class="home-search">
+                        <input
+                            class="page-filter"
+                            type="text"
+                            node_ref=search
+                            aria-label="搜索工作区、项目或机器"
+                            placeholder="搜索工作区、项目或机器"
+                            prop:value=move || query.get()
+                            on:input=move |ev| {
+                                clear_selection();
+                                query.set(event_target_value(&ev));
+                            }
+                            on:keydown=move |ev: ev::KeyboardEvent| {
+                                if ev.key() == "Escape" && !ev.is_composing() {
+                                    ev.prevent_default();
+                                    ev.stop_propagation();
+                                    clear_selection();
+                                    query.set(String::new());
+                                }
+                            }
+                        />
+                        <Show when=move || query.with(|q| !q.is_empty())>
+                            <button
+                                type="button"
+                                aria-label="清空搜索"
+                                on:click=move |_| {
+                                    clear_selection();
+                                    query.set(String::new());
+                                    if let Some(input) = search.get_untracked() {
+                                        let _ = input.focus();
+                                    }
+                                }
+                            >
+                                "×"
+                            </button>
+                        </Show>
+                    </div>
+                </div>
+            </Show>
             <div class="home-list" node_ref=list_el>
                 {move || match mode.get() {
                     "loading" => {
@@ -532,7 +554,11 @@ fn Home() -> impl IntoView {
                 ctx.menu
                     .get()
                     .and_then(|at| {
-                        rows.with(|r| r.get(at.index).cloned())
+                        rows.with(|r| {
+                                r.get(at.index)
+                                    .filter(|row| ctx.sel.get().as_ref() == Some(&row.ws.id))
+                                    .cloned()
+                            })
                             .map(|row| {
                                 let pending = pending_of(&row);
                                 view! {
@@ -573,32 +599,6 @@ fn NeedsLine() -> impl IntoView {
     }
 }
 
-fn grid_cols(list: &web_sys::HtmlElement) -> Option<usize> {
-    let grid = list
-        .query_selector(".home-group > .lgroup-body")
-        .ok()
-        .flatten()?;
-    let style = window().get_computed_style(&grid).ok().flatten()?;
-    let tracks = style.get_property_value("grid-template-columns").ok()?;
-    let n = tracks.split_whitespace().filter(|t| *t != "none").count();
-    (n > 0).then_some(n)
-}
-
-fn idle_text(row: &Row) -> StepText {
-    let subject = row.subject();
-    let machine = (subject.node != "local").then(|| fmt::machine(&subject.node));
-    let meta = [row.ws.project.clone(), machine]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if meta.is_empty() {
-        StepText::plain(crate::vocab::state(&row.state).0)
-    } else {
-        StepText::plain(meta)
-    }
-}
-
 fn key_hint(ask: bool) -> AnyView {
     if ask {
         view! {
@@ -629,6 +629,7 @@ fn card_view(
     row: Row,
     pending: Option<Value>,
     pulsed: &std::cell::Cell<bool>,
+    by_project: bool,
 ) -> impl IntoView + use<> {
     let app = use_app();
     let subject = row.subject().clone();
@@ -636,7 +637,7 @@ fn card_view(
     let href = format!("/w/{}", subject.id);
     let title = fmt::ws_title(&row.ws.name, &row.ws.node);
     let child_title = row.child.as_ref().map(|c| fmt::ws_title(&c.name, &c.node));
-    let kids = kid_links(app, &row.active);
+    let kids = kid_links(app, &row.active, &subject.id);
     let tone = match Failure::of_workspace(&subject).filter(|_| row.state == "errored") {
         Some(f) => f.tone(),
         None => crate::vocab::state(&row.state).1,
@@ -648,10 +649,7 @@ fn card_view(
             let (label, code) = approval_summary(&a["request"], &subject.path);
             (StepText { label, code }, Some(true))
         }
-        Some(a) => (
-            StepText::plain(format!("等你批准：{}", approval_line(&a["request"]))),
-            Some(false),
-        ),
+        Some(a) => (StepText::plain(approval_line(&a["request"])), Some(false)),
         None => (
             match Failure::of_workspace(&subject).filter(|_| row.state == "errored") {
                 Some(f) => StepText::plain(f.line_or(subject.summary.as_deref())),
@@ -661,22 +659,32 @@ fn card_view(
             None,
         ),
     };
-    let step = if step == StepText::default() {
-        idle_text(&row)
-    } else {
-        step
-    };
+    let (status, _) = home_rows::status(&row.state, subject.step.as_ref());
+    let mut summary = home_rows::summary_text(&step.label);
+    if summary == title
+        || summary == status
+        || (status.starts_with("重试中") && summary.starts_with("重试中"))
+    {
+        summary.clear();
+    }
+    let project = row
+        .ws
+        .project
+        .as_ref()
+        .filter(|p| *p != &title && !p.is_empty())
+        .cloned();
+    let machine = fmt::machine(&subject.node);
     let diff = subject.diff.filter(|d| d.files > 0);
     let when = home_rows::latest_active(&row)
         .map(fmt::ago)
         .unwrap_or_default();
-    let full = if step.code.is_empty() {
-        step.label.clone()
-    } else {
-        format!("{} {}", step.label, step.code)
+    let full = format!("{summary} {}", step.code).trim().to_owned();
+    let location = format!("{}:{}", machine, subject.path);
+    let id = StoredValue::new(row.ws.id.clone());
+    let selected = move || {
+        ctx.sel
+            .with(|s| id.with_value(|key| s.as_ref() == Some(key)))
     };
-    let location = format!("{}:{}", fmt::machine(&subject.node), subject.path);
-    let selected = move || ctx.sel.get() == Some(i);
     let failed = row.state == "errored" && ask.is_none();
     let trailing = move || match ask {
         Some(ask) if selected() => key_hint(ask),
@@ -710,33 +718,52 @@ fn card_view(
                 ctx.menu.with(|m| m.as_ref().is_some_and(|m| m.index == i)).to_string()
             }
             data-unseen=unseen.to_string()
-            on:focusin=move |_| ctx.sel.set(Some(i))
+            on:focusin=move |_| ctx.sel.set(Some(id.get_value()))
             on:contextmenu=move |e| {
                 e.prevent_default();
-                ctx.sel.set(Some(i));
+                ctx.sel.set(Some(id.get_value()));
                 ctx.menu.set(Some(MenuAt::from(&e, i)));
             }
         >
-            <span class="home-top">
+            <span class="home-state" data-tone=tone>
                 <span class="dot" data-tone=tone data-still=still aria-hidden="true"></span>
-                <span class="home-name">
-                    {title}
+                {status}
+            </span>
+            <span class="home-body">
+                <span class="home-name" title=title>
+                    {title.clone()}
                     {child_title
                         .map(|c| view! { <span class="home-child">{format!(" ↳ {c}")}</span> })}
                 </span>
-                <span class="home-time">{when}</span>
+                {(!full.is_empty())
+                    .then(|| {
+                        view! {
+                            <span class="home-step" title=full>
+                                {(!summary.is_empty())
+                                    .then(|| {
+                                        view! { <span class="home-step-label">{summary}</span> }
+                                    })}
+                                {(!step.code.is_empty())
+                                    .then(|| view! { <code>{step.code}</code> })}
+                            </span>
+                        }
+                    })}
+                {kids}
             </span>
-            <span class="home-sub">
-                <span class="home-step" title=full>
-                    {(!step.label.is_empty())
-                        .then(|| {
-                            view! { <span class="home-step-label">{step.label.clone()}</span> }
-                        })}
-                    {(!step.code.is_empty()).then(|| view! { <code>{step.code.clone()}</code> })}
-                </span>
-                {trailing}
+            <span class="home-trailing">{trailing}</span>
+            <span class="home-machine" title=machine>
+                <span>{machine.clone()}</span>
+                {project
+                    .filter(|_| !by_project)
+                    .map(|p| {
+                        view! {
+                            <span class="home-project" title=p>
+                                {p.clone()}
+                            </span>
+                        }
+                    })}
             </span>
-            {kids}
+            <span class="home-time">{when}</span>
         </a>
     }
 }
@@ -744,13 +771,18 @@ fn card_view(
 /// The workspaces running or waiting further down, each its own link. The card
 /// is itself a link to the parent, so these are buttons that navigate and keep
 /// the click from reaching the card.
-fn kid_links(app: AppData, active: &[blazar_core_types::api::WorkspaceView]) -> Option<AnyView> {
-    if active.is_empty() {
+fn kid_links(
+    app: AppData,
+    active: &[blazar_core_types::api::WorkspaceView],
+    subject: &str,
+) -> Option<AnyView> {
+    if active.iter().all(|c| c.id == subject) {
         return None;
     }
     let navigate = StoredValue::new_local(leptos_router::hooks::use_navigate());
     let chips = active
         .iter()
+        .filter(|c| c.id != subject)
         .map(|c| {
             let href = format!("/w/{}", c.id);
             let name = fmt::ws_title(&c.name, &c.node);

@@ -27,6 +27,8 @@ mod claude_link;
 mod client_log;
 #[cfg(target_arch = "wasm32")]
 mod components;
+#[cfg(any(target_arch = "wasm32", test))]
+mod decision;
 #[cfg(target_arch = "wasm32")]
 mod desktop;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

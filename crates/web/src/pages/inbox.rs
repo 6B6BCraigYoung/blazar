@@ -1,3 +1,6 @@
+mod decision_card;
+pub use decision_card::ThreadDecisions;
+
 use super::work_shared::*;
 use crate::action_gate::ActionGate;
 use crate::components::empty::{self, Action, Blank};
@@ -10,7 +13,7 @@ use crate::failure::{self, Failure};
 use crate::inbox_sort::{self, Entry, Shelf};
 use crate::pages::workspaces::retry_workspace;
 use crate::{api, app_state::use_app, fmt, storage};
-use blazar_core_types::api::{Ask, DEFAULT_ASK_OPTIONS};
+use blazar_core_types::api::Ask;
 use blazar_core_types::failure::FailureCause;
 use blazar_core_types::inbox::{Bucket, waiting_for};
 use leptos::ev;
@@ -280,109 +283,6 @@ pub fn resolve_item(id: String, done: impl Fn() + 'static) {
             Err(e) => toast_error("没能标为已处理", &e),
         }
     });
-}
-
-fn answer_ask(ctx: Ctx, it: &Item, text: String) {
-    let text = text.trim().to_owned();
-    if text.is_empty() {
-        return;
-    }
-    let key = format!("ask:{}", it.id);
-    if !ctx.gate.try_write().is_some_and(|mut g| g.begin(&key)) {
-        return;
-    }
-    let id = it.id.clone();
-    spawn_local(async move {
-        let r = api::send::<Value>(
-            "POST",
-            &format!("/api/asks/{id}/answer"),
-            &json!({ "text": text }),
-        )
-        .await;
-        let _ = ctx.gate.try_update(|g| {
-            g.complete(&key, false);
-        });
-        match r {
-            Ok(r) if r["delivered"] == json!(false) => toast(
-                r["reason"]
-                    .as_str()
-                    .unwrap_or("这个对话正在忙，稍后再回")
-                    .to_owned(),
-            ),
-            Ok(r) => {
-                toast(if r["queued"] == json!(true) {
-                    "已回复，这一轮做完后送达"
-                } else {
-                    "已回复"
-                });
-                refresh(ctx.rev);
-            }
-            Err(e) => toast_error("没能回复", &e),
-        }
-    });
-}
-
-fn ask_panel(ctx: Ctx, it: &Item) -> AnyView {
-    let options = it
-        .ask
-        .as_ref()
-        .map(|a| a.options.clone())
-        .filter(|o| !o.is_empty())
-        .unwrap_or_else(|| DEFAULT_ASK_OPTIONS.map(str::to_owned).to_vec());
-    let reply = RwSignal::new(String::new());
-    let key = format!("ask:{}", it.id);
-    let (k1, k2) = (key.clone(), key);
-    let item = it.clone();
-    let send = move |text: String| answer_ask(ctx, &item, text);
-    let pick = send.clone();
-    let done_id = it.id.clone();
-    view! {
-        <div class="inbox-act" data-ui-guard="">
-            {options
-                .into_iter()
-                .map(|label| {
-                    let pick = pick.clone();
-                    let shown = label.clone();
-                    let waiting = k1.clone();
-                    view! {
-                        <button
-                            type="button"
-                            class="btn small opt"
-                            disabled=move || ctx.gate.with(|g| g.busy(&waiting))
-                            on:click=move |_| pick(label.clone())
-                        >
-                            {shown}
-                        </button>
-                    }
-                })
-                .collect_view()}
-            <input
-                class="inbox-reply"
-                aria-label="回复"
-                placeholder="回复…"
-                disabled=move || ctx.gate.with(|g| g.busy(&k2))
-                prop:value=move || reply.get()
-                on:input=move |e| reply.set(event_target_value(&e))
-                on:keydown=move |e: ev::KeyboardEvent| {
-                    if e.key() == "Enter" && !e.is_composing() {
-                        e.prevent_default();
-                        e.stop_propagation();
-                        send(reply.get_untracked());
-                    }
-                }
-            />
-            <button
-                type="button"
-                class="btn small"
-                on:click=move |_| {
-                    resolve_item(done_id.clone(), move || refresh(ctx.rev));
-                }
-            >
-                "标为已处理"
-            </button>
-        </div>
-    }
-    .into_any()
 }
 
 /// The first card list on the page, leaving out the pop-up cards in the corner.
@@ -828,7 +728,9 @@ pub fn InboxCards(
                 l.iter()
                     .find(|it| {
                         it.needs_you()
-                            && !(it.open_request() && here.as_deref() == Some(it.thread.as_str()))
+                            && !(it.open_request()
+                                && !it.asking()
+                                && here.as_deref() == Some(it.thread.as_str()))
                     })
                     .map(|it| it.id.clone())
             });
@@ -892,7 +794,9 @@ pub fn InboxCards(
                 let Some((i, id)) = items
                     .try_with_untracked(|l| {
                         let elsewhere = |it: &Item| {
-                            !(it.open_request() && here.as_deref() == Some(it.thread.as_str()))
+                            !(it.open_request()
+                                && !it.asking()
+                                && here.as_deref() == Some(it.thread.as_str()))
                         };
                         l.iter()
                             .position(|it| it.needs_you() && elsewhere(it))
@@ -1222,9 +1126,9 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
         "已解决"
     };
     let denied = denial.then(|| denied_panel(ctx, &it));
-    let asking = it.asking().then(|| ask_panel(ctx, &it));
-    let wait = it
-        .needs_you()
+    let decision = it.asking();
+    let asking = decision.then(|| decision_card::panel(&it, Some(ctx.rev)));
+    let wait = (it.needs_you() && !decision)
         .then(|| it.waiting.clone())
         .flatten()
         .map(|w| {
@@ -1245,12 +1149,15 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
             {fmt::ago(created)}
         }
     };
-    let title = it
-        .title
-        .strip_prefix(&format!("{}：", it.label))
-        .filter(|t| !t.is_empty())
-        .unwrap_or(&it.title)
-        .to_owned();
+    let title = if decision {
+        decision_card::heading(&it)
+    } else {
+        it.title
+            .strip_prefix(&format!("{}：", it.label))
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&it.title)
+            .to_owned()
+    };
     let item_id = it.id.clone();
     let panel = pending.map(|a| {
         let aid = a["id"].as_str().unwrap_or("").to_owned();
@@ -1266,25 +1173,31 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
                 .contains(&crate::chat_model::tool_name(raw_tool).as_str());
             let lead = fleet.then(|| label.clone());
             let shown = if fleet || shell {
-                what.clone()
+                what
             } else {
                 format!("{label}  {what}")
             };
             let (a1, a2, a3, a4) = (aid.clone(), aid.clone(), aid.clone(), aid.clone());
             let (a5, req, ws) = (aid.clone(), a["request"].clone(), it.workspace.clone());
+            let hint = RuleHint::for_request(&req);
             view! {
-                <div class="inbox-act" data-ui-guard="">
+                <div class="inbox-act approval-actions" data-ui-guard="">
                     {lead.map(|l| view! { <span class="inbox-lead">{l}</span> })}
-                    <code class="inbox-cmd" title=what.clone()>
-                        {shown}
-                    </code>
+                    <code class="inbox-cmd">{shown}</code>
+                    {hint
+                        .note()
+                        .map(|note| {
+                            view! {
+                                <span class="inbox-lead">{note}" · 仅限来源工作区"</span>
+                            }
+                        })}
                     <button
                         type="button"
                         class="btn small"
                         disabled=move || ctx.gate.with(|g| g.busy(&a1))
                         on:click=move |_| decide(ctx, a2.clone(), true, None)
                     >
-                        "允许"
+                        "仅允许一次"
                         <kbd>{approval_key_hint(0)}</kbd>
                     </button>
                     <button
@@ -1302,7 +1215,7 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
                             )
                         }
                     >
-                        "授权选项…"
+                        {hint.action()}
                         <kbd>{approval_key_hint(1)}</kbd>
                     </button>
                     <button
@@ -1321,7 +1234,7 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
     });
     let open = use_context::<OpenThread>();
     let thread = it.thread.clone();
-    let open_request = it.open_request();
+    let open_request = it.open_request() && !decision;
     let here = move || {
         open_request
             && !thread.is_empty()
@@ -1380,6 +1293,7 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
             data-open=move || ctx.is_open(&id_open).to_string()
             data-here=move || here().to_string()
             data-index=i.to_string()
+            data-decision=decision.to_string()
             data-kind=it.kind.clone()
             data-unread=(!read).to_string()
             data-archived=it.archived.to_string()
@@ -1402,7 +1316,7 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
                     class="inbox-main"
                     href=href
                     tabindex="-1"
-                    title=it.raw.clone()
+                    title=(it.kind != "approval").then(|| it.raw.clone())
                     on:click=move |_| {
                         if !read {
                             ctx.mark.run(("read".into(), vec![id_read.clone()]));
@@ -1410,7 +1324,7 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
                     }
                 >
                     <strong>{title}</strong>
-                    {(!it.body.is_empty() && !body_in_panel)
+                    {(!decision && !it.body.is_empty() && !body_in_panel)
                         .then(|| view! { <span class="inbox-body">{it.body.clone()}</span> })}
                 </a>
                 {wait}
@@ -1422,6 +1336,7 @@ fn row_view(ctx: Ctx, i: usize, it: Item, pending: Option<Value>) -> impl IntoVi
                 {acts}
             </div>
             <small class="inbox-meta">
+                {decision.then(|| view! { <span class="decision-kind">"待决定"</span> })}
                 {meta(&it.label, &it.created)}
                 {(!it.resolved.is_empty())
                     .then(|| {
@@ -1494,12 +1409,15 @@ fn inbox_menu(ctx: Ctx, item: Item, pending: Option<Value>) -> Vec<Vec<RowAction
         denied,
         approval
             .map(|a| {
+                let hint = RuleHint::for_request(&a["request"]);
                 let (a1, a2, a3) = (a.clone(), a.clone(), a);
                 let (w1, w2, w3) = (ws.clone(), ws.clone(), ws);
                 vec![
-                    RowAction::new("允许", move || pick_approval(ctx, "1", &a1, w1.clone()))
-                        .hint(approval_key_hint(0)),
-                    RowAction::new("授权选项…", move || {
+                    RowAction::new("仅允许一次", move || {
+                        pick_approval(ctx, "1", &a1, w1.clone())
+                    })
+                    .hint(approval_key_hint(0)),
+                    RowAction::new(hint.action(), move || {
                         pick_approval(ctx, "2", &a2, w2.clone())
                     })
                     .hint(approval_key_hint(1)),

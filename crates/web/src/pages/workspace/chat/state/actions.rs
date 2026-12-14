@@ -90,16 +90,6 @@ impl Chat {
         });
     }
 
-    pub fn set_mode(self, v: &str) {
-        if !v.is_empty() && !untrack(|| self.mode_allowed(v)) {
-            return;
-        }
-        self.perm.set(v.to_owned());
-        if !v.is_empty() {
-            self.live(json!({ "permission_mode": v }), "permission mode");
-        }
-    }
-
     pub fn cycle_mode(self) {
         let list = untrack(move || self.modes());
         if list.is_empty() {

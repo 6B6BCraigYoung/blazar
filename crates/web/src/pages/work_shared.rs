@@ -15,7 +15,7 @@ pub fn decide_approval(
     done: impl Fn() + 'static,
 ) {
     if gate.try_write().is_some_and(|mut g| g.begin(&id)) {
-        send_decision(gate, id, allow, answers, true, false, done);
+        send_decision(gate, id, allow, answers, None, false, done);
     }
 }
 
@@ -24,7 +24,7 @@ fn send_decision(
     id: String,
     allow: bool,
     answers: Option<Value>,
-    announce: bool,
+    saved_rule: Option<(String, &'static str)>,
     remember_session: bool,
     done: impl Fn() + 'static,
 ) {
@@ -34,14 +34,24 @@ fn send_decision(
         if let Some(a) = answers {
             body["answers"] = a;
         }
-        match api::send::<Value>("POST", &format!("/api/approvals/{id}"), &body).await {
-            Ok(r) if r["delivered"].as_bool() == Some(true) => {
-                if announce {
-                    toast(if allow { "已允许" } else { "已拒绝" });
+        let result = api::send::<Value>("POST", &format!("/api/approvals/{id}"), &body).await;
+        // Saving the rule and delivering this decision are independent. Keep undo
+        // available even when the latter fails or its outcome is unknown.
+        if let Some((rule, success)) = saved_rule {
+            let message = if result.is_ok_and(|r| r["delivered"] == true) {
+                success
+            } else {
+                "本次审批未确认送达，来源工作区已保存规则"
+            };
+            offer_rule_undo(rule, message);
+        } else {
+            match result {
+                Ok(r) if r["delivered"] == true => {
+                    toast(if allow { "已允许" } else { "已拒绝" })
                 }
+                Ok(r) => toast_error("没能送达", r["reason"].as_str().unwrap_or_default()),
+                Err(e) => toast_error("没能送达", &e),
             }
-            Ok(r) => toast_error("没能送达", r["reason"].as_str().unwrap_or_default()),
-            Err(e) => toast_error("没能送达", &e),
         }
         let _ = gate.try_update(|g| {
             g.complete(&id, false);
@@ -112,6 +122,54 @@ pub async fn mcp_scope(request: &Value, zh: bool) -> McpScope {
     }
 }
 
+/// Only a plain Bash request can match the Hub's word-for-word command rule.
+/// Never repeat the user's command or paths in labels, dialogs or toasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RuleHint {
+    Exact,
+    Prefix,
+    Other,
+}
+
+impl RuleHint {
+    pub(super) fn for_request(request: &Value) -> Self {
+        if request["tool_name"] != "Bash"
+            || request["manual_only"] == true
+            || request["codex_mcp_session"] == true
+            || crate::chat_model::always_unmatchable(request)
+        {
+            return Self::Other;
+        }
+        let (_, pattern) = crate::chat_model::always_rule(request);
+        if pattern.is_empty() {
+            Self::Other
+        } else if pattern
+            .strip_prefix('=')
+            .is_some_and(|s| request["input"]["command"] == s)
+        {
+            Self::Exact
+        } else {
+            Self::Prefix
+        }
+    }
+
+    pub(super) fn action(self) -> &'static str {
+        match self {
+            Self::Exact => "记住这条命令…",
+            Self::Prefix => "记住命令前缀…",
+            Self::Other => "授权选项…",
+        }
+    }
+
+    pub(super) fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Exact => Some("仅此命令 · 脚本或参数变化仍需批准"),
+            Self::Prefix => Some("按命令前缀匹配 · 后续参数可以不同"),
+            Self::Other => None,
+        }
+    }
+}
+
 pub fn allow_always(
     gate: RwSignal<ActionGate>,
     id: String,
@@ -125,11 +183,17 @@ pub fn allow_always(
     spawn_local(async move {
         let scope = mcp_scope(&request, true).await;
         if scope == McpScope::Session {
-            send_decision(gate, id, true, None, true, true, done);
+            send_decision(gate, id, true, None, None, true, done);
             return;
         }
         if scope == McpScope::Cancel {
             gate.try_update(|g| g.complete(&id, false));
+            return;
+        }
+        // An empty workspace_id would create a global rule on the Hub.
+        if workspace.trim().is_empty() {
+            gate.try_update(|g| g.complete(&id, false));
+            toast("找不到来源工作区，无法保存授权规则");
             return;
         }
         if crate::chat_model::always_unmatchable(&request) {
@@ -143,27 +207,49 @@ pub fn allow_always(
             return;
         }
         let (tool, pattern) = crate::chat_model::always_rule(&request);
-        let what = if pattern.is_empty() {
-            tool.clone()
-        } else {
-            format!("{tool} {pattern}…")
+        let (title, body, confirm, success) = match RuleHint::for_request(&request) {
+            RuleHint::Exact => (
+                "记住这条命令？",
+                "仅在来源工作区自动批准逐字相同的 Bash 命令。脚本或参数变化仍需批准。\n\n从下次请求起生效，可在「设置 → 自动批准」中关闭或删除。".to_owned(),
+                "记住这条命令",
+                "已允许，仅在来源工作区记住这条命令",
+            ),
+            RuleHint::Prefix => (
+                "记住命令前缀？",
+                format!(
+                    "仅在来源工作区自动批准以这条命令的前 {} 个词开头的普通 Bash 命令。后续参数可以不同，组合命令仍需批准。\n\n从下次请求起生效，可在「设置 → 自动批准」中关闭或删除。",
+                    pattern.split_whitespace().count()
+                ),
+                "记住命令前缀",
+                "已允许，仅在来源工作区记住命令前缀",
+            ),
+            RuleHint::Other => (
+                "在来源工作区保存授权规则？",
+                if pattern.is_empty() {
+                    crate::chat_model::always_scope_zh(&tool, "")
+                } else {
+                    format!(
+                        "仅在来源工作区保存 {tool} 的命令前缀规则，前缀为所示命令的前 {} 个词。可在「设置 → 自动批准」中关闭或删除。",
+                        pattern.split_whitespace().count()
+                    )
+                },
+                "总是允许",
+                "已允许，规则仅在来源工作区生效",
+            ),
         };
         // A Codex MCP tool already picked "always" in the scope dialog.
         let ok = if scope == McpScope::Always {
             Some(1)
         } else {
             crate::components::dialog::ask(
-            "不再询问",
-            &format!(
-                "在这个工作区里总是允许「{what}」？\n\n{}\n\n只想放行这一条，选「允许」：只对这一次有效。",
-                crate::chat_model::always_scope_zh(&tool, &pattern)
-            ),
-            vec![
-                crate::components::dialog::Choice::plain("取消"),
-                crate::components::dialog::Choice::plain("总是允许"),
-            ],
-        )
-        .await
+                title,
+                &body,
+                vec![
+                    crate::components::dialog::Choice::plain("取消"),
+                    crate::components::dialog::Choice::plain(confirm),
+                ],
+            )
+            .await
         };
         if ok != Some(1) {
             gate.try_update(|g| g.complete(&id, false));
@@ -177,11 +263,20 @@ pub fn allow_always(
         .await
         {
             Ok(r) => {
-                let rule = r["id"].as_str().unwrap_or_default().to_owned();
-                send_decision(gate, id, true, None, false, false, move || {
-                    offer_rule_undo(rule.clone(), what.clone());
-                    done();
-                });
+                let Some(rule) = r["id"].as_str().filter(|r| !r.is_empty()) else {
+                    gate.try_update(|g| g.complete(&id, false));
+                    toast("未确认规则是否保存，请检查「设置 → 自动批准」");
+                    return;
+                };
+                send_decision(
+                    gate,
+                    id,
+                    true,
+                    None,
+                    Some((rule.to_owned(), success)),
+                    false,
+                    done,
+                );
             }
             Err(e) => {
                 gate.try_update(|g| g.complete(&id, false));
@@ -191,28 +286,18 @@ pub fn allow_always(
     });
 }
 
-/// A new always-allow rule is announced with a way to take it back on the spot; the
-/// approval itself stays allowed, only later ones go back to asking.
-fn offer_rule_undo(rule: String, what: String) {
-    if rule.is_empty() {
-        toast(format!("已允许，以后不再问「{what}」"));
-        return;
-    }
-    crate::components::toast::offer(
-        format!("已允许，以后不再问「{what}」"),
-        "撤销",
-        8000,
-        move || {
-            let rule = rule.clone();
-            spawn_local(async move {
-                let path = format!("/api/approval-rules/{}", api::enc(&rule));
-                match api::send::<Value>("DELETE", &path, &json!({})).await {
-                    Ok(_) => toast("下次还会问你"),
-                    Err(e) => toast_error("没能撤回", &e),
-                }
-            });
-        },
-    );
+/// Undo only removes the rule. It cannot undo an already delivered decision.
+fn offer_rule_undo(rule: String, message: &'static str) {
+    crate::components::toast::offer(message, "撤销", 8000, move || {
+        let rule = rule.clone();
+        spawn_local(async move {
+            let path = format!("/api/approval-rules/{}", api::enc(&rule));
+            match api::send::<Value>("DELETE", &path, &json!({})).await {
+                Ok(_) => toast("已撤销这条授权规则"),
+                Err(e) => toast_error("没能撤回", &e),
+            }
+        });
+    });
 }
 
 pub fn approval_key_hint(i: usize) -> String {
@@ -604,6 +689,26 @@ pub async fn copy(text: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_repeatable_plain_bash_rules_offer_command_matching() {
+        let mut r = json!({"tool_name":"Bash","input":{"command":"cargo test -q"}});
+        assert_eq!(RuleHint::for_request(&r), RuleHint::Prefix);
+        r["input"]["command"] = json!("cargo test && cargo check");
+        let exact = RuleHint::for_request(&r);
+        assert_eq!(exact, RuleHint::Exact);
+        assert_eq!(exact.note(), Some("仅此命令 · 脚本或参数变化仍需批准"));
+        for flag in ["manual_only", "codex_mcp_session"] {
+            r[flag] = json!(true);
+            assert_eq!(RuleHint::for_request(&r), RuleHint::Other);
+            r[flag] = json!(false);
+        }
+        r["tool_name"] = json!("mcp__blazar__Bash");
+        assert_eq!(RuleHint::for_request(&r), RuleHint::Other);
+        r["tool_name"] = json!("Bash");
+        r["input"]["command"] = json!("a|b\r");
+        assert_eq!(RuleHint::for_request(&r), RuleHint::Other);
+    }
 
     #[test]
     fn approvals_read_as_one_short_line() {
